@@ -1,0 +1,4557 @@
+"""The planning engine — every number the Capacity Planner produces, and the
+plan's file format, with NO user-interface code (split out of
+capacity_planner.py on 2026-11-25).
+
+Two front ends share this module: the Streamlit app (capacity_planner.py) and
+the desktop editor (see DESKTOP_APP_PLAN.md). The rule it exists to enforce:
+a number, a migration or a payload that only one front end can produce is a
+bug. So nothing here may import streamlit, brand or any widget toolkit —
+`publish_github.py` refuses a build where it does.
+
+What the engine needs from whichever front end is running comes through
+three hooks, set with `bind()`:
+
+  state  -> the session's state: a mapping that also allows attribute access
+            (Streamlit's session_state; a plain object in the desktop app).
+            Reached in this file as `_S()`.
+  live   -> True inside a real user session. False for a bare import (a
+            check script): `compute_plan` then uses no closures instead of
+            asking a session that does not exist. Reached as `_live()`.
+  scen   -> the scenarios folder in use. A hook, not a constant, because the
+            demo build gives every browser session its own. Reached as
+            `_scen()`.
+
+Two more hooks are conveniences with working defaults:
+
+  cache  -> how to memoize (`_cache`). Streamlit supplies its own caches;
+            with none bound, a plain in-process cache with the same contract.
+  busy   -> a "working…" indicator (`_busy`), a context manager. Default: none.
+
+The hooks must resolve PER SESSION (the Streamlit ones read session state),
+because one server process runs many sessions on threads and this module is
+shared by all of them. For the same reason: no per-session data in module
+globals here. `_BS_MEMO` is the one cache, guarded by object identity and
+dropped by `new_run()`.
+"""
+import copy
+import json
+import functools
+import os
+import re
+import time
+from io import StringIO
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+import sources as sx
+import collab
+
+import contextlib
+import inspect
+import threading
+from collections import OrderedDict
+
+_HOST = {"state": None, "live": None, "scen": None, "cache": None, "busy": None}
+
+
+def bind(state, live=None, scen=None, cache=None, busy=None) -> None:
+    """Attach a front end. Called by the front end at the start of every run
+    (Streamlit) or once at startup (desktop)."""
+    _HOST.update(state=state, live=live, scen=scen, cache=cache, busy=busy)
+
+
+def _busy(message: str):
+    """`with _busy("Loading…"):` — the front end's progress indicator."""
+    return _HOST["busy"](message) if _HOST["busy"] is not None else contextlib.nullcontext()
+
+
+def _plain_cache(kind: str, fn, opts: dict):
+    """The default memo, with the contract the engine was written against
+    (Streamlit's): "data" hands every caller its OWN copy, "resource" hands
+    out the shared object; a raised exception is not cached; a parameter
+    whose name starts with "_" is not part of the key; oldest entry dropped
+    past `max_entries`."""
+    params = list(inspect.signature(fn).parameters)
+    store, lock = OrderedDict(), threading.Lock()
+    limit = opts.get("max_entries")
+
+    def cached(*args, **kwargs):
+        bound = dict(zip(params, args)); bound.update(kwargs)
+        key = tuple((k, bound[k]) for k in params if k in bound and not k.startswith("_"))
+        with lock:
+            hit = key in store
+            if hit:
+                store.move_to_end(key)
+                val = store[key]
+        if not hit:
+            val = fn(*args, **kwargs)
+            with lock:
+                store[key] = val
+                while limit and len(store) > limit:
+                    store.popitem(last=False)
+        return copy.deepcopy(val) if kind == "data" else val
+
+    cached.clear = store.clear
+    return cached
+
+
+def _cache(kind: str, **opts):
+    """Decorator: memoize through the front end's cache (`kind` = "data" or
+    "resource"). Resolved on FIRST CALL, not at import — the engine is
+    imported before any front end has bound."""
+    def deco(fn):
+        impl = {}
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            f = impl.get("f")
+            if f is None:
+                maker = _HOST["cache"]
+                f = impl["f"] = (maker(kind, fn, opts) if maker is not None
+                                 else _plain_cache(kind, fn, opts))
+            return f(*args, **kwargs)
+
+        def clear():
+            if "f" in impl:
+                impl["f"].clear()
+        wrapper.clear = clear
+        return wrapper
+    return deco
+
+
+def _S():
+    if _HOST["state"] is None:
+        raise RuntimeError("engine.bind() has not been called — no front end "
+                           "has attached its session state.")
+    return _HOST["state"]()
+
+
+def _live() -> bool:
+    return bool(_HOST["live"]()) if _HOST["live"] is not None else False
+
+
+def _scen() -> Path:
+    return _HOST["scen"]() if _HOST["scen"] is not None else collab.TEAM_DIR / "scenarios"
+
+
+def new_run() -> None:
+    """Start of a front-end run: drop the per-run memo (see `_bench_series`)."""
+    _BS_MEMO.clear()
+
+
+# ----------------------------------------------------------------------
+# Snapshot (de)serialization — the plan's business data as a plain dict.
+# Collaboration mechanics (lock / pointer / versioning) live in collab.py.
+# ----------------------------------------------------------------------
+def _serialize_lobs() -> dict:
+    """The current working plan as a JSON-ready payload (no collab metadata)."""
+    lobs_payload = {}
+    for lob, d in _S().lobs.items():
+        lobs_payload[lob] = {
+            "demand": d["demand"].to_json(orient="split"),
+            "roster": d["roster"].to_json(orient="split"),
+            "nh": d["nh"].to_json(orient="split"),
+            "assumptions": d["assumptions"],
+        }
+    _ma = _S().get("members_actual")
+    # Keep in step with PLAN_PAYLOAD_KEYS (restore_payload_check pins it).
+    return {
+        "n_weeks": _S().n_weeks,
+        "plan_year": plan_year(),
+        "members_start": float(_S().get("members_start", 0.0) or 0.0),
+        "members_end": float(_S().get("members_end", 0.0) or 0.0),
+        "members_actual": ([None if v is None or (isinstance(v, float) and np.isnan(v))
+                            else float(v) for v in _ma]
+                           if _ma is not None else None),
+        "lobs": lobs_payload,
+    }
+
+
+# The only genuinely textual grid columns; everything else is a number.
+TEXT_GRID_COLS = ("Week", "Class Start Week")
+
+
+def _float_cols(df: pd.DataFrame, keep_text) -> pd.DataFrame:
+    """Force every non-text grid column to float64.
+
+    The SECOND half of the read_json inference bug (field report 2026-08-03:
+    "I can't paste AHT into the weekly inputs"). The index half was fixed in
+    July; dtypes were not. `pd.read_json` infers a column's type from its
+    VALUES, so a column that happens to hold only whole numbers — AHT in whole
+    seconds, CPM 0 on a blank line, Seasonality all 1.0 — comes back as int64.
+    Streamlit then renders an INTEGER column, and the grid refuses anything
+    fractional: no 412.5 AHT, no 1.15 seasonality, and pasting a column of
+    decimals fails silently.
+
+    It bites only AFTER a publish/reload, which is every session after the
+    first, and it depends on the VALUES rather than the code — which is why it
+    survived so long and why it must be forced here rather than trusted."""
+    for c in df.columns:
+        if c in keep_text:
+            continue
+        if df[c].dtype != "float64":
+            df[c] = pd.to_numeric(df[c], errors="coerce").astype("float64")
+    return df
+
+
+# The sidebar's fallback for every assumption it writes — kept identical to
+# the defaults in make_lob / make_blank_lob and to each widget's
+# `a.get(k, default)`. `replace_rescue_check` holds them in step.
+ASSUMPTION_DEFAULTS = {
+    "starting_hc_pt": 0.0, "annual_attrition_pct_pt": 0.0,
+    "members_own": False, "members_start_own": 0.0, "members_end_own": 0.0,
+    "lab_productivity_pct": 50.0, "workload_margin_pct": 5.0,
+    "req_basis": "workload", "sl_target_pct": 80.0, "sl_threshold_sec": 40.0,
+    "open_hrs_week": 60.0, "ramp_weeks": 0, "ramp_start_pct": 60.0,
+    "transfer_ramp_weeks": 2, "transfer_ramp_start_pct": 75.0,
+    "class_gap_weeks": 4, "class_min_size": 1, "class_max_size": 12,
+    "one_class_at_a_time": False,
+}
+
+
+def _payload_lobs(p: dict) -> dict:
+    """Parse a snapshot payload's LOB frames into the {lob: {demand, roster, nh,
+    assumptions}} shape compute_plan takes, applying every legacy-column
+    migration. Pure — never touches session state — so read-only consumers
+    (scenario compare) share ONE migration path with plan loading."""
+    lobs = {}
+    for lob, d in p["lobs"].items():
+        dem = pd.read_json(StringIO(d["demand"]), orient="split")
+        if "Seasonality" not in dem.columns:   # plan saved before seasonality existed
+            dem.insert(dem.columns.get_loc("CPM") + 1, "Seasonality", 1.0)
+        if "Members (actual)" not in dem.columns:   # pre-actual-members plans
+            dem.insert(dem.columns.get_loc("Members") + 1, "Members (actual)", np.nan)
+        _as = d["assumptions"]
+        if "pt_hours_per_week" not in _as:
+            # Seed EQUAL to full-time hours: a plan saved before this existed
+            # counted part-timers as whole FTE, so that is what it must keep
+            # computing until someone enters the real number.
+            _as["pt_hours_per_week"] = float(_as.get("paid_hours_per_week", 40.0) or 40.0)
+        if "members_own" not in _as:
+            # Per-LOB membership base (2026-08-24). Every plan before it
+            # shared the org series, so the flag seeds OFF — numerically
+            # inert, and both sides of every changelog/budget diff migrate
+            # through this same path.
+            _as["members_own"] = False
+            _as["members_start_own"] = 0.0
+            _as["members_end_own"] = 0.0
+        if "starting_hc_pt" not in _as:
+            # FT/PT became typed COUNTS 2026-08-13 (`starting_hc` = full-time,
+            # `starting_hc_pt` = part-time; the `ft_pct` percentage retired).
+            # Split the old single headcount by the percentage the plan was
+            # saved with — the planner's own number, not a guess — unrounded so
+            # the total is preserved exactly. NOT numerically inert on purpose:
+            # part-timers leave the attrition walk, which is the requested fix
+            # ("part-time barely ever has any attrition"). ft_pct stays in the
+            # dict untouched so historical changelog diffs of it remain real.
+            _share = min(1.0, max(0.0, float(_as.get("ft_pct", 100.0) or 100.0) / 100))
+            _tot = float(_as.get("starting_hc", 0.0) or 0.0)
+            _as["starting_hc"] = _tot * _share
+            _as["starting_hc_pt"] = _tot * (1 - _share)
+        if "Shrinkage %" not in dem.columns:        # pre-weekly-shrinkage plans
+            # Seed every week from the scalar the plan was built with, so a
+            # migrated plan computes IDENTICALLY to before — the column is new,
+            # the numbers are not.
+            dem["Shrinkage %"] = float(d["assumptions"].get("shrinkage_pct", 32.0) or 0.0)
+        ros = pd.read_json(StringIO(d["roster"]), orient="split")
+        for _col, _legacy in (("Supervisors", "supervisors"), ("Leads/Project", "leads")):
+            if _col not in ros.columns:   # plan saved before support columns existed
+                ros[_col] = float(d["assumptions"].get(_legacy, 0.0) or 0.0)
+        if "Attrition (actual)" not in ros.columns:   # pre-actualized-attrition plans
+            ros["Attrition (actual)"] = np.nan
+        if "Mentors" not in ros.columns:              # pre-mentors plans
+            ros["Mentors"] = 0.0
+        if "NH Lab HC" not in ros.columns:            # pre-coaching-lab plans
+            ros["NH Lab HC"] = 0.0
+        # Part-time became a WALK 2026-09-04 (user: "I need part time
+        # attrition so that it affects them differently for actuals ... when
+        # we hire new part time people, how can I add that mid-year?").
+        # Seeded inert: no hires, no recorded departures, rate 0 → the line
+        # is exactly the flat count it was.
+        if "PT Hires +/-" not in ros.columns:
+            ros["PT Hires +/-"] = 0.0
+        if "PT Attrition (actual)" not in ros.columns:
+            ros["PT Attrition (actual)"] = np.nan
+        if "annual_attrition_pct_pt" not in _as:
+            _as["annual_attrition_pct_pt"] = 0.0
+        _nh = pd.read_json(StringIO(d["nh"]), orient="split")
+        if "Actual Grads" not in _nh.columns:         # pre-actualized-grads plans
+            _nh["Actual Grads"] = np.nan
+        # JSON round-trips rebuild indexes as Int64/object, NOT RangeIndex. On
+        # a num_rows="dynamic" editor that is fatal: Streamlit shows the index
+        # as a required editable column and NEVER COMMITS a typed row until it
+        # is filled — the planner's new NH class stayed a client-side phantom
+        # and vanished on navigation (diagnosed live 2026-07-14). Grid rows
+        # are positional; the index carries nothing — normalize it at load.
+        # Every assumption the sidebar writes, seeded with EXACTLY the value
+        # the sidebar would write for a missing key (its own `a.get(k, default)`
+        # fallback), so this is numerically inert. Without it, a version saved
+        # before a setting existed differs from the same plan one render later
+        # — phantom "unsaved changes" on boot, and a junk "before …" what-if on
+        # every click (auditor, 2026-10-14). LAST, so the specific migrations
+        # above (PT split, PT hours) win.
+        for _k, _v in ASSUMPTION_DEFAULTS.items():
+            d["assumptions"].setdefault(_k, _v)
+        lobs[lob] = {
+            "demand": _float_cols(dem.reset_index(drop=True), TEXT_GRID_COLS),
+            "roster": _float_cols(ros.reset_index(drop=True), TEXT_GRID_COLS),
+            "nh": _float_cols(_nh.reset_index(drop=True), TEXT_GRID_COLS),
+            "assumptions": d["assumptions"],
+        }
+    return lobs
+
+
+ASSUMPTION_LABELS = {
+    "starting_hc": "Starting HC — full-time",
+    "starting_hc_pt": "Starting HC — part-time",
+    "members_own": "Own membership base (on/off)",
+    "members_start_own": "Members start (own base)",
+    "members_end_own": "Members year-end (own base)",
+    "annual_attrition_pct": "Attrition %/yr",
+    "annual_attrition_pct_pt": "Attrition %/yr — part-time",
+    # Vestigial for a migrated plan — the weekly column drives the engine —
+    # but it still seeds a new plan and still drives a pre-column snapshot,
+    # so a change to it is real and belongs in the audit trail.
+    "shrinkage_pct": "Shrinkage % (seed)",
+    "occupancy_pct": "Target occupancy %",
+    "paid_hours_per_week": "Paid hours/week",
+    "pt_hours_per_week": "Part-time hours/week",
+    "lab_productivity_pct": "Coaching-lab productivity %",
+    "workload_margin_pct": "Workload margin %",
+    # Retired 2026-08-13 (split into the FT/PT counts above) but kept so
+    # historical diffs of it still read as what they were.
+    "ft_pct": "Full-time % (retired)",
+    "req_basis": "Requirement basis",
+    "sl_target_pct": "Service level target %",
+    "sl_threshold_sec": "SL threshold (sec)",
+    "open_hrs_week": "Open hours/week",
+    "ramp_weeks": "NH ramp weeks",
+    "ramp_start_pct": "NH ramp start %",
+    "transfer_ramp_weeks": "Transfer ramp weeks",
+    "transfer_ramp_start_pct": "Transfer ramp start %",
+    "class_gap_weeks": "Hiring cadence gap (weeks)",
+    "class_min_size": "Min class size",
+    "class_max_size": "Max class size",
+    "one_class_at_a_time": "One class at a time",
+    "members_start": "Members — start",
+    "members_end": "Members — year-end",
+    "start_sync_year": "Start synced from (year)",
+    "start_sync_version": "Start synced from (version)",
+    "carried_classes": "Classes carried from the prior year",
+    "supervisors": "Supervisors (legacy flat)",
+    "leads": "Leads/Project (legacy flat)",
+}
+
+
+DIFF_COLS = ["LOB", "Area", "Field", "Week", "Was", "Now"]
+
+
+def _is_blank(v) -> bool:
+    if v is None:
+        return True
+    if isinstance(v, float) and np.isnan(v):
+        return True
+    return isinstance(v, str) and not v.strip()
+
+
+def _cells_equal(a, b) -> bool:
+    """Blank-insensitive, float-noise-tolerant cell comparison. A JSON round
+    trip can turn 5 into 5.0 and None into NaN; neither is a planner edit, and
+    a change log full of those is a change log nobody reads."""
+    if _is_blank(a) and _is_blank(b):
+        return True
+    if _is_blank(a) or _is_blank(b):
+        return False
+    try:
+        return bool(abs(float(a) - float(b)) < 5e-7)
+    except (TypeError, ValueError):
+        return str(a) == str(b)
+
+
+def _fmt_cell(v) -> str:
+    """Display form: blank for empty, thousands-separated, no fake precision."""
+    if _is_blank(v):
+        return ""
+    if isinstance(v, bool):
+        return "yes" if v else "no"
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    if abs(f - round(f)) < 5e-7:
+        return f"{int(round(f)):,}"
+    return f"{f:,.2f}"
+
+
+def _diff_grid(lob: str, area: str, o: pd.DataFrame, n: pd.DataFrame) -> list[dict]:
+    """Cell-level diff of two weekly grids, aligned on the Week column."""
+    out = []
+    keyed = ("Week" in o.columns and "Week" in n.columns
+             and o["Week"].is_unique and n["Week"].is_unique)
+    ow = o.set_index("Week") if keyed else o.reset_index(drop=True)
+    nw = n.set_index("Week") if keyed else n.reset_index(drop=True)
+    for c in nw.columns:
+        if c not in ow.columns:
+            out.append({"LOB": lob, "Area": area, "Field": c, "Week": "",
+                        "Was": "", "Now": "(column added)"})
+    for c in ow.columns:
+        if c not in nw.columns:
+            out.append({"LOB": lob, "Area": area, "Field": c, "Week": "",
+                        "Was": "(column removed)", "Now": ""})
+    shared = [c for c in nw.columns if c in ow.columns]
+    for wk in nw.index:
+        if wk not in ow.index:
+            out.append({"LOB": lob, "Area": area, "Field": "(row)",
+                        "Week": str(wk), "Was": "", "Now": "(week added)"})
+            continue
+        for c in shared:
+            a, b = ow.at[wk, c], nw.at[wk, c]
+            if not _cells_equal(a, b):
+                out.append({"LOB": lob, "Area": area, "Field": c,
+                            "Week": str(wk) if keyed else "",
+                            "Was": _fmt_cell(a), "Now": _fmt_cell(b)})
+    return out
+
+
+def _diff_nh(lob: str, o: pd.DataFrame, n: pd.DataFrame) -> list[dict]:
+    """New-hire classes have no stable key — they are rows a planner adds and
+    deletes. Group by start week (the one thing that identifies a class to a
+    human), then compare within the week and report the count difference as an
+    added/removed class rather than as a wall of shifted cells."""
+    out, area = [], "New-hire classes"
+
+    def by_week(df):
+        g = {}
+        for _, r in df.iterrows():
+            g.setdefault(str(r.get("Class Start Week", "")), []).append(r)
+        return g
+
+    og, ng = by_week(o), by_week(n)
+    fields = [c for c in n.columns if c != "Class Start Week"]
+    for wk in sorted(set(og) | set(ng)):
+        orows, nrows = og.get(wk, []), ng.get(wk, [])
+        for i in range(max(len(orows), len(nrows))):
+            if i >= len(orows):
+                size = _fmt_cell(nrows[i].get("Class Size"))
+                out.append({"LOB": lob, "Area": area, "Field": "Class",
+                            "Week": wk, "Was": "", "Now": f"added — {size} seats"})
+                continue
+            if i >= len(nrows):
+                size = _fmt_cell(orows[i].get("Class Size"))
+                out.append({"LOB": lob, "Area": area, "Field": "Class",
+                            "Week": wk, "Was": f"removed — {size} seats", "Now": ""})
+                continue
+            for c in fields:
+                a, b = orows[i].get(c), nrows[i].get(c)
+                if not _cells_equal(a, b):
+                    out.append({"LOB": lob, "Area": area, "Field": c, "Week": wk,
+                                "Was": _fmt_cell(a), "Now": _fmt_cell(b)})
+    return out
+
+
+def _diff_assumptions(lob: str, o: dict, n: dict) -> list[dict]:
+    out = []
+    for k in sorted(set(o) | set(n)):
+        a, b = o.get(k), n.get(k)
+        if _cells_equal(a, b):
+            continue
+        out.append({"LOB": lob, "Area": "Assumptions",
+                    "Field": ASSUMPTION_LABELS.get(k, k.replace("_", " ").capitalize()),
+                    "Week": "", "Was": _fmt_cell(a), "Now": _fmt_cell(b)})
+    return out
+
+
+def diff_payloads(old: dict, new: dict) -> list[dict]:
+    """Every field-level difference between two published snapshots.
+
+    Both sides go through `_payload_lobs`, so legacy-column migrations are
+    applied to BOTH before comparing — otherwise every column added since the
+    older version would read as a planner edit on the day the code shipped."""
+    rows: list[dict] = []
+    for key, label in (("n_weeks", "Planning horizon (weeks)"),
+                       ("plan_year", "Plan year"),
+                       ("members_start", "Members — start"),
+                       ("members_end", "Members — year-end")):
+        if not _cells_equal(old.get(key), new.get(key)):
+            rows.append({"LOB": "(plan)", "Area": "Plan", "Field": label,
+                         "Week": "", "Was": _fmt_cell(old.get(key)),
+                         "Now": _fmt_cell(new.get(key))})
+    oa, na = old.get("members_actual") or [], new.get("members_actual") or []
+    moved = sum(1 for i in range(max(len(oa), len(na)))
+                if not _cells_equal(oa[i] if i < len(oa) else None,
+                                    na[i] if i < len(na) else None))
+    if moved:
+        rows.append({"LOB": "(plan)", "Area": "Plan", "Field": "Members (actual)",
+                     "Week": "", "Was": "", "Now": f"{moved} week(s) recorded/changed"})
+
+    old_lobs, new_lobs = _payload_lobs(old), _payload_lobs(new)
+    for lob in sorted(set(old_lobs) | set(new_lobs)):
+        if lob not in old_lobs:
+            rows.append({"LOB": lob, "Area": "Plan", "Field": "Line of business",
+                         "Week": "", "Was": "", "Now": "added"})
+            continue
+        if lob not in new_lobs:
+            rows.append({"LOB": lob, "Area": "Plan", "Field": "Line of business",
+                         "Week": "", "Was": "removed", "Now": ""})
+            continue
+        o, n = old_lobs[lob], new_lobs[lob]
+        rows += _diff_grid(lob, "Demand", o["demand"], n["demand"])
+        rows += _diff_grid(lob, "Roster", o["roster"], n["roster"])
+        rows += _diff_nh(lob, o["nh"], n["nh"])
+        rows += _diff_assumptions(lob, o["assumptions"], n["assumptions"])
+    return rows
+
+
+# Every key that IS the plan in a payload (everything else on a snapshot is
+# metadata: version, author, note…). Anything that rebuilds a plan payload from
+# a snapshot copies THIS list — Restore used a hand-written list that predated
+# members_actual and dropped it (audit 2026-10-14).
+PLAN_PAYLOAD_KEYS = ("n_weeks", "plan_year", "members_start", "members_end",
+                     "members_actual", "lobs")
+
+
+def _members_actual_from_lobs(lobs: dict) -> np.ndarray | None:
+    """The org-wide actual-membership series as the LOB grids hold it: the
+    first LOB on the org-wide base whose "Members (actual)" has any value.
+    Used to HEAL a payload that lost the key while its grids kept the column
+    — exactly what the pre-2026-10-14 Restore produced."""
+    for d in lobs.values():
+        if _lob_owns_members(d.get("assumptions") or {}):
+            continue
+        dem = d.get("demand")
+        if dem is None or "Members (actual)" not in dem.columns:
+            continue
+        arr = pd.to_numeric(dem["Members (actual)"], errors="coerce").to_numpy(dtype=float)
+        if np.isfinite(arr).any():
+            return arr
+    return None
+
+
+def _set_safe(payload: dict) -> None:
+    """The session now equals `payload`, which is stored safely elsewhere — a
+    published version or a what-if file (immutable), or what was just
+    published. Taken from the STORED copy, not from the session, and DEEP-
+    copied: `_serialize_lobs` hands back the live assumptions dicts the
+    sidebar writes into, so a shallow baseline silently tracked every
+    assumption edit and never saw it as a change (auditor, 2026-10-14).
+    `diff_payloads` is migration- and float-tolerant, so a stored snapshot
+    compares equal to the session it was loaded into."""
+    _S()["_safe_payload"] = copy.deepcopy(payload)
+    _S()["_capture_safe"] = False
+
+
+def _mark_safe() -> None:
+    """Only for a fresh `init_state` scaffold, which has no stored copy: the
+    baseline is captured (deep-copied) at the END of the next run, after the
+    org-wide membership spread, so the untouched scaffold compares equal."""
+    _S()["_capture_safe"] = True
+
+
+def _rescue_unsaved(reason: str) -> bool:
+    """Before a button REPLACES the working plan, save unpublished edits as a
+    personal what-if named "before <reason>" (audit 2026-10-14, high #3).
+    Take control always did this; Reload, Exit sandbox, a version's Sandbox,
+    Load what-if and Restore did not, and the next autosave then overwrote
+    the draft too. "Unpublished" = differs from the last SAFE copy (see
+    `_mark_safe`); a resumed draft is not safe, because the draft file is
+    overwritten by the next autosave. Clean sessions save nothing.
+    Returns False only if the edits exist and could NOT be saved — the caller
+    must then not replace anything."""
+    try:
+        cur = _serialize_lobs()
+    except Exception:                       # noqa: BLE001 — can't preserve it: refuse
+        return False
+    base = _S().get("_safe_payload")
+    try:
+        clean = base is not None and not diff_payloads(base, cur)
+    except Exception:                       # noqa: BLE001 — can't tell: save it
+        clean = False
+    if clean:
+        return True
+    try:
+        name = f"before {reason}"
+        collab.save_personal(_scen(), cur, name, _S().user)
+        _S()["_rescued_whatif"] = name
+        # The what-if now holds exactly this — a second click must not save it
+        # again (e.g. Exit sandbox on a year with nothing published, which
+        # rescues but cannot replace).
+        _set_safe(cur)
+        return True
+    except Exception:                       # noqa: BLE001 — refuse rather than lose
+        return False
+
+
+_RESCUE_FAILED = ("Your unpublished changes could not be saved first, so nothing "
+                  "was replaced. Check the share is reachable, or use Sandbox → "
+                  "Save as personal what-if, then try again.")
+
+
+STAGED_MAX_AGE_S = 15.0
+
+
+def _stage_replace(kind: str, **kw) -> None:
+    """A button that REPLACES the working plan does not act on the click —
+    it stages the action, and `_run_staged_replace()` performs it at the END
+    of the run. Streamlit delivers a pending widget edit (a number typed in
+    the sidebar, a grid cell) in the SAME run as the next click, and the
+    sidebar status panel runs before the assumption widgets and grids have
+    copied that run's edits into the plan — so a rescue taken on the click
+    missed the very edit the planner just made (auditor, 2026-10-14). At
+    the end of the run every edit has landed."""
+    _S()["_staged_replace"] = (kind, kw, time.monotonic(),
+                                           _S().get("_run_seq", 0))
+
+
+def _apply_payload(p: dict):
+    """Load a snapshot payload into session as the working plan."""
+    # Not safe by default: a resumed draft or a fresh rollover lives only in
+    # the draft file. Callers loading a stored version call _mark_safe().
+    _S()["_safe_payload"] = None
+    _S()["_capture_safe"] = False
+    _S().n_weeks = p["n_weeks"]
+    _S().plan_year = int(p.get("plan_year", DEFAULT_PLAN_YEAR))
+    _ma = p.get("members_actual")
+    _S()["members_actual"] = (
+        np.array([np.nan if v is None else float(v) for v in _ma], dtype=float)
+        if _ma else None)
+    _S().members_start = p.get("members_start")
+    _S().members_end = p.get("members_end")
+    _S().lobs = _payload_lobs(p)
+    if _S()["members_actual"] is None:
+        # Heal: a payload without the series but whose grids still carry it.
+        # Without this the org-wide mirror would overwrite those grids with
+        # NaN on the very next run.
+        _S()["members_actual"] = _members_actual_from_lobs(
+            _S().lobs)
+    _purge_assumption_widgets()
+    if _S().members_start is None or _S().members_end is None:
+        first = next(iter(_S().lobs.values()), None)
+        if first is not None:
+            m = first["demand"]["Members"]
+            _S().members_start = float(m.iloc[0])
+            _S().members_end = float(m.iloc[-1])
+
+
+def _plan_year() -> int:
+    """The plan year this session is working in.
+
+    Every pointer and lock is scoped to a year (collab.active_path /
+    lock_path), so this is what all collab calls must be given. Defaults
+    defensively: the draft helpers run before init_state has necessarily
+    written plan_year."""
+    return int(_S().get("plan_year", DEFAULT_PLAN_YEAR))
+
+
+def _draft_path(year=None) -> Path:
+    y = _plan_year() if year is None else int(year)
+    return _scen() / "drafts" / f"{_S().user}-{y}.json"
+
+
+def _resume_path(year=None) -> Path:
+    """Where an OFFERED draft is parked while the planner decides. Separate
+    from the live draft so autosave can keep protecting new work without
+    overwriting the offer — see _startup_draft_check."""
+    y = _plan_year() if year is None else int(year)
+    return _scen() / "drafts" / f"{_S().user}-{y}.resume.json"
+
+
+def _live_draft_path() -> Path:
+    """The draft file to READ. Falls back to the pre-per-year name (no year
+    suffix) for the legacy year, so the first launch after the update still
+    offers a resume instead of silently abandoning someone's work."""
+    # An un-answered offer outranks the live draft: it is the older, unpublished
+    # work, and the live draft may since have been overwritten with the active
+    # plan by an ordinary session.
+    rp = _resume_path()
+    if rp.exists():
+        return rp
+    p = _draft_path()
+    if not p.exists() and _plan_year() == DEFAULT_PLAN_YEAR:
+        legacy = _scen() / "drafts" / f"{_S().user}.json"
+        if legacy.exists():
+            return legacy
+    return p
+
+
+def _autosave_draft():
+    """Trust net for spreadsheet-minded planners: the working plan auto-saves to a
+    per-user draft file on every change, so a closed browser tab never loses
+    work. Runs at the end of every rerun; a failed write must never take the
+    app down (share offline → planner keeps working, just unprotected)."""
+    if "lobs" not in _S():
+        return
+    try:
+        t0 = time.perf_counter()
+        payload = _serialize_lobs()
+        if _S().pop("_capture_safe", False):
+            _S()["_safe_payload"] = copy.deepcopy(payload)   # see _mark_safe
+        blob = json.dumps(payload, sort_keys=True)
+        _S()["_perf_draft_ser"] = time.perf_counter() - t0
+        if _S().get("_draft_blob") == blob:
+            # Unchanged — unless the background write of it FAILED. The worker
+            # cannot clear `_draft_blob` (it has no session), so without this
+            # a failed write was never retried and the edit stayed unprotected
+            # until the planner changed something else (audit 2026-10-14 #15).
+            last = collab.async_last_write(_draft_path())
+            if not (last and last[1]):
+                return
+            _S()["_draft_dir_ready"] = False   # folder may be gone
+        # mkdir once per session, not per change — exist_ok on SMB still costs
+        # a round trip every autosave. The except below clears the flag, so a
+        # drafts folder deleted mid-session is recreated on the next change.
+        if not _S().get("_draft_dir_ready"):
+            _draft_path().parent.mkdir(parents=True, exist_ok=True)
+            _S()["_draft_dir_ready"] = True
+        # Handed to the background writer — the rerun does NOT wait on the
+        # share (2026-08-13, "still took like 15 seconds"). Latest wins;
+        # _read_draft flushes first; the discard/cleanup paths cancel first.
+        collab.async_write(_draft_path(), json.dumps({
+            "user": _S().user,
+            "saved_at": datetime.now().isoformat(timespec="seconds"),
+            "sandbox": bool(_S().get("sandbox")),
+            "base_version": _S().get("loaded_version"),
+            "payload": payload,
+        }))
+        _S()["_draft_blob"] = blob
+    except OSError:
+        _S()["_draft_dir_ready"] = False
+
+
+def _payload_year_mismatch(p: dict) -> int | None:
+    """The year a payload's frames are actually anchored to, when that
+    disagrees with the year the payload CLAIMS — None when coherent, or when
+    there is nothing to judge (unjudgeable is not evidence of mislabeling).
+
+    Why the label cannot be trusted (found 2026-08-25, via the Hiring Advisor
+    "recommending 2026 classes" inside the 2027 plan): before the 2026-08-10
+    year-switch fix, switching to an unpublished year kept the OLD year's
+    frames on screen, and the autosave wrote them into the NEW year's draft
+    file — a payload that says plan_year 2027 carrying 2026's weeks. The fix
+    stopped the creation; the files written during that window survive on
+    shares, and every loader trusted their label. The frames' own first week
+    is the ground truth: every plan this app writes starts at week 1 of its
+    year (the Monday of the week containing Jan 1)."""
+    try:
+        claimed = int(p.get("plan_year", DEFAULT_PLAN_YEAR) or DEFAULT_PLAN_YEAR)
+        first = next(iter((p.get("lobs") or {}).values()), None)
+        if not first:
+            return None
+        dem = pd.read_json(StringIO(first["demand"]), orient="split")
+        wk0 = date.fromisoformat(str(dem["Week"].iloc[0]))
+    except Exception:
+        return None
+    if wk0 == week_starts(1, claimed)[0]:
+        return None
+    # A week-1 Monday always has Jan 1 within its 7 days, so the year the
+    # frames belong to is the year six days in. A first week that is not any
+    # year's week 1 (hand-edited file) is not this bug class — leave it alone.
+    anchor = (wk0 + timedelta(days=6)).year
+    return anchor if (anchor != claimed
+                      and wk0 == week_starts(1, anchor)[0]) else None
+
+
+def _read_draft(src: Path) -> dict | None:
+    """One reader for draft files. A missing or half-written draft must never
+    take the app down — the share can vanish mid-read. Drains the background
+    writer first, so a read can never race the write it is looking for.
+
+    A draft whose plan_year label disagrees with its frames' own weeks is
+    QUARANTINED — set aside as `<name>.mislabeled-<stamp>` (evidence
+    preserved, same pattern as the corrupt edit.lock) and never loaded or
+    offered: loading it re-creates the fixed 2026-08-10 switch bug on every
+    visit, and the year's real plan is never in it (see
+    _payload_year_mismatch). A draft too malformed to JUDGE still comes back
+    as-is — _startup_draft_check deliberately offers those."""
+    collab.async_flush()
+    try:
+        d = json.loads(src.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    wrong = _payload_year_mismatch(d.get("payload") or {})
+    if wrong is not None:
+        claimed = (d.get("payload") or {}).get("plan_year")
+        try:
+            collab.async_cancel(src)   # a queued write must not resurrect it
+            dest = src.with_name(
+                src.name + f".mislabeled-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+            os.replace(src, dest)
+            fname = dest.name
+        except OSError:
+            fname = src.name           # couldn't set it aside; still refuse it
+        _S()["_mislabeled_draft"] = (fname, claimed, wrong)
+        return None
+    return d
+
+
+def _purge_assumption_widgets():
+    """Sidebar assumption widgets are keyed ('as_*') so their identity is
+    stable across reruns — without keys, Streamlit derives widget identity
+    from the default value, and a default that the widget itself updates
+    means every other edit is sent under a stale identity and dropped (the
+    'takes two tries' bug). The cost of stable keys: after a plan load or
+    replacement the keys still hold pre-load values, so drop them and let
+    the widgets re-seed from the loaded assumptions."""
+    for k in list(_S().keys()):
+        if isinstance(k, str) and k.startswith("as_"):
+            del _S()[k]
+
+
+def _available_years() -> list[int]:
+    """Plan years this session can switch between.
+
+    Every year with a published version, plus the year the working plan is on,
+    plus any year this user has an auto-saved draft for. That last one matters:
+    roll into 2027, don't publish yet, switch to 2026 to answer a question —
+    without it 2027 would vanish from the list and the only way back to that
+    work would be the resume prompt on the next boot."""
+    yrs = {int(j.get("plan_year", DEFAULT_PLAN_YEAR))
+           for j in collab.changelog(_scen())}
+    yrs.add(_plan_year())
+    try:
+        user = _S().user
+        for _n in collab.list_names(_scen() / "drafts"):
+            if not (_n.startswith(f"{user}-") and _n.endswith(".json")):
+                continue
+            p = Path(_n)
+            tail = p.stem.rsplit("-", 1)[-1]
+            if tail.isdigit():
+                yrs.add(int(tail))
+    except OSError:
+        pass
+    return sorted(yrs)
+
+
+# ----------------------------------------------------------------------
+# Dummy-data initialization
+# ----------------------------------------------------------------------
+DEFAULT_PLAN_YEAR = 2026  # first year the team planned in the app
+
+
+def plan_year() -> int:
+    return int(_S().get("plan_year", DEFAULT_PLAN_YEAR))
+
+
+WEEKS_PER_YEAR = 52  # annual Members×CPM ÷ 52 → weekly volume (fixed, not the horizon)
+
+
+def week_starts(n: int, year: int | None = None):
+    # Anchor to the Monday of the week containing Jan 1 — same rule sources.py
+    # uses to bucket ACD rows, so real weeks line up with plan weeks.
+    jan1 = date(year if year is not None else plan_year(), 1, 1)
+    anchor = jan1 - timedelta(days=jan1.weekday())
+    return [anchor + timedelta(weeks=i) for i in range(n)]
+
+
+def make_lob(n_weeks: int, seed: int, members0: float, cpm: float,
+             aht: float, hc: float) -> dict:
+    """Create one LOB's input tables with slight variation per seed."""
+    weeks = [w.isoformat() for w in week_starts(n_weeks)]
+    rng = np.random.default_rng(seed)
+    # Placeholder Members column; the real value is the org-wide member base
+    # written by apply_global_members() before compute (only CPM differs per LOB).
+    members_start = float(members0)
+    members_end = float(round(members0 * 1.02))
+    members = np.round(np.linspace(members_start, members_end, n_weeks), 0)
+
+    demand = pd.DataFrame(
+        {
+            "Week": weeks,
+            "Members": members,
+            "Members (actual)": [np.nan] * n_weeks,   # blank = use the forecast
+            # CPM = Calls Per Member (annual): weekly calls = Members × CPM ÷ 52.
+            "CPM": np.round(rng.normal(cpm, cpm * 0.02, n_weeks), 2),
+            # Seasonality index (1.0 = average week) reshapes the flat spread.
+            "Seasonality": [1.0] * n_weeks,
+            "Fcst Override": [np.nan] * n_weeks,
+            "AHT (sec)": np.round(rng.normal(aht, 6, n_weeks), 0),
+            "Shrinkage %": [32.0] * n_weeks,
+        }
+    )
+    roster = pd.DataFrame(
+        {"Week": weeks, "LOA": [round(hc * 0.04, 1)] * n_weeks,
+         "Mentors": [0.0] * n_weeks,
+         "NH Lab HC": [0.0] * n_weeks,
+         "Transfers +/-": [0.0] * n_weeks,
+         "Attrition (actual)": [np.nan] * n_weeks,
+         "PT Hires +/-": [0.0] * n_weeks,
+         "PT Attrition (actual)": [np.nan] * n_weeks,
+         "Supervisors": [float(max(1, round(hc / 15)))] * n_weeks,
+         "Leads/Project": [float(max(1, round(hc / 20)))] * n_weeks}
+    )
+    nh = pd.DataFrame(
+        {
+            "Class Start Week": [weeks[2]],
+            "Class Size": [max(6, round(hc * 0.12))],
+            "Training Wks": [4],
+            "Coaching Wks": [2],
+            "Training Attr %": [8.0],
+            "Coaching Attr %": [4.0],
+            "Actual Grads": [np.nan],   # blank = use stage attrition
+        }
+    )
+    assumptions = {
+        "starting_hc": hc,          # full-time; PT is its own count below
+        "starting_hc_pt": 0.0,
+        "annual_attrition_pct_pt": 0.0,
+        "members_own": False, "members_start_own": 0.0, "members_end_own": 0.0,
+        "annual_attrition_pct": 28.0,
+        "shrinkage_pct": 32.0,
+        "occupancy_pct": 85.0,
+        "paid_hours_per_week": 40.0,
+        "pt_hours_per_week": 40.0,
+        "lab_productivity_pct": 50.0,
+        "workload_margin_pct": 5.0,
+        "req_basis": "workload", "sl_target_pct": 80.0,
+        "sl_threshold_sec": 40.0, "open_hrs_week": 60.0,
+        "ramp_weeks": 0, "ramp_start_pct": 60.0,
+        "transfer_ramp_weeks": 2, "transfer_ramp_start_pct": 75.0,
+        "class_gap_weeks": 4, "class_min_size": 1, "class_max_size": 12,
+        "one_class_at_a_time": False,
+        "members_start": members_start,
+        "members_end": members_end,
+    }
+    return {"demand": demand, "roster": roster, "nh": nh, "assumptions": assumptions}
+
+
+def make_blank_lob(n_weeks: int, aht: float = 400.0) -> dict:
+    """A real LOB scaffold: zeroed demand for the planner to fill with actual
+    Members / contacts-per-member. AHT can be pre-seeded from measured data."""
+    weeks = [w.isoformat() for w in week_starts(n_weeks)]
+    demand = pd.DataFrame({
+        "Week": weeks, "Members": [0.0] * n_weeks,
+        "Members (actual)": [np.nan] * n_weeks,   # blank = use the forecast
+        "CPM": [0.0] * n_weeks,
+        "Seasonality": [1.0] * n_weeks,
+        "Fcst Override": [np.nan] * n_weeks, "AHT (sec)": [float(aht)] * n_weeks,
+        "Shrinkage %": [32.0] * n_weeks,
+    })
+    roster = pd.DataFrame(
+        {"Week": weeks, "LOA": [0.0] * n_weeks, "Mentors": [0.0] * n_weeks,
+         "NH Lab HC": [0.0] * n_weeks, "Transfers +/-": [0.0] * n_weeks,
+         "Attrition (actual)": [np.nan] * n_weeks,
+         "PT Hires +/-": [0.0] * n_weeks,
+         "PT Attrition (actual)": [np.nan] * n_weeks,
+         "Supervisors": [0.0] * n_weeks, "Leads/Project": [0.0] * n_weeks})
+    nh = pd.DataFrame({
+        "Class Start Week": pd.Series(dtype="object"),
+        "Class Size": pd.Series(dtype="float"), "Training Wks": pd.Series(dtype="float"),
+        "Coaching Wks": pd.Series(dtype="float"), "Training Attr %": pd.Series(dtype="float"),
+        "Coaching Attr %": pd.Series(dtype="float"),
+        "Actual Grads": pd.Series(dtype="float"),   # blank = use stage attrition
+    })
+    assumptions = {
+        "starting_hc": 0.0, "starting_hc_pt": 0.0, "annual_attrition_pct_pt": 0.0,
+        "members_own": False, "members_start_own": 0.0, "members_end_own": 0.0,
+        "annual_attrition_pct": 28.0, "shrinkage_pct": 32.0,
+        "occupancy_pct": 85.0, "paid_hours_per_week": 40.0,
+        "pt_hours_per_week": 40.0, "lab_productivity_pct": 50.0,
+        "workload_margin_pct": 5.0,
+        "req_basis": "workload", "sl_target_pct": 80.0,
+        "sl_threshold_sec": 40.0, "open_hrs_week": 60.0,
+        "ramp_weeks": 0, "ramp_start_pct": 60.0,
+        "transfer_ramp_weeks": 2, "transfer_ramp_start_pct": 75.0,
+        "class_gap_weeks": 4, "class_min_size": 1, "class_max_size": 12,
+        "one_class_at_a_time": False,
+        "members_start": 0.0, "members_end": 0.0,
+    }
+    return {"demand": demand, "roster": roster, "nh": nh, "assumptions": assumptions}
+
+
+# ----------------------------------------------------------------------
+# The calculation engine (this is what the scheduled job would run)
+# ----------------------------------------------------------------------
+def _lab_overlap_weeks(roster: pd.DataFrame, nh: pd.DataFrame,
+                       weeks: list[str]) -> list[str]:
+    """Weeks where NH Lab HC is filled on or after a class's graduation week.
+
+    The lab column is a SEPARATE headcount that adds to Staffed FTE; the class
+    adds the same people to Production HC when it graduates. Overlap is the one
+    way to count a cohort twice, so it is named rather than left to be noticed."""
+    if roster is None or nh is None or roster.empty or nh.empty:
+        return []
+    if "NH Lab HC" not in roster.columns:
+        return []
+    idx = {w: i for i, w in enumerate(weeks)}
+    grads = []
+    for _, r in nh.dropna(subset=["Class Start Week"]).iterrows():
+        if r["Class Start Week"] not in idx:
+            continue
+        tr = pd.to_numeric(r.get("Training Wks"), errors="coerce")
+        co = pd.to_numeric(r.get("Coaching Wks"), errors="coerce")
+        if pd.isna(tr) and pd.isna(co):
+            continue                       # incomplete row — flagged elsewhere
+        g = idx[r["Class Start Week"]] + int(0 if pd.isna(tr) else tr) \
+            + int(0 if pd.isna(co) else co)
+        if 0 <= g < len(weeks):
+            grads.append(g)
+    if not grads:
+        return []
+    first_grad = min(grads)
+    lab = pd.to_numeric(roster["NH Lab HC"], errors="coerce").fillna(0).to_numpy()
+    return [weeks[i] for i in range(first_grad, min(len(weeks), len(lab)))
+            if lab[i] > 0]
+
+
+def _incomplete_classes(nh: pd.DataFrame) -> list[str]:
+    """Human-readable reasons the engine is skipping a new-hire row.
+
+    Mirrors exactly what `nh_production_adds` skips, so the warning cannot
+    claim a row counts when it does not (or vice versa)."""
+    out = []
+    if nh is None or nh.empty:
+        return out
+    for i, r in nh.iterrows():
+        wk = r.get("Class Start Week")
+        if wk is None or (isinstance(wk, float) and pd.isna(wk)) or str(wk).strip() == "":
+            continue                      # a wholly blank row is just the add-row
+        size = pd.to_numeric(r.get("Class Size"), errors="coerce")
+        tr = pd.to_numeric(r.get("Training Wks"), errors="coerce")
+        co = pd.to_numeric(r.get("Coaching Wks"), errors="coerce")
+        why = []
+        if pd.isna(size) or float(size) <= 0:
+            why.append("no class size")
+        if pd.isna(tr) and pd.isna(co):
+            why.append("no training/coaching weeks")
+        if why:
+            out.append(f"**{wk}** ({', '.join(why)})")
+    return out
+
+
+def nh_production_adds(weeks: list[str], nh: pd.DataFrame) -> np.ndarray:
+    """Production adds per week from new-hire classes. `Actual Grads`, when
+    filled, REPLACES the modelled survivor calculation for that class (same
+    rule as roster `Attrition (actual)`): a class that started 10 and graduated
+    7 lands 7, whatever the stage-attrition assumptions predicted."""
+    adds = np.zeros(len(weeks))
+    idx = {w: i for i, w in enumerate(weeks)}
+
+    def _num(v, default=0.0):
+        """A row the planner is still typing has blank cells. Coerce, don't
+        crash: a half-entered class simply contributes nothing until it has a
+        size. (Adding a class row and picking only its start week used to raise
+        ValueError: cannot convert float NaN to integer — 2026-07-13.)"""
+        x = pd.to_numeric(v, errors="coerce")
+        return float(default) if pd.isna(x) else float(x)
+
+    for _, r in nh.dropna(subset=["Class Start Week"]).iterrows():
+        if r["Class Start Week"] not in idx:
+            continue
+        size = _num(r.get("Class Size"))
+        if size <= 0:
+            continue                      # row not filled in yet — nothing to add
+        # A class with NO pipeline length entered is INCOMPLETE, not instant
+        # (audit 2026-08-12). `_num` defaults blanks to 0 so a half-typed row
+        # cannot crash the engine — but that made blank stage weeks mean
+        # "graduates the week it starts", so the bodies landed in Production HC
+        # AND Staffed FTE immediately. A planner mid-typing saw headcount jump;
+        # a row pasted without stage weeks inflated staffing from its start
+        # week to year end, silently. Blank is not zero here: an explicitly
+        # typed 0 still means "no training stage", which is a real thing to
+        # say, and is distinguishable because it is not NaN.
+        _tr_raw = pd.to_numeric(r.get("Training Wks"), errors="coerce")
+        _co_raw = pd.to_numeric(r.get("Coaching Wks"), errors="coerce")
+        if pd.isna(_tr_raw) and pd.isna(_co_raw):
+            continue                      # no pipeline entered yet — not a class
+        actual = pd.to_numeric(r.get("Actual Grads"), errors="coerce")
+        if pd.notna(actual):
+            survived = float(actual)      # actuals replace the modelled survivors
+        else:
+            survived = (size
+                        * (1 - _num(r.get("Training Attr %")) / 100)
+                        * (1 - _num(r.get("Coaching Attr %")) / 100))
+        grad_wk = (idx[r["Class Start Week"]]
+                   + int(_num(_tr_raw))
+                   + int(_num(_co_raw)))
+        if 0 <= grad_wk < len(weeks):
+            adds[grad_wk] += survived
+    return adds
+
+
+def _lob_owns_members(a: dict | None) -> bool:
+    """True when this LOB runs on ITS OWN membership base (user 2026-08-24:
+    "SMB has its own specific membership number") — the org-wide series and
+    the org-wide actuals then never touch its frame."""
+    return bool((a or {}).get("members_own"))
+
+
+def apply_global_members() -> None:
+    """Membership is org-wide BY DEFAULT: one start (actual) → year-end
+    (forecast) spread, shared by every LOB, so per-LOB CPM is the only demand
+    differentiator between lines of business.
+
+    A LOB can OPT OUT (`members_own`, 2026-08-24 — SMB runs on its own
+    business-membership count): its Members column spreads from its OWN
+    start/end, and its "Members (actual)" column is its own history — never
+    mirrored in, never mirrored out.
+
+    For sharing LOBs, "Members (actual)" — the weekly measured membership —
+    is org-wide too: entered in one LOB's grid and mirrored into every
+    sharing LOB here, so the model always sees ONE membership history."""
+    n = _S().n_weeks
+    ms = float(_S().get("members_start", 0.0) or 0.0)
+    me = float(_S().get("members_end", 0.0) or 0.0)
+    members = np.round(np.linspace(ms, me, n), 0)
+    actual = _S().get("members_actual")
+    if actual is None or len(actual) != n:
+        actual = np.full(n, np.nan)
+    for d in _S().lobs.values():
+        dem = d["demand"]
+        if len(dem) != n:
+            continue
+        a = d.get("assumptions") or {}
+        if _lob_owns_members(a):
+            dem["Members"] = np.round(np.linspace(
+                float(a.get("members_start_own", 0.0) or 0.0),
+                float(a.get("members_end_own", 0.0) or 0.0), n), 0)
+            continue                       # its actuals column stays ITS OWN
+        dem["Members"] = members
+        dem["Members (actual)"] = actual
+    _S()["members_actual"] = actual
+
+
+def capture_members_actual(edited: pd.DataFrame) -> bool:
+    """Pull the org-wide actual-membership series out of whichever LOB grid was
+    edited. True when it changed (caller reruns so every LOB shows the same
+    series)."""
+    if "Members (actual)" not in edited.columns:
+        return False
+    new = pd.to_numeric(edited["Members (actual)"], errors="coerce").to_numpy(dtype=float)
+    cur = _S().get("members_actual")
+    if cur is not None and len(cur) == len(new) and np.array_equal(
+            np.nan_to_num(cur, nan=-1.0), np.nan_to_num(new, nan=-1.0)):
+        return False
+    _S()["members_actual"] = new
+    return True
+
+
+def forward_fill_step(prev: pd.DataFrame, edited: pd.DataFrame, col: str) -> bool:
+    """Step-change columns (CPM, LOA): editing a week carries the new value
+    forward to every later week, until a later week is itself edited. Compares
+    the edited grid to its pre-edit state, forward-fills from each changed cell
+    (mutating `edited`), and returns True if anything changed (caller reruns to
+    redraw the grid)."""
+    if col not in edited.columns or len(prev) != len(edited):
+        return False
+    oc = pd.to_numeric(prev[col], errors="coerce").to_numpy(dtype=float)
+    nc = pd.to_numeric(edited[col], errors="coerce").to_numpy(dtype=float)
+    changed = np.where(~np.isclose(oc, nc, equal_nan=True))[0]
+    if len(changed) == 0:
+        return False
+    filled = nc.copy()
+    for i in sorted(changed):  # later edits win the tail they overlap
+        filled[i:] = nc[i]
+    edited[col] = filled
+    return True
+
+
+def week_of_month(iso_week: str) -> int:
+    """Which week of the calendar month this Monday-anchored plan week falls in
+    (1–5), by the day-of-month of its Monday. Days 1–7 → week 1, 8–14 → 2, …"""
+    return (date.fromisoformat(iso_week).day - 1) // 7 + 1
+
+
+def wom_seasonality(weeks: list[str], uplift: dict[int, float]) -> np.ndarray:
+    """Build a weekly Seasonality index from a week-of-month profile: each week
+    gets 1 + uplift%/100 for its WoM position (missing positions → 1.0). The
+    engine normalizes the column afterward, so these are RELATIVE lifts (a peak
+    week pulls volume from the rest; the annual total is preserved)."""
+    return np.array([1.0 + uplift.get(week_of_month(w), 0.0) / 100.0 for w in weeks])
+
+
+def derive_seasonality_from_history(bench: pd.DataFrame | None, lob: str,
+                                    weeks: list[str], min_weeks: int = 8):
+    """Derive a weekly Seasonality index from ACD actual contacts.
+
+    Each full history week's volume is bucketed by ISO week-of-year (averaging
+    across years when more than one is loaded) and divided by the overall mean,
+    so 1.0 = an average week — the same convention as the hand-entered column.
+    Plan weeks with no matching history stay 1.0 and the engine's normalization
+    keeps the annual total fixed either way.
+
+    Returns (index_array, message). index_array is None when there isn't enough
+    trustworthy history. "Full week" is judged against THIS QUEUE'S normal
+    operating pattern (the modal Days Covered), not a hard-coded 7: a Mon-Fri
+    queue's complete weeks show Days Covered = 5, and demanding 7 rejected an
+    entire real history as partial (found in production, 2026-07-13). Truncated
+    boundary weeks (below the queue's norm) are still excluded."""
+    if bench is None or bench.empty or "Actual Contacts" not in bench.columns:
+        return None, ("No ACD history with volume loaded — open the Real Data "
+                      "page first so actuals are available.")
+    b = bench[bench["LOB"] == lob]
+    full = 7
+    if "Days Covered" in b.columns and not b.empty:
+        dc = pd.to_numeric(b["Days Covered"], errors="coerce").dropna()
+        if not dc.empty:
+            full = min(int(dc.mode().max()), 7)   # the queue's normal week
+        # Configured holiday closures lower the bar for their weeks — the
+        # recurring holiday dip is a REAL seasonal shape worth learning.
+        _exp = full - _holiday_allowance(b["Week"])
+        b = b[pd.to_numeric(b["Days Covered"], errors="coerce") >= _exp]
+    vol = b.groupby("Week")["Actual Contacts"].sum(min_count=1).dropna()
+    vol = vol[vol > 0]
+    if len(vol) < min_weeks:
+        return None, (f"Only {len(vol)} full week(s) of ACD history for "
+                      f"**{lob}** (full = {full} operating day(s)/week for this "
+                      f"queue) — need at least {min_weeks} to derive a curve "
+                      "worth trusting. Export more history and reload.")
+    woy = vol.index.map(lambda w: date.fromisoformat(str(w)).isocalendar()[1])
+    rel = vol.groupby(woy).mean()
+    rel = rel / rel.mean()
+    out = np.array([float(rel.get(date.fromisoformat(w).isocalendar()[1], 1.0))
+                    for w in weeks]).round(3)
+    matched = sum(1 for w in weeks
+                  if date.fromisoformat(w).isocalendar()[1] in rel.index)
+    return out, (f"Derived from **{len(vol)}** full history week(s) "
+                 f"(full = {full} operating day(s)/week for this queue) — matched "
+                 f"**{matched}/{len(weeks)}** plan weeks by week-of-year "
+                 "(unmatched weeks stay 1.0).")
+
+
+@functools.lru_cache(maxsize=8192)
+def erlang_c_agents(calls_per_hr: float, aht_sec: float, sl_target_pct: float,
+                    threshold_sec: float, max_occ_pct: float | None = None) -> int:
+    """Minimum concurrent agents to answer `sl_target_pct`% of calls within
+    `threshold_sec`, via Erlang C (no abandonment). `max_occ_pct` additionally
+    caps agent occupancy (a/s) — the planner's occupancy assumption acts as a
+    floor on staffing, not a divisor, because Erlang already prices the idle
+    time needed to hit the SL. Iterative Erlang B keeps it numerically stable
+    at any traffic volume (no factorials).
+
+    Perf (2026-10-28): B(s) is carried forward from B(s-1) — one recursion
+    step per extra agent instead of recomputing from k=1 every time, which was
+    O(s²) per interval. Same float operations in the same order, so the
+    answer is bit-identical (20k random inputs, 0 mismatches); ~19× faster.
+    Memoized per run: the same interval inputs recur across weeks and LOBs."""
+    a = calls_per_hr * aht_sec / 3600.0          # offered load in erlangs
+    if a <= 0 or aht_sec <= 0:
+        return 0
+    s = max(1, int(np.ceil(a)))
+    b = 1.0                                       # Erlang B, recursively
+    for k in range(1, s + 1):
+        b = a * b / (k + a * b)
+    while True:
+        if s > a:
+            pw = b / (1 - (a / s) * (1 - b))      # Erlang C: P(wait > 0)
+            sl = 1 - pw * np.exp(-(s - a) * threshold_sec / aht_sec)
+        else:
+            sl = 0.0                              # unstable queue: SL 0
+        if sl >= sl_target_pct / 100 and (
+                max_occ_pct is None or s == 0 or a / s <= max_occ_pct / 100):
+            return s
+        s += 1
+        b = a * b / (s + a * b)                   # B(s) from B(s-1)
+
+
+def _weekly_assumption(d: pd.DataFrame, col: str, scalar, n: int) -> np.ndarray:
+    """A per-week assumption column, falling back to the scalar assumption.
+
+    Blank cells fall back too, not to zero: a planner clearing one cell means
+    "unchanged", and a 0% shrinkage would silently understate Required FTE for
+    that week — the one direction a staffing model must never guess in."""
+    if col not in d.columns:
+        return np.full(n, float(scalar))
+    v = pd.to_numeric(d[col], errors="coerce").to_numpy(dtype=float)
+    return np.where(np.isnan(v), float(scalar), v)
+
+
+def compute_plan(lob_data: dict, closures=None) -> pd.DataFrame:
+    """`closures` = (closure dict, hours pattern) — see `closure_hours_lost`.
+    None → the session's configured closures (none in bare mode)."""
+    d = lob_data["demand"].copy()
+    roster, nh, a = lob_data["roster"], lob_data["nh"], lob_data["assumptions"]
+    weeks = d["Week"].tolist()
+    n = len(weeks)
+    _cl, _pat = closures if closures is not None else _closure_context()
+
+    # CPM = Calls Per Member per year. Annual contacts = Members × CPM, so the
+    # flat weekly base is Members × CPM ÷ 52. (Blank LOB has CPM=0 → base 0.)
+    # Members: the org-wide forecast spread, but a filled "Members (actual)" cell
+    # REPLACES it for that week (same rule as Attrition (actual) / Actual Grads),
+    # so past weeks hindcast against the membership you really had — which is what
+    # makes measured CPM, and next year's CPM trend, honest.
+    members = pd.to_numeric(d["Members"], errors="coerce")
+    if "Members (actual)" in d.columns:
+        m_act = pd.to_numeric(d["Members (actual)"], errors="coerce")
+        members = m_act.where(m_act.notna(), members)
+    cpm = pd.to_numeric(d["CPM"], errors="coerce")
+    base = pd.Series(
+        np.where(cpm > 0, members * cpm / WEEKS_PER_YEAR, 0.0), index=d.index)
+
+    # Seasonality index reshapes the flat spread WITHOUT changing the annual
+    # total: scale the indices by k so Σ(base × index) == Σ(base). A peak week
+    # thus pulls volume from the rest of the year rather than inflating it.
+    # (All-1.0 → k=1 → no change; missing column → treated as 1.0 for old plans.)
+    if "Seasonality" in d.columns:
+        seas = pd.to_numeric(d["Seasonality"], errors="coerce").fillna(1.0).clip(lower=0)
+    else:
+        seas = pd.Series(1.0, index=d.index)
+    weighted = float((base * seas).sum())
+    k = float(base.sum()) / weighted if weighted > 0 else 1.0
+    model_fcst = base * seas * k
+    forecast = d["Fcst Override"].fillna(model_fcst)
+    workload_hrs = forecast * d["AHT (sec)"] / 3600 * (1 + a["workload_margin_pct"] / 100)
+
+    # Shrinkage is PER WEEK (user 2026-08-11: "we keep the previous weeks with
+    # the old numbers and update future weeks with the new numbers" — a step
+    # change held until revised, exactly like CPM and AHT). The scalar
+    # assumption remains the seed and the fallback for plans saved before the
+    # column existed.
+    #
+    # Why not just average it: shrinkage sits in the DENOMINATOR, so Required
+    # FTE is convex in it and an average always understates slightly (~0.1% at
+    # a realistic spread — ignorable). The real cost is per WEEK. Modelled
+    # against a 32/35.5/38% trended year, a single average was within 0.11% on
+    # the annual figure but individual weeks landed between -10.6 and +12.8
+    # FTE out — so the heatmap and the worst-week verdict, which are the whole
+    # point of the page, pointed at the wrong weeks.
+    shr_arr = _weekly_assumption(d, "Shrinkage %", a["shrinkage_pct"], n)
+    prod_hrs_per_fte_arr = (
+        a["paid_hours_per_week"] * (1 - shr_arr / 100) * (a["occupancy_pct"] / 100))
+    # A 100% shrinkage entry would divide by zero; treat it as "no productive
+    # time" and let Required FTE go NaN rather than infinite.
+    workload_req = workload_hrs / np.where(prod_hrs_per_fte_arr > 0,
+                                           prod_hrs_per_fte_arr, np.nan)
+    # The displayed "Available Hrs/FTE" row follows the same weekly series.
+    prod_hrs_per_fte = prod_hrs_per_fte_arr
+
+    # Erlang C basis: concurrent agents to hit the SL target during open hours,
+    # converted to on-roll FTE. Occupancy is NOT re-applied as a divisor here —
+    # Erlang's s already includes the idle time the SL demands; the occupancy
+    # assumption only caps a/s. Margin is applied to volume, as in workload.
+    open_hrs = float(a.get("open_hrs_week", 60.0))
+    # Holiday closures (2026-09-08): a closed day takes its normal open hours
+    # out of the week — Erlang spreads the volume over what is left, and the
+    # same hours come out of Staffed FTE below. Required on the workload basis
+    # is untouched: the demand side already dips in a holiday week.
+    closed_hrs = closure_hours_lost(weeks, open_hrs, _cl, _pat)
+    open_wk = np.maximum(open_hrs - closed_hrs, 0.0)
+    sl_t = float(a.get("sl_target_pct", 80.0))
+    sl_sec = float(a.get("sl_threshold_sec", 40.0))
+    seat_hrs_arr = a["paid_hours_per_week"] * (1 - shr_arr / 100)
+    aht_arr = pd.to_numeric(d["AHT (sec)"], errors="coerce").fillna(0).to_numpy()
+    fcst_arr = pd.to_numeric(forecast, errors="coerce").fillna(0).to_numpy()
+    erlang_req = np.zeros(n)
+    if open_hrs > 0:
+        for i in range(n):
+            if seat_hrs_arr[i] <= 0:
+                erlang_req[i] = np.nan
+                continue
+            if open_wk[i] <= 0:          # closed every day it would have run
+                erlang_req[i] = 0.0
+                continue
+            cph = fcst_arr[i] * (1 + a["workload_margin_pct"] / 100) / open_wk[i]
+            agents = erlang_c_agents(cph, aht_arr[i], sl_t, sl_sec,
+                                     max_occ_pct=a["occupancy_pct"])
+            erlang_req[i] = agents * open_wk[i] / seat_hrs_arr[i]
+
+    required_fte = (pd.Series(erlang_req, index=d.index)
+                    if a.get("req_basis", "workload") == "erlang" else workload_req)
+
+    wk_attr_rate = a["annual_attrition_pct"] / 100 / 52
+    adds = nh_production_adds(weeks, nh)
+    # Actualized attrition: a filled "Attrition (actual)" cell REPLACES the
+    # modeled rate for that week (user decision 2026-07-12) — past weeks become
+    # truth, future weeks stay forecast, and the walk self-corrects. Blank/NaN
+    # in a FUTURE week = use the rate. Does NOT forward-fill: departures are
+    # one-time events.
+    # A blank week that has fully ELAPSED means nobody left (0, user decision
+    # 2026-07-14): real weeks lose 0 or 1-2 people, never the modelled 0.54
+    # average, so once departures are recorded as they happen the walk is an
+    # actual headcount ledger. The weekly checklist counts these assumed-zero
+    # weeks (a recording lapse must be visible, never a silent guess), and
+    # measured_attrition_pct deliberately ignores them — entered weeks only —
+    # so Adopt can't learn a falsely low rate from missing data.
+    attr_actual = (pd.to_numeric(roster["Attrition (actual)"], errors="coerce")
+                   .to_numpy(dtype=float)
+                   if "Attrition (actual)" in roster.columns
+                   else np.full(n, np.nan))
+    attr_actual = np.where(_weeks_passed(weeks) & np.isnan(attr_actual),
+                           0.0, attr_actual)
+    # Roster columns are planner-typed: a cell left blank is "none", not
+    # "unknown". Transfers has always been coerced this way; LOA and the walk's
+    # own transfer read were not, so ONE blank LOA cell produced a NaN week in
+    # Staffed FTE (field report 2026-07-30). Same rule as the half-typed
+    # new-hire rows: never read a grid cell raw.
+    loa_arr = pd.to_numeric(roster["LOA"], errors="coerce").fillna(0).to_numpy(dtype=float)
+    xfer_arr = pd.to_numeric(roster["Transfers +/-"], errors="coerce") \
+                 .fillna(0).to_numpy(dtype=float)
+    # Mentors: agents on roll but off the phones coaching new-hire classes.
+    # Learning & Development says how many they are taking; the planner types
+    # that number. Deliberately NOT derived from the NH grid — how many mentors
+    # a class needs is L&D's call, varies by class, and modelling it from class
+    # size would replace a measured input with a guess (backlog 2026-07-31).
+    ment_arr = (pd.to_numeric(roster["Mentors"], errors="coerce").fillna(0)
+                  .to_numpy(dtype=float)
+                if "Mentors" in roster.columns else np.zeros(n))
+    # The walk is FULL-TIME ONLY (user 2026-08-13: "part-time barely ever has
+    # any attrition"). `starting_hc` is the FT count and `starting_hc_pt` the
+    # PT count — typed COUNTS, not a percentage split; the old `ft_pct` model
+    # attrited part-timers with everyone else and put drift into Staffed FTE.
+    # Transfers and graduating classes are full-time hires, so they land in
+    # the FT walk too; part-time rides flat until the planner changes it.
+    hc_ft = np.zeros(n)
+    attrition = np.zeros(n)
+    # The MODELLED figure for every week — rate × start-of-week FT — kept even
+    # where a recorded actual replaced it in the walk (2026-09-16, user: "where
+    # can I see actual attrition trend vs projected"). It runs on the REAL
+    # walk's base, so cumulative actual − cumulative modelled is rate error
+    # alone, not headcount drift compounding on top of it.
+    attrition_model = np.zeros(n)
+    prev = float(a["starting_hc"] or 0)
+    for i in range(n):
+        attrition_model[i] = prev * wk_attr_rate
+        attrition[i] = (float(attr_actual[i]) if not np.isnan(attr_actual[i])
+                        else attrition_model[i])
+        prev = prev - attrition[i] + xfer_arr[i] + adds[i]
+        hc_ft[i] = prev
+    # Part-time is its OWN walk since 2026-09-04 (user: "I need part time
+    # attrition so that it affects them differently for actuals" and "when we
+    # hire new part time people ... I can't adjust the starting headcount if
+    # it's in the middle of the year"). Same shape as the FT walk, separately
+    # parameterised: its own rate (`annual_attrition_pct_pt`, default 0 — the
+    # 08-13 finding that part-time barely attrites still holds as the
+    # DEFAULT, it is just no longer hard-wired), its own recorded departures
+    # (`PT Attrition (actual)`, replaces the modelled figure that week; blank
+    # elapsed week = 0, like the FT rule), and `PT Hires +/-` for mid-year
+    # adds or reductions (a bounded event that lands in its week — no fill).
+    # Classes and transfers still land in FT: they are full-time hires.
+    wk_attr_rate_pt = float(a.get("annual_attrition_pct_pt", 0.0) or 0.0) / 100 / 52
+    pt_actual = (pd.to_numeric(roster["PT Attrition (actual)"], errors="coerce")
+                 .to_numpy(dtype=float)
+                 if "PT Attrition (actual)" in roster.columns else np.full(n, np.nan))
+    pt_actual = np.where(_weeks_passed(weeks) & np.isnan(pt_actual), 0.0, pt_actual)
+    pt_hires = (pd.to_numeric(roster["PT Hires +/-"], errors="coerce").fillna(0)
+                .to_numpy(dtype=float)
+                if "PT Hires +/-" in roster.columns else np.zeros(n))
+    pt_hc = np.zeros(n)
+    attrition_pt = np.zeros(n)
+    attrition_pt_model = np.zeros(n)
+    prev_pt = float(a.get("starting_hc_pt", 0.0) or 0.0)
+    for i in range(n):
+        attrition_pt_model[i] = prev_pt * wk_attr_rate_pt
+        attrition_pt[i] = (float(pt_actual[i]) if not np.isnan(pt_actual[i])
+                           else attrition_pt_model[i])
+        prev_pt = prev_pt - attrition_pt[i] + pt_hires[i]
+        pt_hc[i] = prev_pt
+    hc = hc_ft + pt_hc
+
+    # NH ramp: grads count as bodies (hc, attrition) but deliver partial FTE
+    # for their first ramp_weeks in production — linear from ramp_start_pct to
+    # 100%. Cohorts decay at the weekly attrition rate while ramping so the
+    # discount tracks survivors, not the original class size. ramp_weeks=0 → off.
+    ramp_w = int(a.get("ramp_weeks", 0) or 0)
+    ramp_start = float(a.get("ramp_start_pct", 60.0))
+    ramp_discount = np.zeros(n)
+
+    def _ramp_cohort(j: int, size: float, weeks_to_full: int, start_pct: float):
+        for k in range(min(weeks_to_full, n - j)):
+            prod = (start_pct + (100 - start_pct) * k / weeks_to_full) / 100
+            surviving = size * (1 - wk_attr_rate) ** k
+            ramp_discount[j + k] += surviving * (1 - prod)
+
+    if ramp_w > 0:
+        for j in range(n):                       # NH cohort graduating week j
+            if adds[j] > 0:
+                _ramp_cohort(j, adds[j], ramp_w, ramp_start)
+
+    # Transfer ramp (interims): agents arriving on a line they don't know
+    # deliver partial FTE briefly. Only FRESH inflows ramp — an inflow that
+    # reverses this LOB's own earlier outflow is a returning agent coming
+    # home at full weight (the interim round-trip on the donor side).
+    t_ramp_w = int(a.get("transfer_ramp_weeks", 2) or 0)
+    t_start = float(a.get("transfer_ramp_start_pct", 75.0))
+    if t_ramp_w > 0:
+        tr_arr = xfer_arr
+        out_bal = 0.0
+        for j in range(n):
+            if tr_arr[j] < 0:
+                out_bal += -tr_arr[j]
+            elif tr_arr[j] > 0:
+                fresh = tr_arr[j] - min(tr_arr[j], out_bal)
+                out_bal -= min(tr_arr[j], out_bal)
+                if fresh > 0:
+                    _ramp_cohort(j, fresh, t_ramp_w, t_start)
+
+    # Mentors are bodies on roll (they stay in Production HC and keep attriting)
+    # but deliver no phone capacity while they mentor — same shape as LOA.
+    # Part-time heads deliver less than an FTE (user confirmed 2026-08-12 that
+    # starting headcount is PEOPLE, not FTE). Since 2026-08-13 the split is
+    # typed COUNTS, not a percentage: `starting_hc_pt` part-timers sit outside
+    # the attrition walk and each contributes pt-hours ÷ paid-hours of an FTE.
+    # LOA and Mentors come out of the FULL-TIME line — mentors are experienced
+    # agents by definition, and a percentage allocation of leave against a
+    # non-attriting flat PT count would be precision the inputs don't have.
+    #
+    # Ratio is CLAMPED at 1.0. The migration seeds pt hours equal to full-time
+    # so existing plans are unchanged, and a later cut to `paid_hours_per_week`
+    # must not leave part-timers worth MORE than a full-timer.
+    _paid = float(a.get("paid_hours_per_week", 40.0) or 0.0)
+    _pt_hrs = float(a.get("pt_hours_per_week", _paid) or 0.0)
+    _pt_ratio = min(1.0, _pt_hrs / _paid) if _paid > 0 else 1.0
+    _available = hc - loa_arr - ment_arr
+    pt_discount = pt_hc * (1 - _pt_ratio)
+
+    # Coaching-lab new hires TAKE CALLS at partial productivity (user
+    # 2026-08-13). Until now trainees were invisible until graduation, so the
+    # coaching weeks understated capacity — the opposite direction from every
+    # other correction here, and worth saying so.
+    #
+    # A TYPED weekly headcount rather than something derived from the class
+    # grid, and that is the point: it also represents cohorts that started
+    # LAST year and are still in the lab in January. Those classes are not in
+    # this year's grid at all, so nothing derived could see them, and the user
+    # reports exactly that bleed-in wrecking early-year reconciliation.
+    #
+    # Deliberately NOT in Production HC: the class adds those people on its
+    # graduation week, and counting them here as well would double them. It IS
+    # in Overall HC, because the org is paying them — and the supervisor and
+    # lead ratios divide by the walking agent count, not Overall HC, so those
+    # rows are untouched.
+    lab_arr = (pd.to_numeric(roster["NH Lab HC"], errors="coerce").fillna(0)
+                 .to_numpy(dtype=float)
+               if "NH Lab HC" in roster.columns else np.zeros(n))
+    lab_pct = float(a.get("lab_productivity_pct", 50.0) or 0.0) / 100
+    lab_fte = lab_arr * lab_pct
+    staffed_open = _available - pt_discount - ramp_discount + lab_fte
+    # Closure Discount (user 2026-09-08): everything productive that week
+    # loses the same share of its hours as the center did — Thanksgiving week
+    # on a 64-hour queue is 52/64 of a normal week. A SUPPLY fact, not a
+    # shrinkage assumption: shrinkage sits in the Required denominator and
+    # forward-fills, both wrong for a one-week closure.
+    closure_share = (closed_hrs / open_hrs) if open_hrs > 0 else np.zeros(n)
+    closure_discount = staffed_open * np.clip(closure_share, 0.0, 1.0)
+    staffed = staffed_open - closure_discount
+    net = staffed - required_fte
+    # A cleared AHT (0) is a legitimate state — it is what a fresh rollover
+    # leaves behind — so guard the division rather than emitting NaN and a
+    # RuntimeWarning into the planner's console on every rerun.
+    _aht_v = pd.to_numeric(d["AHT (sec)"], errors="coerce").to_numpy(dtype=float)
+    capacity_calls = np.where(
+        _aht_v > 0, staffed * prod_hrs_per_fte * 3600 / np.where(_aht_v > 0, _aht_v, 1.0),
+        np.nan)
+
+    # Support staff (the legacy plan rows): flat per-LOB counts the planner enters; the
+    # RATIO rows are computed (walking agents ÷ count) so drift stays visible
+    # as attrition/hiring moves headcount. Informational — sups/leads take no
+    # calls, so Staffed/Net are untouched; Overall HC = what the org pays for.
+    def _ros_col(col, legacy_key):
+        if col in roster.columns:
+            return pd.to_numeric(roster[col], errors="coerce").fillna(0).to_numpy(dtype=float)
+        return np.full(n, float(a.get(legacy_key, 0.0) or 0.0))  # pre-column snapshots
+    sups = _ros_col("Supervisors", "supervisors")
+    leads = _ros_col("Leads/Project", "leads")
+    support = sups + leads
+    sup_ratio = np.where(sups > 0, hc / np.where(sups > 0, sups, 1.0), 0.0)
+    lead_ratio = np.where(leads > 0, hc / np.where(leads > 0, leads, 1.0), 0.0)
+
+    # Available Hours = productive hours one FTE delivers per week (the Required-FTE
+    # denominator). FT/PT split mirrors the legacy model's Full-time/Part-time rows.
+    return pd.DataFrame(
+        {
+            "Week": weeks,
+            "Model Forecast": model_fcst.round(0),
+            "Forecast (final)": forecast.round(0),
+            "Workload (hrs)": workload_hrs.round(1),
+            "Available Hrs/FTE": np.round(prod_hrs_per_fte_arr, 1),
+            "Required FTE": pd.Series(required_fte).round(1).to_numpy(),
+            "Workload Req FTE": workload_req.round(1),
+            "Erlang Req FTE": np.round(erlang_req, 1),
+            # END-of-week headcount: that week's departures are already out.
+            "Production HC": hc.round(1),
+            # START-of-week headcount — the SAME walk, reported one step
+            # earlier. Many spreadsheets (ours included) carry headcount at the
+            # start of the week, which made every week look ~1 week of
+            # attrition apart from this one for no reason either side was
+            # wrong (field report 2026-08-13). Both are now on the page, so a
+            # comparison lines up without anyone re-deriving the convention.
+            # Informational: nothing downstream reads it.
+            "Production HC (start)": np.round(
+                np.concatenate(([float(a["starting_hc"] or 0)
+                                 + float(a.get("starting_hc_pt", 0.0) or 0.0)],
+                                hc[:-1])), 1),
+            # Real walks now, not a percentage split of the total: FT is the
+            # attrition walk, PT is the flat typed count. FT gets BOTH
+            # conventions like the total does — the team's workbook carries
+            # start-of-week FULL-TIME headcount, and without this row the
+            # comparison forced mental arithmetic that double-deducted a
+            # leaver (2026-08-13: "shouldn't Jan 5 be 234?" — no: 235,
+            # because Dec-29's end-of-week 235 already excludes them).
+            "Prod HC — FT (start)": np.round(
+                np.concatenate(([float(a["starting_hc"] or 0)],
+                                hc_ft[:-1])), 1),
+            "Prod HC — FT": hc_ft.round(1),
+            "Prod HC — PT": pt_hc.round(1),
+            "Supervisors": sups,
+            "Supervisor Ratios": np.round(sup_ratio, 1),
+            "Leads/Project": leads,
+            "Leads/Project Ratios": np.round(lead_ratio, 1),
+            "Support Staff": support,
+            "Overall HC": (hc + support + lab_arr).round(1),
+            "Attrition": attrition.round(2),
+            "Attrition (actual)": np.round(attr_actual, 2),   # blank where modelled
+            "Attrition (modelled)": np.round(attrition_model, 2),   # rate × start, every week
+            # The remaining walk term, surfaced so the whole identity
+            # (start − attrition + transfers + grads = end) is auditable from
+            # ONE table — the user chased a 4-FTE week-over-week drop with
+            # this row invisible (2026-08-13). Echo of the roster input.
+            "Transfers +/-": xfer_arr.round(1),
+            "NH Grads": adds.round(1),
+            # The part-time walk's own terms, so PT (start − attrition +
+            # hires = end) is auditable from the same table as FT.
+            "Attrition — PT": attrition_pt.round(2),
+            "PT Attrition (actual)": np.round(pt_actual, 2),   # blank where modelled
+            "Attrition — PT (modelled)": np.round(attrition_pt_model, 2),
+            "PT Hires +/-": pt_hires.round(1),
+            "Ramp Discount": np.round(ramp_discount, 1),
+            "PT Discount": np.round(pt_discount, 1),
+            "Closure Discount": np.round(closure_discount, 1),
+            "NH Lab HC": lab_arr,
+            "Lab FTE": np.round(lab_fte, 1),
+            "LOA": loa_arr,
+            "Mentors": ment_arr,
+            "Staffed FTE": staffed.round(1),
+            "Net FTE": net.round(1),
+            "Volume Capacity": capacity_calls.round(0),
+        }
+    )
+
+
+def consolidated_plan(lobs: dict) -> pd.DataFrame:
+    plans = {lob: compute_plan(d) for lob, d in lobs.items()}
+    first = next(iter(plans.values()))
+    out = pd.DataFrame({"Week": first["Week"]})
+    for col in ["Forecast (final)", "Workload (hrs)", "Required FTE", "Staffed FTE", "Net FTE"]:
+        out[col] = sum(p[col].to_numpy() for p in plans.values()).round(1)
+    return out
+
+
+def measured_nh_washout(nh: pd.DataFrame) -> tuple[float, float, int, float] | None:
+    """(actual washout %, planned washout %, classes, hired) across classes that
+    have an `Actual Grads` figure. Actual = 1 − Σgrads ÷ Σsize; planned = the
+    same classes' stage-attrition prediction. Calibrates the stage assumptions
+    WITHOUT pretending to know which stage lost people — grads alone can't say,
+    so this is a readout, not an auto-adopt."""
+    if nh is None or nh.empty or "Actual Grads" not in nh.columns:
+        return None
+    d = nh.dropna(subset=["Class Start Week"]).copy()
+    act = pd.to_numeric(d.get("Actual Grads"), errors="coerce")
+    d = d[act.notna()]
+    if d.empty:
+        return None
+    size = pd.to_numeric(d["Class Size"], errors="coerce").fillna(0)
+    grads = pd.to_numeric(d["Actual Grads"], errors="coerce").fillna(0)
+    tot = float(size.sum())
+    if tot <= 0:
+        return None
+    planned = float((size
+                     * (1 - pd.to_numeric(d["Training Attr %"], errors="coerce").fillna(0) / 100)
+                     * (1 - pd.to_numeric(d["Coaching Attr %"], errors="coerce").fillna(0) / 100)
+                     ).sum())
+    return ((1 - float(grads.sum()) / tot) * 100,
+            (1 - planned / tot) * 100, int(len(d)), tot)
+
+
+HOLIDAYS_FILE_NAME = "holidays.json"
+
+
+def _holidays_path() -> Path:
+    return collab.TEAM_DIR / HOLIDAYS_FILE_NAME      # team config: the share
+
+
+# The org's normal day: Mon-Fri 07:00-19:00 and Saturday 09:00-13:00 for every
+# queue but Wires (user 2026-07-13). A closure is worth the hours that day would
+# normally have been open, so these two numbers are what a closure costs.
+DEFAULT_WEEKDAY_HOURS = 12.0
+
+
+DEFAULT_SATURDAY_HOURS = 4.0
+
+
+def _parse_holidays_file(raw) -> tuple[dict[str, float], tuple[float, float]]:
+    """`holidays.json` → ({ISO date: hours OPEN that day}, (weekday hrs, Saturday
+    hrs)). Two shapes on disk: the ORIGINAL list of dates (every entry a full
+    closure, default pattern) and the dict form written since 2026-09-08 —
+    {"closures": ["2026-11-26", {"date": "2026-12-24", "open_hours": 7}],
+    "weekday_hours": 12, "saturday_hours": 4}. 0 hours open = closed all day;
+    Christmas Eve at 7 is a partial day. Unreadable entries are skipped, never
+    guessed."""
+    closures: dict[str, float] = {}
+    pattern = (DEFAULT_WEEKDAY_HOURS, DEFAULT_SATURDAY_HOURS)
+    if isinstance(raw, dict):
+        items = raw.get("closures", [])
+        try:
+            pattern = (float(raw.get("weekday_hours", DEFAULT_WEEKDAY_HOURS)),
+                       float(raw.get("saturday_hours", DEFAULT_SATURDAY_HOURS)))
+        except (TypeError, ValueError):
+            pass
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        items = []
+    for it in items:
+        try:
+            if isinstance(it, dict):
+                dt = date.fromisoformat(str(it.get("date"))).isoformat()
+                hrs = float(it.get("open_hours", 0.0) or 0.0)
+            else:
+                dt = date.fromisoformat(str(it)).isoformat()
+                hrs = 0.0
+        except (TypeError, ValueError):
+            continue
+        closures[dt] = max(0.0, hrs)
+    return closures, pattern
+
+
+def _parse_closure_lines(text: str) -> tuple[dict[str, float], list[str]]:
+    """The expander's typed lines: `YYYY-MM-DD` (closed all day) or
+    `YYYY-MM-DD 7` / `YYYY-MM-DD, 7` (open that many hours). Returns
+    (closures, bad lines) — a bad line is NAMED, never silently dropped."""
+    good: dict[str, float] = {}
+    bad: list[str] = []
+    for ln in text.splitlines():
+        t = ln.strip()
+        if not t:
+            continue
+        parts = [x for x in re.split(r"[\s,;]+", t) if x]
+        try:
+            dt = date.fromisoformat(parts[0]).isoformat()
+            hrs = float(parts[1]) if len(parts) > 1 else 0.0
+            if len(parts) > 2 or hrs < 0 or hrs > 24:
+                raise ValueError
+        except (ValueError, IndexError):
+            bad.append(t)
+            continue
+        good[dt] = hrs
+    return good, bad
+
+
+def _format_closure_lines(closures: dict[str, float]) -> str:
+    """Inverse of `_parse_closure_lines`: one line per closure, a full closure as
+    the bare date (what the file always held), a partial day as `date hours`."""
+    return "\n".join(f"{d} {h:g}" if h > 0 else d for d, h in sorted(closures.items()))
+
+
+def _ensure_closures_loaded() -> None:
+    if "closures" in _S() and "hours_pattern" in _S():
+        return
+    try:
+        raw = json.loads(_holidays_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = None
+    closures, pattern = _parse_holidays_file(raw)
+    _S()["closures"] = closures
+    _S()["hours_pattern"] = pattern
+
+
+def load_closures() -> dict[str, float]:
+    """Org-wide closures, team-shared next to the app: {ISO date: hours the
+    center was OPEN that day} (0 = closed). Since 2026-09-08 a closure is also
+    a SUPPLY fact — its lost open hours come out of Staffed FTE for that week
+    (`closure_hours_lost`), so a holiday week no longer reads as surplus."""
+    _ensure_closures_loaded()
+    return _S()["closures"]
+
+
+def load_hours_pattern() -> tuple[float, float]:
+    """(weekday open hours, Saturday open hours) for the org — what a closure on
+    that weekday costs. Sunday is never open."""
+    _ensure_closures_loaded()
+    wd, sat = _S()["hours_pattern"]
+    return float(wd), float(sat)
+
+
+def load_holidays() -> list[str]:
+    """FULL closure dates (ISO) — the Days Covered view of the closures. A
+    closed holiday makes a week legitimately one day short of the queue's norm,
+    and the partial-week logic must not treat it as a truncated export (field
+    finding 2026-07-16: 'for holidays it freaks out because we are closed').
+    A PARTIAL day (Christmas Eve open 7 hours) is deliberately NOT here: the
+    queue was open, the ACD export covers the day, so the week's day count is
+    not short — only its hours are, and that is the engine's business."""
+    return sorted(d for d, h in load_closures().items() if h <= 0)
+
+
+def closure_hours_lost(weeks, open_hrs_week: float, closures: dict[str, float],
+                       pattern: tuple[float, float]) -> np.ndarray:
+    """Per plan week: open hours the LOB LOSES to configured closures.
+
+    Each closure costs (that weekday's normal hours − hours open), clamped at
+    0: a weekday is worth the org's weekday hours, Saturday its Saturday
+    hours, Sunday nothing. The LOB's own `open_hrs_week` says which of those
+    days it runs — 64 = five weekdays plus the 4-hour Saturday, 60 = Mon-Fri
+    only (Wires) — so a Saturday closure costs a 60-hour queue nothing, and a
+    LOB entered below 5 × weekday hours is treated as shorter weekdays with no
+    Saturday rather than as impossible. Pure: no session, no clock."""
+    n = len(weeks)
+    out = np.zeros(n)
+    if not closures or open_hrs_week <= 0:
+        return out
+    wd_org, sat_org = float(pattern[0]), float(pattern[1])
+    if open_hrs_week >= 5 * wd_org:
+        wd_lob, sat_lob = wd_org, min(sat_org, max(0.0, open_hrs_week - 5 * wd_org))
+    else:
+        wd_lob, sat_lob = open_hrs_week / 5, 0.0
+    day_hours = [wd_lob] * 5 + [sat_lob, 0.0]          # Mon..Sun
+    parsed = []
+    for dt, open_hrs in closures.items():
+        try:
+            parsed.append((date.fromisoformat(str(dt)), float(open_hrs or 0.0)))
+        except (TypeError, ValueError):
+            continue
+    if not parsed:
+        return out
+    for i, w in enumerate(weeks):
+        try:
+            monday = date.fromisoformat(str(w))
+        except (TypeError, ValueError):
+            continue
+        sunday = monday + timedelta(days=6)
+        for dt, open_hrs in parsed:
+            if monday <= dt <= sunday:
+                out[i] += max(0.0, day_hours[dt.weekday()] - open_hrs)
+    return out
+
+
+def _closure_context() -> tuple[dict[str, float], tuple[float, float]]:
+    """What `compute_plan` uses when the caller passes nothing: the session's
+    closures inside a Streamlit run, and NO closures in bare mode (a check
+    script or a plain import — session state does not exist there, and the
+    engine must not spam the console asking for it)."""
+    if (not _live()):
+        return {}, (DEFAULT_WEEKDAY_HOURS, DEFAULT_SATURDAY_HOURS)
+    return load_closures(), load_hours_pattern()
+
+
+def _holidays_in_week(week_iso) -> int:
+    """How many configured closure dates fall inside this Mon-anchored week."""
+    hols = load_holidays()
+    if not hols:
+        return 0
+    try:
+        monday = date.fromisoformat(str(week_iso))
+    except ValueError:
+        return 0
+    return sum(1 for h in hols
+               if monday <= date.fromisoformat(h) <= monday + timedelta(days=6))
+
+
+def _holiday_allowance(weeks: pd.Series) -> pd.Series:
+    """Per-row day allowance: a week containing N closures expects N fewer
+    covered days. Approximation: a closure on a day a queue doesn't operate
+    (Saturday holiday vs a Mon-Fri queue) still grants the allowance — that
+    errs toward INCLUDING a week, never excluding a legitimate one."""
+    if not load_holidays():
+        return pd.Series(0, index=weeks.index)
+    return weeks.map(_holidays_in_week)
+
+
+def _drop_partial_weeks(b: pd.DataFrame) -> pd.DataFrame:
+    """Benchmark rows below the queue's normal week (modal Days Covered, per
+    LOB — the same norm seasonality-derive and the Real Data warning use) are
+    truncated exports or the in-progress week. Comparing them against a full
+    plan week fabricates variance — the overlay line plummets and Var explodes
+    (user 2026-07-14) — so every benchmark consumer drops them here, at the
+    one choke point. The Real Data page still shows and flags them."""
+    if b.empty or "Days Covered" not in b.columns:
+        return b
+    dc = pd.to_numeric(b["Days Covered"], errors="coerce")
+    norm = dc.groupby(b["LOB"]).transform(lambda x: x.mode().max())
+    norm = norm - _holiday_allowance(b["Week"])   # closures aren't truncation
+    return b[dc >= norm]
+
+
+CARD_RECENT_WEEKS = 4      # smooth enough that one quiet week on a thin queue
+
+
+def _plan_vs_actual(lob: str, plan: pd.DataFrame) -> dict | None:
+    """Volume / AHT / SL — actual against plan, over the last
+    `CARD_RECENT_WEEKS` complete weeks AND year to date (user ask 2026-08-04:
+    both, so a card shows drift and the running position together).
+
+    Only COMPLETE weeks count, through `_drop_partial_weeks` — the one choke
+    point that judges a week against its own queue's operating pattern minus
+    holiday closures. A truncated export week compared against a full plan week
+    manufactures a volume miss that never happened.
+
+    SL is measured against the LOB's TARGET, not a plan: the plan carries no
+    forecast service level, and the target is the thing the team actually
+    commits to. Volume and AHT are against the plan's own numbers for the SAME
+    weeks, weighted by the SAME contacts, so neither side is an average of a
+    different set of weeks.
+
+    None when there is no usable history — the card must print an em dash
+    rather than a fabricated 0%."""
+    sw = _S().get("acd_weekly")
+    if sw is None or sw.empty or "Actual Contacts" not in sw.columns:
+        return None
+    b = _drop_partial_weeks(sw[sw["LOB"] == lob])
+    if b.empty:
+        return None
+    pf = plan.set_index("Week")
+    d = (_S().lobs.get(lob) or {}).get("demand")
+    if d is None or "AHT (sec)" not in d.columns:
+        return None
+    dem = d.set_index("Week")
+    b = b[b["Week"].isin(pf.index)]
+    if b.empty:
+        return None
+    b = b.groupby("Week", as_index=False).sum(numeric_only=True) \
+         if b["Week"].duplicated().any() else b
+    b = b.sort_values("Week")
+    tgt = float((_S().lobs[lob]["assumptions"] or {})
+                .get("sl_target_pct") or 0) or np.nan
+
+    def _w(vals, wts):
+        v = pd.to_numeric(pd.Series(list(vals)), errors="coerce")
+        w = pd.to_numeric(pd.Series(list(wts)), errors="coerce").fillna(0)
+        m = v.notna() & (w > 0)
+        return float((v[m] * w[m]).sum() / w[m].sum()) if m.any() else np.nan
+
+    def agg(rows):
+        wks = rows["Week"].tolist()
+        if not wks:
+            return None
+        wt = pd.to_numeric(rows["Actual Contacts"], errors="coerce").fillna(0)
+        act_vol = float(pd.to_numeric(rows["Actual Contacts"],
+                                      errors="coerce").sum(min_count=1))
+        plan_vol = float(pd.to_numeric(pf.loc[wks, "Forecast (final)"],
+                                       errors="coerce").sum())
+        aht_a = _w(rows.get("Actual AHT (sec)", []), wt)
+        aht_p = _w(dem.loc[wks, "AHT (sec)"], wt)
+        return {
+            "weeks": len(wks),
+            "vol_pct": ((act_vol - plan_vol) / plan_vol * 100
+                        if plan_vol else np.nan),
+            "aht_d": aht_a - aht_p if pd.notna(aht_a) and pd.notna(aht_p) else np.nan,
+            "sl": _w(rows.get("Actual SL %", []), wt),
+        }
+
+    return {"recent": agg(b.tail(CARD_RECENT_WEEKS)), "ytd": agg(b),
+            "sl_target": tgt}
+
+
+def _partial_bench_weeks(lob: str | None) -> list[str]:
+    """The distinct partial feed weeks _drop_partial_weeks is hiding for this
+    LOB (or all LOBs) — so pages can SAY they excluded them, never silently."""
+    out: set[str] = set()
+    for key in ("acd_weekly",):
+        bench = _S().get(key)
+        if bench is None or bench.empty or "Days Covered" not in bench.columns:
+            continue
+        b = bench if lob is None else bench[bench["LOB"] == lob]
+        if b.empty:
+            continue
+        dc = pd.to_numeric(b["Days Covered"], errors="coerce")
+        norm = dc.groupby(b["LOB"]).transform(lambda x: x.mode().max())
+        norm = norm - _holiday_allowance(b["Week"])
+        out.update(str(w) for w in b.loc[dc < norm, "Week"])
+    return sorted(out)
+
+
+# Per-run memo for `_bench_series` (perf 2026-10-28: the Executive View asked
+# for the same series ~40 times a run, each a filter + a groupby mode). The
+# main script re-executes every run, so this dict is fresh every run. A hit
+# also requires the SAME frame object (`is`, with the frame held in the memo
+# so its id cannot be reused): `refresh_acd_rollup` or a Real Data visit can
+# swap `acd_weekly` mid-run, and a stale series must never be served.
+_BS_MEMO: dict = {}
+
+
+def _bench_series(key: str, col: str, lob: str | None, weeks) -> pd.Series | None:
+    if (not _live()):
+        # Bare mode (a check importing the module): no run boundary to scope
+        # the memo to, and frames are mutated in place between calls.
+        return _bench_series_uncached(key, col, lob, weeks)
+    bench = _S().get(key)
+    mk = (key, col, lob, tuple(weeks))
+    hit = _BS_MEMO.get(mk)
+    if hit is None or hit[0] is not bench:
+        hit = _BS_MEMO[mk] = (bench, _bench_series_uncached(key, col, lob, weeks))
+    return None if hit[1] is None else hit[1].copy()
+
+
+def _bench_series_uncached(key: str, col: str, lob: str | None, weeks
+                           ) -> pd.Series | None:
+    """Pull a persisted ACD benchmark column, aligned to the plan weeks.
+
+    `lob=None` sums across all LOBs (for the consolidated view). Returns None if
+    the benchmark isn't loaded or has no weeks overlapping the plan horizon.
+    Partial feed weeks are excluded (see _drop_partial_weeks).
+    """
+    bench = _S().get(key)
+    if bench is None or bench.empty or col not in bench.columns:
+        return None
+    b = bench if lob is None else bench[bench["LOB"] == lob]
+    b = _drop_partial_weeks(b)
+    if b.empty:
+        return None
+    s = b.groupby("Week")[col].sum(min_count=1)  # all-NaN week stays NaN, not 0
+    aligned = s.reindex(weeks)
+    return aligned if aligned.notna().any() else None
+
+
+def demand_supply_fte(lob_names: list[str], weeks: list[str],
+                      plans: dict | None = None) -> dict:
+    """Required and Staffing, planned and actual, summed over `lob_names` —
+    all in the PLAN'S OWN FTE, the numbers on the Capacity Plan grid.
+
+    Basis (changed 2026-11-12, user: "the values showing on the graph are
+    nowhere to be found on the capacity plan grid"). From 2026-10-14 this
+    chart showed every series × (1 − shrinkage), "FTE available to take
+    calls", so the measured ACD side needed no assumption. But nobody could
+    tie a point on the chart to a row on the grid, and it read as shrinkage
+    applied twice. Now the PLANNED series are the grid, untouched:
+        required planned = Required FTE
+        staffing planned = Staffed FTE
+        required actual  = Required FTE with the plan recomputed on ACTUAL
+                           contacts and AHT, every other assumption unchanged
+        staffing actual  = (ACD staffed time − AUX time) ÷ paid hours
+                           ÷ (1 − that week's planned Shrinkage %)
+    The last line is the one conversion left: the ACD only sees people logged
+    in, so the measured on-the-phones FTE is grossed up by the PLANNED
+    shrinkage into the payroll heads it stands for — the same gross-up
+    Required FTE carries. Without it actual staffing sat below plan every
+    week by the out-of-office share even when nothing was wrong (the first
+    cut, 2026-10-14).
+
+    A summed actual week needs EVERY LOB that plans demand that week to have
+    its actual (else blank — a partial sum would read as good news). Partial
+    feed weeks are excluded (`_bench_series`)."""
+    lobs = _S().get("lobs") or {}
+    n = len(weeks)
+    out = {k: np.zeros(n) for k in ("req_plan", "stf_plan", "req_act", "stf_act")}
+    req_ok, stf_ok = np.ones(n, dtype=bool), np.ones(n, dtype=bool)
+    any_req, any_stf = np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)
+    plan_gap = np.zeros(n, dtype=bool)     # a LOB's planned figure is NaN
+    for name in lob_names:
+        d = lobs.get(name)
+        if d is None or len(d["demand"]) != n:
+            continue
+        a = d["assumptions"]
+        avail = 1 - _weekly_assumption(d["demand"], "Shrinkage %",
+                                       a.get("shrinkage_pct", 32.0), n) / 100
+        pf = (plans or {}).get(name)
+        if pf is None:
+            pf = compute_plan(d)
+        planned = pf["Required FTE"].to_numpy(dtype=float)
+        # A NaN week is a hole in the plan, not "this LOB needs nobody":
+        # zeroing it would drop the LOB from the summed line and let the
+        # actual-coverage gate pass that week (auditor 2026-10-28).
+        plan_gap |= ~np.isfinite(planned)
+        out["req_plan"] += np.nan_to_num(planned)
+        out["stf_plan"] += np.nan_to_num(pf["Staffed FTE"].to_numpy(dtype=float))
+        needs = (planned > 0) | ~np.isfinite(planned)
+        c = _bench_series("acd_weekly", "Actual Contacts", name, weeks)
+        h = _bench_series("acd_weekly", "Actual AHT (sec)", name, weeks)
+        if c is not None and h is not None:
+            c, h = c.to_numpy(dtype=float), h.to_numpy(dtype=float)
+            have = np.isfinite(c) & np.isfinite(h) & (h > 0)
+            dem = d["demand"].copy()
+            # Float first: a whole-number grid column is int64, and pandas 3
+            # refuses a fractional actual AHT into it — which crashed both
+            # pages on every rerun (auditor 2026-10-28).
+            for _col in ("Fcst Override", "AHT (sec)"):
+                if _col in dem.columns:
+                    dem[_col] = pd.to_numeric(dem[_col], errors="coerce").astype(float)
+            dem.loc[have, "Fcst Override"] = c[have]
+            dem.loc[have, "AHT (sec)"] = h[have]
+            act = compute_plan({**d, "demand": dem})["Required FTE"].to_numpy(dtype=float)
+            out["req_act"] += np.where(have, act, 0.0)
+            any_req |= have
+            req_ok &= have | ~needs
+        else:
+            req_ok &= ~needs
+        sa = _bench_series("acd_weekly", "Actual Staffed FTE", name, weeks)
+        io = _bench_series("acd_weekly", "In-Office Shrink %", name, weeks)
+        if sa is not None and io is not None:
+            # Measured on-the-phones FTE, grossed up by the planned shrinkage
+            # into payroll heads. A week planned at 100% shrinkage has no
+            # payroll equivalent — blank, not infinity.
+            av = (sa.to_numpy(dtype=float) * (1 - io.to_numpy(dtype=float) / 100)
+                  / np.where(avail > 0, avail, np.nan))
+            out["stf_act"] += np.nan_to_num(av, nan=0.0)
+            any_stf |= np.isfinite(av)
+            stf_ok &= np.isfinite(av) | ~needs
+        else:
+            stf_ok &= ~needs
+    out["req_act"] = np.where(req_ok & any_req, out["req_act"], np.nan)
+    out["stf_act"] = np.where(stf_ok & any_stf, out["stf_act"], np.nan)
+    out["req_plan"] = np.where(plan_gap, np.nan, out["req_plan"])
+    return out
+
+
+PLAN_BASIS_NOTE = (
+    "**Required — planned** and **Staffing — planned** are the Capacity Plan's "
+    "Required FTE and Staffed FTE rows, unchanged. **Required — actual** is the "
+    "plan's own math on the calls and handle time that actually arrived. "
+    "**Staffing — actual** is what the ACD measured on the phones (staffed time "
+    "minus AUX), divided by (1 − that week's planned shrinkage) so it is in the "
+    "same heads as the plan.")
+
+
+CPM_MIN_WEEKS = 8    # same discipline as attrition/seasonality: few weeks = noise
+
+
+def measured_cpm(lob: str) -> tuple[float, int] | None:
+    """(annualized actual CPM, weeks used) for one LOB, from the weeks that have
+    BOTH an actual membership figure and actual contacts from the WFM feed:
+
+        CPM_actual = Σ actual contacts × 52 ÷ Σ actual members (per week)
+
+    That is the same definition the model uses in reverse (weekly calls =
+    Members × CPM ÷ 52), so it is a like-for-like check on the entered CPM.
+    None when the inputs aren't there. Caller must respect CPM_MIN_WEEKS."""
+    lobs = _S().get("lobs") or {}
+    if lob not in lobs:
+        return None
+    dem = lobs[lob]["demand"]
+    weeks = dem["Week"].tolist()
+    # An own-base LOB measures against ITS OWN actual membership — the org
+    # series is the wrong denominator for it by definition.
+    _sess = (None if _lob_owns_members(lobs[lob].get("assumptions"))
+             else _S().get("members_actual"))
+    if _sess is not None and len(_sess) == len(weeks):
+        m_act = pd.Series(np.asarray(_sess, dtype=float), index=dem.index)
+    elif "Members (actual)" in dem.columns:
+        m_act = pd.to_numeric(dem["Members (actual)"], errors="coerce")
+    else:
+        return None
+    contacts = _bench_series("acd_weekly", "Actual Contacts", lob, weeks)
+    if contacts is None:
+        return None
+    c = pd.to_numeric(pd.Series(contacts.values, index=dem.index), errors="coerce")
+    mask = m_act.notna() & c.notna() & (m_act > 0) & (c > 0)
+    if not mask.any():
+        return None
+    tot_m = float(m_act[mask].sum())
+    if tot_m <= 0:
+        return None
+    return (float(c[mask].sum()) * WEEKS_PER_YEAR / tot_m, int(mask.sum()))
+
+
+CPM_TREND_MIN_WEEKS = 26   # a trend needs ~half a year; 8 weeks is noise, not drift
+
+
+CPM_TREND_DAMPING = 0.98   # Holt-style φ: projected week k moves by slope × Σφ^j (j≤k).
+
+
+def cpm_weekly_actuals(lob: str) -> pd.DataFrame | None:
+    """Per-week measured CPM for one LOB, DESEASONALIZED.
+
+    measured CPM(w) = actual contacts(w) × 52 ÷ actual members(w), then divided
+    by that week's seasonality index — otherwise a linear fit would mistake the
+    seasonal shape ("December runs hot") for a genuine drift in calls-per-member.
+    Returns columns [i, Week, cpm, cpm_deseas]; None when there is nothing to
+    measure."""
+    lobs = _S().get("lobs") or {}
+    if lob not in lobs:
+        return None
+    dem = lobs[lob]["demand"]
+    weeks = dem["Week"].tolist()
+    contacts = _bench_series("acd_weekly", "Actual Contacts", lob, weeks)
+    if contacts is None:
+        return None
+    # Org-wide series is the source of truth: the sidebar (which fits the trend
+    # for the rollover panel) renders BEFORE apply_global_members() mirrors it
+    # into the demand frames, so reading session state avoids a stale-frame
+    # miss. An own-base LOB reads its OWN column instead — the org series is
+    # the wrong denominator for it by definition.
+    _sess = (None if _lob_owns_members(lobs[lob].get("assumptions"))
+             else _S().get("members_actual"))
+    if _sess is not None and len(_sess) == len(weeks):
+        m = np.asarray(_sess, dtype=float)
+    elif "Members (actual)" in dem.columns:
+        m = pd.to_numeric(dem["Members (actual)"], errors="coerce").to_numpy(dtype=float)
+    else:
+        return None
+    c = pd.to_numeric(pd.Series(contacts.values), errors="coerce").to_numpy(dtype=float)
+    seas = (pd.to_numeric(dem["Seasonality"], errors="coerce").fillna(1.0)
+            .replace(0, np.nan).to_numpy(dtype=float)
+            if "Seasonality" in dem.columns else np.ones(len(weeks)))
+    ok = (~np.isnan(m)) & (~np.isnan(c)) & (m > 0) & (c > 0)
+    if not ok.any():
+        return None
+    idx = np.arange(len(weeks))
+    cpm = np.full(len(weeks), np.nan)
+    cpm[ok] = c[ok] * WEEKS_PER_YEAR / m[ok]
+    out = pd.DataFrame({"i": idx[ok], "Week": np.array(weeks)[ok],
+                        "cpm": cpm[ok], "cpm_deseas": cpm[ok] / seas[ok]})
+    return out if not out.empty else None
+
+
+def fit_cpm_trend(lob: str) -> dict | None:
+    """Least-squares linear fit on DESEASONALIZED weekly measured CPM.
+
+    Returns {level, slope_per_week, slope_per_year, pct_per_year, weeks, r2,
+    last_fitted} — a description of what HAS been happening, not a forecast.
+    None when there is nothing to fit. Caller must respect
+    CPM_TREND_MIN_WEEKS; a slope from a handful of weeks is noise."""
+    d = cpm_weekly_actuals(lob)
+    if d is None or len(d) < 3:
+        return None
+    x = d["i"].to_numpy(dtype=float)
+    y = d["cpm_deseas"].to_numpy(dtype=float)
+    slope, intercept = np.polyfit(x, y, 1)
+    fitted = slope * x + intercept
+    ss_res = float(((y - fitted) ** 2).sum())
+    ss_tot = float(((y - y.mean()) ** 2).sum())
+    r2 = 1 - ss_res / ss_tot if ss_tot > 0 else 0.0
+    level = float(y.mean())
+    return {"level": level,
+            "slope_per_week": float(slope),
+            "slope_per_year": float(slope) * WEEKS_PER_YEAR,
+            "pct_per_year": (float(slope) * WEEKS_PER_YEAR / level * 100
+                             if level > 0 else 0.0),
+            "weeks": int(len(d)),
+            "r2": float(r2),
+            "last_fitted": float(slope * x[-1] + intercept),
+            "last_i": int(x[-1])}
+
+
+def project_cpm(trend: dict, n_weeks: int) -> np.ndarray:
+    """Project next year's per-week CPM from a fitted trend, with **damped**
+    slope (φ = CPM_TREND_DAMPING): week k gets level + slope × Σφ^j, j<k. The
+    damping means a steep short-run slope flattens out instead of running away
+    over 52 weeks — the projection continues the drift with decreasing
+    confidence, which is the honest shape for a driver forecast.
+
+    Starts from the trend's LAST FITTED value (where the drift has got to), not
+    the raw last observation (which carries that week's noise)."""
+    phi, start, slope = CPM_TREND_DAMPING, trend["last_fitted"], trend["slope_per_week"]
+    out = np.empty(n_weeks, dtype=float)
+    cum = 0.0
+    for k in range(n_weeks):
+        cum += phi ** (k + 1)
+        out[k] = max(0.0, start + slope * cum)
+    return np.round(out, 3)
+
+
+ATTR_MIN_WEEKS = 8   # below this, annualizing a few weeks is noise, not signal
+
+
+def _today() -> date:
+    """The ONE clock read. `CP_TODAY=YYYY-MM-DD` overrides it — a test hook
+    (2026-09-04), because the Hiring Advisor now plans from today and its
+    hand-predicted fixtures would otherwise change answer every week."""
+    env = os.environ.get("CP_TODAY")
+    return date.fromisoformat(env) if env else date.today()
+
+
+def _weeks_passed(weeks: list[str], today: date | None = None) -> np.ndarray:
+    """True for plan weeks that have fully elapsed (their Sunday is behind
+    today) — the boundary where forecast becomes history. Deliberately makes
+    compute_plan clock-dependent: hindcasting past weeks on facts is the
+    point (Members (actual) does the same via entered data)."""
+    today = today or _today()
+    return np.array([date.fromisoformat(w) + timedelta(days=7) <= today
+                     for w in weeks], dtype=bool)
+
+
+def _first_future(weeks: list[str], today: date | None = None) -> int:
+    """Index of the first week that has NOT elapsed — the earliest week any
+    plan can still act on. len(weeks) when the whole horizon is history."""
+    passed = _weeks_passed(weeks, today)
+    return int(np.argmax(~passed)) if (~passed).any() else len(weeks)
+
+
+def measured_attrition_pct(lob_data: dict, line: str = "ft") -> tuple[float, int] | None:
+    """(annualized %, weeks used) implied by the weeks where the planner entered
+    an actual: Σ departures ÷ Σ headcount-at-risk × 52 × 100, against the same
+    walking headcount the engine uses. None when nothing is entered.
+
+    `line` picks the walk: "ft" reads `Attrition (actual)` against the FT
+    walk, "pt" reads `PT Attrition (actual)` against the PT walk (2026-09-04).
+    Each line learns from its OWN departures over its OWN base — counting
+    the other line in the denominator would dilute the rate.
+
+    Caller must respect ATTR_MIN_WEEKS: annualizing 1-2 weeks produces absurd
+    figures (4 leavers out of 99 in one week annualizes to 210%). Same
+    discipline as derive-seasonality, which refuses below 8 full weeks."""
+    ros = lob_data["roster"]
+    col, row, start_key = (("PT Attrition (actual)", "Prod HC — PT", "starting_hc_pt")
+                           if line == "pt"
+                           else ("Attrition (actual)", "Prod HC — FT", "starting_hc"))
+    if col not in ros.columns:
+        return None
+    act = pd.to_numeric(ros[col], errors="coerce").to_numpy(dtype=float)
+    weeks_with = ~np.isnan(act)
+    if not weeks_with.any():
+        return None
+    hc = compute_plan(lob_data)[row].to_numpy(dtype=float)
+    start_hc = np.concatenate(([float(lob_data["assumptions"].get(start_key, 0.0) or 0.0)],
+                               hc[:-1]))
+    at_risk = start_hc[weeks_with].sum()
+    if at_risk <= 0:
+        return None
+    return (float(act[weeks_with].sum() / at_risk * 52 * 100), int(weeks_with.sum()))
+
+
+def straddling_class_rows(nh: pd.DataFrame, weeks: list[str], new_week0: str) -> list[dict]:
+    """NH classes whose graduation lands beyond this year's horizon, re-entered
+    at the new year's week 1 with their REMAINING training/coaching weeks
+    (stage attrition kept only for a stage with weeks left — survivors of a
+    finished stage are not attrited twice). Shared by rollover and the
+    sync-start panel so the two can never disagree. Each row carries
+    `src_start` (the class's start week in the OLD year) as its identity."""
+    idx = {w: i for i, w in enumerate(weeks)}
+
+    def _n(v, default=0.0):
+        x = pd.to_numeric(v, errors="coerce")
+        return float(default) if pd.isna(x) else float(x)
+
+    rows = []
+    if nh is None or nh.empty or "Class Start Week" not in nh.columns:
+        return rows
+    for _, r in nh.dropna(subset=["Class Start Week"]).iterrows():
+        if r["Class Start Week"] not in idx:
+            continue
+        if _n(r.get("Class Size")) <= 0:
+            continue                  # half-typed row: nothing to carry
+        tr, co = int(_n(r.get("Training Wks"))), int(_n(r.get("Coaching Wks")))
+        done = len(idx) - idx[r["Class Start Week"]]  # weeks elapsed by Dec 31
+        rem = tr + co - done
+        if rem <= 0:
+            continue                      # graduated inside the old year
+        rem_tr = max(0, tr - done)
+        rows.append({
+            "src_start": str(r["Class Start Week"]),
+            "Class Start Week": new_week0,
+            "Class Size": _n(r.get("Class Size")),
+            "Training Wks": float(rem_tr),
+            "Coaching Wks": float(rem - rem_tr),
+            "Training Attr %": (_n(r.get("Training Attr %")) if rem_tr > 0 else 0.0),
+            "Coaching Attr %": _n(r.get("Coaching Attr %")),
+            "Actual Grads": np.nan,      # hasn't graduated yet
+        })
+    return rows
+
+
+def _stored_rows(rows: list[dict]) -> list[dict]:
+    """JSON-safe copy of carried rows (NaN → None) for the assumptions dict."""
+    return [{k: (None if _is_blank(v) else v) for k, v in r.items()} for r in rows]
+
+
+def _row_matches(row, stored: dict) -> bool:
+    """A grid row equals a stored carried row on every grid field (blank- and
+    float-tolerant). `src_start` is identity, not a grid field."""
+    return all(_cells_equal(row.get(k), v) for k, v in stored.items() if k != "src_start")
+
+
+def roll_over_plan(cpm_seed: dict | None = None) -> None:
+    """Seed next year's working plan from the current one. Carry rules:
+    ending production HC → starting HC; year-end members → starting members
+    (planner enters the new year-end target); last CPM/AHT carry everywhere
+    (step-change semantics, same as their forward-fill); the seasonality shape
+    copies positionally (both years are Jan-anchored Monday weeks); the final
+    LOA level stays out until edited back down; Transfers and Fcst Override
+    reset; NH classes whose grads land beyond this year's horizon re-enter at
+    week 1 with their remaining training/coaching weeks (stage attrition kept
+    only for stages with weeks remaining — survivors of a finished stage
+    aren't attrited twice). Touches only the working plan — published
+    snapshots are untouched until the new year is itself published."""
+    # A new year is always a FULL year — never a legacy short horizon carried
+    # forward, which nothing could fix once the slider was retired (auditor
+    # 2026-10-28).
+    yr, n = plan_year(), WEEKS_PER_YEAR
+    new_weeks = [w.isoformat() for w in week_starts(n, yr + 1)]
+    new_lobs = {}
+    for name, d in _S().lobs.items():
+        plan = compute_plan(d)
+        dem, ros, nh = d["demand"], d["roster"], d["nh"]
+
+        def last(col, df=dem, blank=0.0):
+            v = pd.to_numeric(df[col], errors="coerce").iloc[-1]
+            return float(v) if pd.notna(v) else blank
+
+        _seed = (cpm_seed or {}).get(name)
+        # DEMAND DRIVERS START CLEAN (user decision 2026-08-10: "I want it to
+        # start as mostly a clean slate"). Carrying last year's CPM, AHT and
+        # seasonality forward made the new year LOOK planned before anyone had
+        # thought about it — a full set of numbers nobody chose, which is worse
+        # than an obviously empty one. Supply is different and still carries:
+        # ending headcount, supervisors/leads and in-flight classes are FACTS
+        # about January, not assumptions to revisit.
+        #
+        # CPM 0 is the app's own "no demand yet" signal — compute_plan guards
+        # CPM <= 0 to a zero forecast and the Budget page says so in words.
+        # Seasonality resets to the neutral 1.0; "Derive from ACD actuals"
+        # rebuilds a real curve in one click, from more history than last year
+        # had. The measured CPM TREND seed still wins when the planner opts in,
+        # because that is evidence rather than habit.
+        new_dem = pd.DataFrame({
+            "Week": new_weeks,
+            "Members": [last("Members")] * n,   # apply_global_members re-spreads
+            "Members (actual)": [np.nan] * n,   # last year's membership is history
+            "CPM": (list(np.resize(_seed, n)) if _seed is not None
+                    else [0.0] * n),
+            "Seasonality": [1.0] * n,
+            "Fcst Override": [np.nan] * n,
+            "AHT (sec)": [0.0] * n,
+            # Shrinkage CARRIES, unlike the volume drivers. Clearing it has no
+            # safe empty value: 0% would silently understate Required FTE all
+            # year, which is the one direction a staffing model must never
+            # guess in. It is also an operating reality that does not reset on
+            # Jan 1 — closer to the LOA level than to next year's CPM.
+            # A blank final week carries what the engine actually used for it
+            # (the scalar fallback in `_weekly_assumption`), never 0%.
+            "Shrinkage %": [last("Shrinkage %", blank=float(
+                d["assumptions"].get("shrinkage_pct", 32.0)))] * n,
+        })
+        new_ros = pd.DataFrame({
+            "Week": new_weeks,
+            "LOA": [last("LOA", ros)] * n,
+            # Mentors RESET, like Transfers — they no longer forward-fill
+            # (2026-08-02), so carrying December's level would spread one week's
+            # value across all 52 of the new year, which is the very filling
+            # that was just removed. Classes straddling Dec 31 do re-enter at
+            # week 1 below, so their mentor weeks are re-entered with them.
+            "Mentors": [0.0] * n,
+            "Transfers +/-": [0.0] * n,
+            "Attrition (actual)": [np.nan] * n,   # last year's departures are history
+            "PT Hires +/-": [0.0] * n,            # bounded events reset with Transfers
+            "PT Attrition (actual)": [np.nan] * n,
+
+            "Supervisors": [last("Supervisors", ros)
+                            if "Supervisors" in ros.columns else 0.0] * n,
+            "Leads/Project": [last("Leads/Project", ros)
+                              if "Leads/Project" in ros.columns else 0.0] * n,
+        })
+        nh_rows = straddling_class_rows(nh, dem["Week"].tolist(), new_weeks[0])
+        a = dict(d["assumptions"])
+        # The rows carried in, remembered so a later sync can tell an
+        # untouched carried class (replace) from one the planner edited (keep).
+        a["carried_classes"] = _stored_rows(nh_rows)
+        # Ending FULL-TIME walk seeds the new year's FT count; the flat PT
+        # count rides along unchanged in the assumptions copy.
+        a["starting_hc"] = float(plan["Prod HC — FT"].iloc[-1])
+        # Remember WHERE the start came from, so the new year can say when the
+        # old one has moved on (sync-start panel, 2026-09-15). The version the
+        # session had loaded — None if this plan was never published, in which
+        # case there is nothing to compare against later.
+        a["start_sync_year"] = yr
+        a["start_sync_version"] = (int(_S().loaded_version)
+                                   if _S().get("loaded_version") is not None
+                                   else None)
+        # PT walks too (2026-09-04): its ending count seeds the new year, the
+        # way the FT walk's does — identical to the old carry when inert.
+        a["starting_hc_pt"] = float(plan["Prod HC — PT"].iloc[-1])
+        if _lob_owns_members(a):
+            # Same carry rule as the org-wide pair: year-end becomes the new
+            # start, and the planner enters the new year-end target.
+            a["members_start_own"] = float(a.get("members_end_own", 0.0) or 0.0)
+        new_lobs[name] = {
+            "demand": new_dem, "roster": new_ros,
+            "nh": pd.DataFrame(nh_rows, columns=list(nh.columns)),
+            "assumptions": a,
+        }
+    _S().lobs = new_lobs
+    _S().plan_year = yr + 1
+    _S().n_weeks = n
+    me = float(_S().get("members_end", 0.0) or 0.0)
+    _S().members_start = me
+    _S().members_end = me   # planner enters the new year-end forecast
+    _S().loaded_version = None   # unpublished until the team publishes it
+    _S()["members_actual"] = None   # new year: no actuals yet
+    _purge_assumption_widgets()
+
+
+# ----------------------------------------------------------------------
+# Hiring Advisor — greedy solvers over compute_plan
+# ----------------------------------------------------------------------
+def recommend_classes(lob_data: dict, template: dict, today: date | None = None
+                      ) -> tuple[list[dict], list[dict]]:
+    """Greedy class plan: find the first red week, back a class start up by the
+    pipeline lead time (training + coaching), size it net of stage attrition
+    AND ramp-start productivity (a grad's week-one contribution, not their
+    eventual one), simulate, repeat until green or infeasible.
+
+    Class starts respect the LOB's hiring cadence (`class_gap_weeks`, per-LOB —
+    trainers/facilitators run monthly-ish cohorts, not a class every week; user
+    2026-07-14): starts sit at least `gap` weeks from every other class on the
+    calendar (including classes already in the plan), so each class is sized to
+    carry EVERY red week until the next slot can land grads. A start that has
+    to slide later than a red week makes that week uncoverable-at-cadence —
+    reported, never quietly covered by an unsustainable extra class. gap=0
+    reproduces the unconstrained per-week behavior.
+
+    A class below the LOB's minimum size (`class_min_size`, default 1 = off)
+    is never recommended — a cohort has facilitator/classroom economics (user
+    2026-07-14): a sub-minimum need FOLDS into the previous recommended class
+    when the max allows (same bodies, earlier landing, one fewer trainer
+    event, exact seats), otherwise the stretch is DEFERRED — reported
+    why="min" for OT/interims — until the accumulated need justifies a cohort.
+
+    `one_class_at_a_time` (per-LOB, default off; user 2026-07-14 — the main
+    line has ONE training team): a new class cannot start until the previous
+    one has fully graduated (training + nesting), so starts space by the
+    class's whole pipeline length — tracked from the template/each planned
+    row's own weeks, so a longer curriculum automatically stretches the
+    calendar. Class size limits come from `class_max_size` (per-LOB, default
+    12) with `class_min_size` clamped under it.
+
+    Plans from TODAY (2026-09-04, user: "the hiring advisor suggests classes
+    for dates that have already passed"): no start is ever placed in an
+    elapsed week, so a red week whose class would have had to start already
+    is reported why="lead" — the lead time now runs from today, not from
+    week 1 — and a red week that has itself elapsed is why="past": history
+    the page names, never something to cover.
+
+    Returns (recommended class rows, uncoverable shortfalls). Uncoverable
+    entries carry why="lead" (inside the pipeline lead time), why="cadence"
+    (no calendar-legal start lands grads in time), why="min" (need too
+    small for a cohort), or why="past" (already happened); the first three
+    need interims or OT."""
+    work = {"demand": lob_data["demand"], "roster": lob_data["roster"],
+            "nh": lob_data["nh"].copy(), "assumptions": dict(lob_data["assumptions"])}
+    a = work["assumptions"]
+    gap = int(a.get("class_gap_weeks", 4) or 0)
+    one_at_a_time = bool(a.get("one_class_at_a_time", False))
+    tr, co = int(template["training_wks"]), int(template["coaching_wks"])
+    lead = tr + co
+    survival = ((1 - template["training_attr"] / 100)
+                * (1 - template["coaching_attr"] / 100))
+    prod0 = (float(a.get("ramp_start_pct", 60.0)) / 100
+             if int(a.get("ramp_weeks", 0) or 0) > 0 else 1.0)
+    eff = max(survival * prod0, 1e-6)   # effective week-one FTE per seat hired
+    max_size = float(a.get("class_max_size", 12) or 12)
+    min_size = min(max(1, int(a.get("class_min_size", 1) or 1)), int(max_size))
+    # The stretch a class must carry alone: until the next legal start's grads
+    # can land — one-at-a-time pushes that to a full pipeline length away.
+    eff_gap = max(gap, lead) if one_at_a_time else gap
+    weeks = work["demand"]["Week"].tolist()
+    idx = {w: i for i, w in enumerate(weeks)}
+    # Classes already in the plan occupy the training calendar too — each with
+    # its OWN pipeline length (coerced: dynamic-editor rows may be half-typed).
+    starts, occupied = [], []
+    for _, r0 in work["nh"].iterrows():
+        w0 = str(r0.get("Class Start Week"))
+        if w0 in idx:
+            ln = pd.to_numeric(pd.Series([r0.get("Training Wks"),
+                                          r0.get("Coaching Wks")]),
+                               errors="coerce").fillna(0).sum()
+            starts.append(idx[w0])
+            occupied.append((idx[w0], idx[w0] + max(int(ln), 1)))
+    starts.sort()
+
+    def _legal(x: int) -> bool:
+        if gap and any(abs(x - p) < gap for p in starts):
+            return False
+        if one_at_a_time and any(x + lead > o_s and x < o_e
+                                 for o_s, o_e in occupied):
+            return False
+        return True
+
+    recs, uncoverable = [], []
+    earliest = _first_future(weeks, today)   # no class starts in the past
+    net0 = compute_plan(work)["Net FTE"].to_numpy()
+    for i in range(min(earliest, len(net0))):
+        if net0[i] < -0.05:
+            uncoverable.append({"week": weeks[i], "short": round(float(-net0[i]), 1),
+                                "why": "past"})
+    scan_from = earliest
+    for _ in range(60):                 # backstop, not a real bound
+        net = compute_plan(work)["Net FTE"].to_numpy()
+        red = [i for i in range(scan_from, len(net)) if net[i] < -0.05]
+        if not red:
+            break
+        i = red[0]
+        s = i - lead                    # latest start whose grads land by week i
+        if s < earliest:
+            uncoverable.append({"week": weeks[i], "short": round(float(-net[i]), 1),
+                                "why": "lead"})
+            scan_from = i + 1
+            continue
+        while not _legal(s):            # slide later until the calendar is legal
+            s += 1
+        land = s + lead
+        if land >= len(net):            # no legal start lands inside the horizon
+            for j in red:
+                uncoverable.append({"week": weeks[j], "short": round(float(-net[j]), 1),
+                                    "why": "cadence"})
+            break
+        for j in red:                   # red weeks this class can no longer reach
+            if j < land:
+                uncoverable.append({"week": weeks[j], "short": round(float(-net[j]), 1),
+                                    "why": "cadence"})
+        # Size for the deepest shortfall in the stretch this class carries alone
+        # (until the next calendar-legal slot could land grads).
+        carry_end = min(land + eff_gap, len(net)) if eff_gap else land + 1
+        window_red = [j for j in range(land, carry_end) if net[j] < -0.05]
+        if not window_red:
+            scan_from = land            # its stretch is green — no class needed yet
+            continue
+        depth = max(float(-net[j]) for j in window_red)
+        need = float(np.ceil(depth / eff))
+        if need < min_size:
+            prev = recs[-1] if recs else None
+            if prev is not None and prev["Class Size"] + need <= max_size:
+                # Fold the sliver into the previous cohort: same bodies land
+                # earlier, one fewer trainer event, exact seats.
+                prev["Class Size"] += need
+                work["nh"].loc[prev["_nh_i"], "Class Size"] = prev["Class Size"]
+                prev["carries_to"] = weeks[window_red[-1]]
+                scan_from = land
+                continue
+            for j in window_red:    # defer until the need justifies a cohort
+                uncoverable.append({"week": weeks[j], "short": round(float(-net[j]), 1),
+                                    "why": "min"})
+            scan_from = carry_end
+            continue
+        size = float(min(max_size, need))
+        row = {"Class Start Week": weeks[s], "Class Size": size,
+               "Training Wks": float(tr), "Coaching Wks": float(co),
+               "Training Attr %": float(template["training_attr"]),
+               "Coaching Attr %": float(template["coaching_attr"]),
+               "Actual Grads": np.nan}
+        work["nh"] = pd.concat([work["nh"], pd.DataFrame([row])], ignore_index=True)
+        starts.append(s)
+        occupied.append((s, s + max(lead, 1)))
+        recs.append({**row, "_nh_i": len(work["nh"]) - 1, "lands": weeks[land],
+                     "covers": weeks[window_red[0]],
+                     "carries_to": weeks[window_red[-1]]})
+        scan_from = land
+    return recs, uncoverable
+
+
+def shortfall_windows(lob_data: dict, today: date | None = None) -> list[dict]:
+    """Contiguous red-week windows for one LOB: start/end, deepest shortfall,
+    whole-agent cover size, and whether the window overlaps LOA weeks (the
+    'someone went out — do we need an interim?' case).
+
+    Future weeks only (2026-09-04): an interim cannot be booked for a week
+    that has passed, so a window is clipped to start at the first future
+    week and one entirely in the past is not a window at all. The page
+    counts elapsed short weeks separately, as history."""
+    plan = compute_plan(lob_data)
+    net = plan["Net FTE"].to_numpy()
+    weeks = plan["Week"].tolist()
+    earliest = _first_future(weeks, today)
+    loa = pd.to_numeric(lob_data["roster"]["LOA"], errors="coerce").fillna(0).to_numpy()
+    a = lob_data["assumptions"]
+    # An arriving interim ramps on this line — size the pull so even week-one
+    # (starting-productivity) coverage fills the hole.
+    t_prod0 = (float(a.get("transfer_ramp_start_pct", 75.0)) / 100
+               if int(a.get("transfer_ramp_weeks", 2) or 0) > 0 else 1.0)
+    out, i = [], earliest
+    while i < len(net):
+        if net[i] < -0.05:
+            j = i
+            while j + 1 < len(net) and net[j + 1] < -0.05:
+                j += 1
+            depth = float(-net[i:j + 1].min())
+            out.append({"start_i": i, "end_i": j, "start": weeks[i], "end": weeks[j],
+                        "depth": round(depth, 1),
+                        "agents": int(np.ceil(depth / t_prod0 - 1e-9)),
+                        "loa_linked": bool((loa[i:j + 1] > 0).any())})
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
+def donor_after_pull(donor_data: dict, start_i: int, end_i: int, n_agents: int
+                     ) -> float:
+    """Donor LOB's worst-week Net if `n_agents` are pulled for the window
+    (temporary transfer out at start, back the week after end)."""
+    ros = donor_data["roster"].copy()
+    t = pd.to_numeric(ros["Transfers +/-"], errors="coerce").fillna(0) \
+          .to_numpy(dtype=float).copy()   # to_numpy can be a read-only view (CoW)
+    t[start_i] -= n_agents
+    if end_i + 1 < len(t):
+        t[end_i + 1] += n_agents
+    ros["Transfers +/-"] = t
+    sim = dict(donor_data); sim["roster"] = ros
+    return float(compute_plan(sim)["Net FTE"].min())
+
+
+def apply_interim(spec_lob: str, donor_lob: str, start_i: int, end_i: int,
+                  n_agents: int, lobs: dict | None = None) -> None:
+    """Book the temporary transfer on both LOBs' rosters (working plan only)."""
+    lobs = lobs if lobs is not None else _S().lobs
+    for name, sign in ((spec_lob, +1), (donor_lob, -1)):
+        ros = lobs[name]["roster"]
+        t = pd.to_numeric(ros["Transfers +/-"], errors="coerce").fillna(0) \
+              .to_numpy(dtype=float).copy()   # CoW: to_numpy may be read-only
+        t[start_i] += sign * n_agents
+        if end_i + 1 < len(t):
+            t[end_i + 1] -= sign * n_agents
+        ros["Transfers +/-"] = t
+
+
+UNMAPPED_LOB = "— unmapped —"
+
+
+FIELD_MAPS_FILE_NAME = "field_maps.json"   # {feed: {canonical: source column}}
+
+
+def _field_maps_path():
+    return collab.TEAM_DIR / FIELD_MAPS_FILE_NAME    # team config: the share
+
+
+def load_field_maps() -> dict:
+    """Remembered column mapping per feed — how THIS vendor's headers map onto
+    the app's canonical fields. Empty until a planner maps a non-standard
+    export (the ACD sample resolves by name or alias with no map at all)."""
+    try:
+        return json.loads(_field_maps_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_field_maps(maps: dict):
+    collab._atomic_write(_field_maps_path(), json.dumps(
+        {f: {k: v for k, v in m.items() if v} for f, m in maps.items()}, indent=2))
+
+
+ACD_MAPS_FILE_NAME = "acd_maps.json"   # team config: lives in collab.TEAM_DIR
+
+
+def _acd_maps_path():
+    return collab.TEAM_DIR / ACD_MAPS_FILE_NAME
+
+
+def load_acd_maps() -> dict:
+    """Team-remembered AUX names + split→LOB choices ({} when unconfigured)."""
+    try:
+        return json.loads(_acd_maps_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def apply_acd_toggles(sdf: pd.DataFrame) -> pd.DataFrame:
+    """One shrinkage truth: the Shrinkage page's remembered choices govern
+    EVERY ACD-derived number, including the Real Data weekly rollup and the
+    calibrate-the-model path. Drops splits unticked there, honors split→LOB
+    reassignments, and subtracts AUX codes unticked 'Count as In-Office
+    Shrink' from i_auxtime. No-op when nothing is configured yet (reads the
+    session tables, falling back to acd_maps.json)."""
+    sm = _S().get("split_map")
+    am = _S().get("aux_map")
+    if sm is None or am is None:
+        saved = load_acd_maps()
+        if sm is None and saved.get("splits"):
+            sm = pd.DataFrame(saved["splits"])
+        if am is None and saved.get("aux"):
+            am = pd.DataFrame(saved["aux"])
+    out = sdf
+    if sm is not None and len(sm):
+        s_ids = pd.to_numeric(sm["Split"], errors="coerce")
+        excluded = {int(s) for s, inc in zip(s_ids, sm["Include"])
+                    if pd.notna(s) and not bool(inc)}
+        if excluded:
+            out = out[~out["split"].isin(excluded)].copy()
+        remap = {int(s): l for s, l in zip(s_ids, sm["LOB"])
+                 if pd.notna(s) and isinstance(l, str) and l and l != UNMAPPED_LOB}
+        if remap:
+            out = out.copy()
+            out["LOB"] = out["split"].map(remap).fillna(out["LOB"])
+    if am is not None and len(am):
+        codes = pd.to_numeric(am["Code"], errors="coerce")
+        off = [int(c) for c, t in zip(codes, am["Count as In-Office Shrink"])
+               if pd.notna(c) and not bool(t)]
+        drop_cols = [f"i_auxtime{c}" for c in off if f"i_auxtime{c}" in out.columns]
+        if drop_cols:
+            out = out.copy()
+            sub = sum(pd.to_numeric(out[c], errors="coerce").fillna(0)
+                      for c in drop_cols)
+            out["i_auxtime"] = (out["i_auxtime"] - sub).clip(lower=0)
+    return out
+
+
+# ----------------------------------------------------------------------
+# Real-data page — ACD actuals + calibration
+# ----------------------------------------------------------------------
+APP_DIR = Path(__file__).parent       # the CODE's folder — may be a local copy
+
+
+def _autoload(name: str):
+    """A file of this name dropped in the team folder, else shipped beside the
+    code (the zero-click samples). Team folder first, so a file placed on the
+    share still wins when the code runs from a local copy."""
+    for d in (collab.TEAM_DIR, APP_DIR):
+        p = d / name
+        if p.exists():
+            return p
+    return None
+
+
+# Remembered feed locations — the exports always live in the same place on the
+# share, so nobody should re-attach them. Stored in the TEAM folder (one config
+# for the whole team), keys: mapping / acd.
+DATA_PATHS_FILE = collab.TEAM_DIR / "data_paths.json"
+
+
+def load_data_paths() -> dict:
+    try:
+        return json.loads(DATA_PATHS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _team_relative(spec: str) -> str:
+    """Store a location RELATIVE to the team folder when it is on the same
+    drive/share, so it works on every PC. `pushd` maps the share to whatever
+    drive letter is free, so a Z: path saved on one PC can be Y: on the next;
+    a path like ../exports is the same everywhere. Different drive or share
+    (relpath raises), or already relative: kept exactly as typed."""
+    spec = str(spec or "").strip()
+    p = Path(spec).expanduser()
+    if not spec or not p.is_absolute():
+        return spec
+    # abspath, NOT resolve(): on Windows resolve() turns the pushd drive
+    # letter back into its UNC (server/share) form, which would make every
+    # drive-letter path look like "another drive" and defeat the point.
+    try:
+        return os.path.relpath(os.path.abspath(p),
+                               os.path.abspath(collab.TEAM_DIR))
+    except ValueError:                     # another drive / UNC share
+        return spec
+
+
+def save_data_paths(paths: dict):
+    collab._atomic_write(DATA_PATHS_FILE, json.dumps(
+        {k: _team_relative(v) for k, v in paths.items() if v}, indent=2))
+
+
+def resolve_data_path(key: str, saved: dict) -> list[Path]:
+    """A remembered location -> existing CSV file(s). Accepts a single file, a
+    folder (all *.csv inside), or a glob pattern (e.g. …/acd/2026-*.csv).
+    [] when nothing matches (share offline, typo) — callers warn about that
+    loudly instead of silently falling back."""
+    spec = str(saved.get(key, "") or "").strip()
+    if not spec:
+        return []
+    p = Path(spec).expanduser()
+    if not p.is_absolute():
+        # A remembered RELATIVE path means "relative to the TEAM folder" (the
+        # share), the same folder data_paths.json itself lives in — so it
+        # works on every PC whatever drive letter pushd picked.
+        cand = (collab.TEAM_DIR / p)
+        if cand.exists() or not p.exists():
+            p = cand
+    if p.is_dir():
+        return sorted(p.glob("*.csv"))
+    if p.is_file():
+        return [p]
+    import glob
+    hits = sorted(Path(h) for h in glob.glob(str(p)) if Path(h).is_file())
+    if not hits and not Path(spec).expanduser().is_absolute():
+        hits = sorted(Path(h) for h in glob.glob(str(collab.TEAM_DIR / spec))
+                      if Path(h).is_file())
+    return hits
+
+
+def _load_split_safe(files, mapping, fmap):
+    """`sources.load_split` that cannot take a page down: an exception becomes
+    an import ERROR in the report (empty frame), which every caller already
+    shows. Known bad cells are handled inside sources; this is the boundary
+    for the one nobody has seen yet (audit 2026-10-14) — above all on Real
+    Data, the page that fixes a bad file and so must always open."""
+    try:
+        return sx.load_split(files, mapping, fmap)
+    except Exception as e:                  # noqa: BLE001 — see docstring
+        rep = sx.ImportReport()
+        rep.errors.append(f"The ACD export could not be read ({type(e).__name__}: "
+                          f"{str(e)[:200]}). Check the file, or its Column "
+                          "mapping above.")
+        return pd.DataFrame(), rep
+
+
+def _feed_sources_from_saved(saved: dict) -> tuple:
+    """The page's source precedence WITHOUT uploads: remembered location,
+    else the app-folder sample. (map_files, acd_files)."""
+    m = resolve_data_path("mapping", saved) or \
+        ([_autoload("Skill_Mapping.csv")] if _autoload("Skill_Mapping.csv") else [])
+    c = resolve_data_path("acd", saved) or \
+        ([_autoload("split.csv")] if _autoload("split.csv") else [])
+    return m, c
+
+
+def _rollup_inputs_sig() -> str:
+    """Everything the weekly ACD rollup reads besides the raw frame: each
+    LOB's paid hours (the FTE divisor) and the Shrinkage page's split / AUX
+    toggles. Small — cheap enough to compare on every rerun."""
+    paid = sorted((l, d["assumptions"].get("paid_hours_per_week"))
+                  for l, d in _S().get("lobs", {}).items())
+    maps = [_S().get(k) for k in ("split_map", "aux_map")]
+    return json.dumps([paid] + [m.to_json() if m is not None else None
+                                for m in maps], default=str)
+
+
+def _remember_acd_raw(sraw):
+    """Keep the raw frame the current rollup came from (a shared cache
+    reference, not a copy) and the inputs it was built with, so
+    `refresh_acd_rollup` can rebuild it when those inputs move."""
+    _S()["_acd_raw"] = sraw
+    _S()["_acd_roll_sig"] = _rollup_inputs_sig()
+
+
+def refresh_acd_rollup():
+    """Keep `acd_weekly` LIVE (audit 2026-10-14 #20). It used to be built at
+    boot and on Real Data only, so a paid-hours change or a Shrinkage-page
+    toggle left every actuals overlay and the reconciliation on the old
+    numbers until the planner happened to visit Real Data. Rebuilt only when
+    the inputs actually moved — the rollup walks the whole interval frame,
+    which is too slow to redo on every keystroke."""
+    raw = _S().get("_acd_raw")
+    if raw is None or _S().get("acd_weekly") is None:
+        return
+    sig = _rollup_inputs_sig()
+    if sig == _S().get("_acd_roll_sig"):
+        return
+    _S()["_acd_roll_sig"] = sig
+    try:
+        _S()["acd_weekly"] = _rollups_from_raw(raw)
+    except Exception as e:                  # noqa: BLE001 — never take a page down
+        _S()["_feed_errors"] = (
+            list(_S().get("_feed_errors") or [])
+            + [f"ACD rollup could not be refreshed ({type(e).__name__}) — "
+               "showing the last good one. Open Real Data to check."])
+
+
+def _rollups_from_raw(sraw):
+    """Weekly rollup from the cached raw ACD frame — recomputed live because it
+    depends on per-LOB assumptions and the shrinkage toggles."""
+    assume = {lob: d["assumptions"] for lob, d in _S().lobs.items()}
+    if sraw is None or sraw.empty:
+        return None
+    sdf = apply_acd_toggles(sraw)
+    return sx.split_weekly(sdf, assume) if not sdf.empty else None
+
+
+def _feed_perf_line():
+    """One-line boot-load timing for captions/bands, or None."""
+    perf = _S().get("_feed_perf")
+    if not perf:
+        return None
+    bits = []
+    for label in ("WFM", "ACD"):
+        if label in perf:
+            e = perf[label]
+            cached = e["wall_s"] < max(0.2, e["parse_s"] * 0.5)
+            bits.append(f"{label} {e['mb']:.0f} MB in "
+                        + (f"{e['wall_s']:.1f}s (cache)" if cached
+                           else f"{e['parse_s']:.1f}s"))
+    if not bits:
+        return None
+    return (" · ".join(bits)
+            + f" · boot load {perf.get('total_s', 0):.1f}s")
+
+
+# ----------------------------------------------------------------------
+# Collaboration — team plan status, edit control, publish, history
+# ----------------------------------------------------------------------
+def _when(iso: str) -> str:
+    """A stored stamp (`YYYY-MM-DD HH:MM:SS`) as `YYYY-MM-DD HH:MM`. It printed
+    the clock time alone until 2026-09-08 (user: "change log only has a time and
+    not a date") — fine for a lock taken this morning, useless for a version
+    published three weeks ago, and the change log is exactly the surface where
+    someone asks WHEN. Every published/locked/acquired stamp routes through
+    here, so the date shows everywhere at once."""
+    return iso[:16] if iso and len(iso) >= 16 else iso
+
+
+def _default_lob(names: list[str]) -> str:
+    """The LOB a session should open on: the largest line by starting HC (the
+    org's main queue — historically the interim donor and default view). Data-
+    driven so no LOB name is hard-coded (2026-07-16, public-shell build)."""
+    lobs = _S().get("lobs") or {}
+    best, best_hc = names[0] if names else "", -1.0
+    for n in names:
+        _a = (lobs.get(n, {}).get("assumptions") or {})
+        hc = (float(_a.get("starting_hc", 0) or 0)
+              + float(_a.get("starting_hc_pt", 0) or 0))
+        if hc > best_hc:
+            best, best_hc = n, hc
+    return best
+
+
+# Count rows print as whole numbers with thousands separators; everything else
+# is FTE and keeps a decimal. "43,269" is a contact volume you can read at a
+# glance; "43,269.0" is the same number pretending to a precision the forecast
+# does not have.
+_PLAN_COUNT_ROWS = frozenset({
+    "Model Forecast", "Forecast (final)",
+    "Actual Offered", "Actual Variance", "Volume Capacity",
+})
+
+
+# Hairlines that group the frame into demand / requirement / supply.
+_PLAN_RULES = frozenset({"Workload (hrs)", "Production HC", "Staffed FTE"})
+
+
+# CPM lives in its decimals — ~1.45 for the main line, and a drift worth acting
+# on is hundredths. At the table's default 1dp every plausible value prints
+# "1.4" or "1.5", which is not a readout.
+_PLAN_PRECISION = {"CPM (plan)": 2, "CPM (actual)": 2}
+
+
+# Hover text per row: what makes up the count, in the row names on the same
+# table (user ask 2026-08-13, straight after auditing the headcount walk cell
+# by cell). These MIRROR the engine — a formula here that drifts from
+# compute_plan is worse than no formula, so keep them in the engine's terms.
+_PLAN_ROW_FORMULAS = {
+    "Model Forecast": "Members × CPM ÷ 52 × Seasonality (curve normalized so "
+                      "a uniform index keeps the annual total)",
+    "Forecast (final)": "Fcst Override where filled, else Model Forecast",
+    "Workload (hrs)": "Forecast (final) × AHT ÷ 3600 × (1 + Workload margin %)",
+    "Available Hrs/FTE": "Paid hrs/week × (1 − Shrinkage %) × Occupancy %",
+    "Workload Req FTE": "Workload (hrs) ÷ Available Hrs/FTE",
+    "Erlang Req FTE": "Fewest agents hitting the SL target (Erlang C, "
+                      "occupancy as a cap) over open hours; on-roll = agents "
+                      "× open hrs ÷ (paid hrs × (1 − shrinkage))",
+    "Required FTE": "Workload Req FTE or Erlang Req FTE, per this LOB's "
+                    "Requirement basis",
+    "Production HC (start)": "Previous week's Production HC "
+                             "(week 1: entered FT + PT counts)",
+    "Production HC": "Prod HC — FT + Prod HC — PT (end of week — this week's "
+                     "departures are already out)",
+    "Prod HC — FT (start)": "Previous week's Prod HC — FT "
+                            "(week 1: the entered full-time count)",
+    "Prod HC — FT": "FT (start) − Attrition + Transfers +/- + NH Grads. "
+                    "The walk is full-time only",
+    "Prod HC — PT": "Previous week's Prod HC — PT − Attrition — PT + "
+                    "PT Hires +/- (week 1 starts from the entered part-time "
+                    "count). Its own walk since 2026-09-04",
+    "Attrition (modelled)": "Attrition %/yr ÷ 52 × start-of-week Prod HC — FT, "
+                            "for EVERY week — what the rate would have taken, "
+                            "even where a recorded actual replaced it",
+    "Attrition — PT (modelled)": "Attrition %/yr — part-time ÷ 52 × start-of-week "
+                                 "Prod HC — PT, for every week",
+    "Attrition — PT": "PT Attrition (actual) where entered; blank FUTURE "
+                      "week = part-time Attrition %/yr ÷ 52 × PT "
+                      "start-of-week; blank ELAPSED week = 0",
+    "PT Attrition (actual)": "Roster entry: recorded part-time departures. "
+                             "0 means 'nobody left'; blank means 'use the "
+                             "part-time rate'",
+    "PT Hires +/-": "Roster entry: part-timers added (or cut) that week — "
+                    "lands in Prod HC — PT immediately, never fills forward",
+    "Supervisors": "Roster entry (forward-fills)",
+    "Supervisor Ratios": "Production HC ÷ Supervisors",
+    "Leads/Project": "Roster entry (forward-fills)",
+    "Leads/Project Ratios": "Production HC ÷ Leads/Project",
+    "Support Staff": "Supervisors + Leads/Project",
+    "Overall HC": "Production HC + Support Staff + NH Lab HC",
+    "Attrition": "Full-time departures: Attrition (actual) where entered; "
+                 "blank FUTURE week = Attrition %/yr ÷ 52 × FT start-of-week; "
+                 "blank ELAPSED week = 0 (nobody left)",
+    "Attrition (actual)": "Roster entry: recorded departures. 0 means "
+                          "'nobody left'; blank means 'use the model'",
+    "Transfers +/-": "Roster entry: agents moved between LOBs that week "
+                     "(one-week event, never fills forward)",
+    "NH Grads": "Class Size × stage survival — or Actual Grads where entered "
+                "— landing training + coaching weeks after the class start",
+    "Ramp Discount": "Ramping grads × (1 − productivity) across the ramp "
+                     "weeks, decaying at the weekly attrition rate",
+    "PT Discount": "Prod HC — PT × (1 − PT hours ÷ paid hours)",
+    "Closure Discount": "Staffed (before this row) × open hours lost to "
+                        "holiday closures that week ÷ Open hours/week",
+    "NH Lab HC": "Roster entry: new hires in the coaching lab taking calls — "
+                 "not in Production HC until their class graduates",
+    "Lab FTE": "NH Lab HC × Coaching-lab productivity %",
+    "LOA": "Roster entry: on leave — stays in Production HC, comes out of "
+           "Staffed FTE (full-time pull)",
+    "Mentors": "Roster entry: coaching a class — stays in Production HC, "
+               "comes out of Staffed FTE (full-time pull)",
+    "Staffed FTE": "(Prod HC — FT − LOA − Mentors) − PT Discount − "
+                   "Ramp Discount + Lab FTE − Closure Discount",
+    "Net FTE": "Staffed FTE − Required FTE",
+    "Volume Capacity": "Staffed FTE × Available Hrs/FTE × 3600 ÷ AHT",
+    "Actual Offered": "ACD actual contacts for the week",
+    "Actual Variance": "Actual Offered − Forecast (final)",
+    "CPM (actual)": "Actual Offered × 52 ÷ the membership the model used "
+                    "that week",
+    "CPM (plan)": "The CPM the demand grid planned for that week",
+}
+
+
+def attrition_trend_frame(plan: pd.DataFrame, roster: pd.DataFrame,
+                          line: str = "all") -> pd.DataFrame | None:
+    """Cumulative recorded vs modelled departures for one line, through the
+    LAST week with a recorded figure. None when nothing was ever recorded.
+    Cumulative on purpose: weekly counts of 0, 1 and 2 are too lumpy to read
+    as a trend, while a running total pulling away from the modelled line is
+    exactly "the rate is wrong", and the gap at the last recorded week is how
+    many people you are ahead of or behind plan. The modelled series runs to
+    the horizon (dashed beyond the last actual on the chart); the actual stops
+    where the record does — elapsed blank weeks count as 0 in the walk, but
+    plotting them as recorded zeros would dress a lapse up as evidence.
+    Recorded figures come from the ROSTER, not the plan row: the engine
+    writes 0 into the plan's actual row for elapsed blank weeks (its
+    blank-elapsed-is-0 rule), which would make every elapsed week look
+    recorded.
+    Since 2026-09-17 the recorded series INCLUDES transfers out of the line
+    (negative `Transfers +/-`) — see `_attrition_weekly`."""
+    w = _attrition_weekly(plan, roster, line)
+    if w is None:
+        return None
+    act, mod, _hc, last, xo = w
+    cum_act = np.cumsum(act + xo)
+    cum_mod = np.cumsum(mod)
+    return pd.DataFrame({"Week": plan["Week"].tolist(),
+                         "Modelled": cum_mod.round(2),
+                         "Recorded": np.where(np.arange(len(act)) <= last, cum_act, np.nan).round(2),
+                         "recorded_through": last})
+
+
+def _line_arrays(plan: pd.DataFrame, roster: pd.DataFrame, line: str):
+    """(recorded with NaN where blank, modelled, start-of-week HC, transfers
+    out) for one line — no 'nothing recorded' judgement, so lines can be
+    summed before that call is made."""
+    act_col, mod_col = (("Attrition (actual)", "Attrition (modelled)") if line == "ft"
+                        else ("PT Attrition (actual)", "Attrition — PT (modelled)"))
+    if act_col not in roster.columns or mod_col not in plan.columns or len(roster) != len(plan):
+        return None
+    act = pd.to_numeric(roster[act_col], errors="coerce").to_numpy(dtype=float)
+    mod = pd.to_numeric(plan[mod_col], errors="coerce").fillna(0).to_numpy(dtype=float)
+    if line == "ft":
+        start = pd.to_numeric(plan["Prod HC — FT (start)"], errors="coerce").fillna(0).to_numpy(dtype=float)
+        xo = (np.clip(-pd.to_numeric(roster["Transfers +/-"], errors="coerce")
+                      .fillna(0).to_numpy(dtype=float), 0.0, None)
+              if "Transfers +/-" in roster.columns else np.zeros(len(act)))
+    else:   # start-of-week PT = end + departures − hires; PT has no transfers
+        start = (pd.to_numeric(plan["Prod HC — PT"], errors="coerce").fillna(0).to_numpy(dtype=float)
+                 + pd.to_numeric(plan["Attrition — PT"], errors="coerce").fillna(0).to_numpy(dtype=float)
+                 - pd.to_numeric(plan["PT Hires +/-"], errors="coerce").fillna(0).to_numpy(dtype=float))
+        xo = np.zeros(len(act))
+    return act, mod, start, xo
+
+
+def _attrition_weekly(plan: pd.DataFrame, roster: pd.DataFrame, line: str = "all"):
+    """(recorded, modelled, start-of-week HC, last recorded index, transfers
+    out) — or None when nothing was recorded. `line` is "ft", "pt" or "all".
+    **"all" is what the pages show (user 2026-09-18: "combine PT and FT, PT
+    attrition is not modelled")**: one series, departures from both lines
+    against the modelled figure of both (PT's is 0 at the default PT rate),
+    on the combined start-of-week headcount. A week counts as recorded when
+    EITHER line has a figure."""
+    if line == "all":
+        parts = [x for x in (_line_arrays(plan, roster, "ft"), _line_arrays(plan, roster, "pt"))
+                 if x is not None]
+        if not parts:
+            return None
+        acts = np.vstack([x[0] for x in parts])
+        any_rec = np.isfinite(acts).any(axis=0)
+        if not any_rec.any():
+            return None
+        last = int(np.flatnonzero(any_rec).max())
+        act = np.where(any_rec, np.nansum(acts, axis=0), 0.0)
+        mod = sum(x[1] for x in parts)
+        start = sum(x[2] for x in parts)
+        xo = sum(x[3] for x in parts)
+        return act, mod, start, last, xo
+    arr = _line_arrays(plan, roster, line)
+    if arr is None:
+        return None
+    act, mod, start, xo = arr
+    if not np.isfinite(act).any():
+        return None
+    last = int(np.flatnonzero(np.isfinite(act)).max())
+    return np.nan_to_num(act, nan=0.0), mod, start, last, xo
+
+
+def _monthly_rows(weeks: list[str], rec: np.ndarray, mod: np.ndarray, hc: np.ndarray,
+                  last: int, xo: np.ndarray | None = None,
+                  proj_mod: np.ndarray | None = None,
+                  proj_hc: np.ndarray | None = None) -> pd.DataFrame:
+    """Month-over-month to date. A week belongs to the month its MONDAY is in
+    (`period_key`, the Budget page's calendar — one calendar for contacts and
+    attrition). "To date" = through the last recorded week; the modelled
+    figure is summed over the SAME weeks, so a month with two of four weeks
+    recorded compares two against two and says so. Rates are Σ departures ×
+    52 ÷ Σ start-of-week headcount over the counted weeks — the sidebar's
+    measured definition, so the two agree. Assumed %/yr is derived the same
+    way from the modelled departures, which makes the consolidated figure a
+    headcount-weighted blend of the LOBs' assumptions for free.
+
+    `proj_mod`/`proj_hc` (default: `mod`/`hc`) feed the whole-year
+    `Projected` columns. The consolidated view passes them UNMASKED: its
+    `mod`/`hc` stop at each LOB's last record, which is right for the
+    like-for-like comparison and wrong for a projection."""
+    months = [period_key(w, "Monthly") for w in weeks]
+    proj_mod = mod if proj_mod is None else proj_mod
+    proj_hc = hc if proj_hc is None else proj_hc
+    order = list(dict.fromkeys(months))
+    xo = np.zeros(len(rec)) if xo is None else xo
+    rows, ytd_r, ytd_m, cum_proj = [], 0.0, 0.0, 0.0
+    for m in order:
+        idx_all = [i for i, k in enumerate(months) if k == m]
+        idx = [i for i in idx_all if i <= last]
+        # The WHOLE year (user 2026-09-18: "show me the rest of the months
+        # with just projected"): every month gets a row. `Projected` is the
+        # modelled figure over ALL of the month's weeks; `Modelled` stays the
+        # like-for-like figure over the weeks actually recorded, so a partial
+        # month's Δ still compares two weeks against two. Months past the
+        # last record carry Projected only — Recorded and Δ blank, never 0.
+        proj = float(proj_mod[idx_all].sum())
+        h_all = float(proj_hc[idx_all].sum())
+        cum_proj += proj
+        if not idx:
+            rows.append({
+                "Month": m, "Weeks": f"{len(idx_all)} (projected)",
+                "Departures": np.nan, "Transfers out": np.nan,
+                "Recorded": np.nan, "Modelled": np.nan, "Δ": np.nan,
+                "Recorded %/yr": np.nan,
+                "Assumed %/yr": (round(proj * 52 / h_all * 100, 1) if h_all > 0 else np.nan),
+                "Projected": round(proj, 1),
+                "YTD recorded": np.nan, "YTD modelled": np.nan, "YTD Δ": np.nan,
+                "Year projected (cum.)": round(cum_proj, 1),
+            })
+            continue
+        dep, x, md, h = (float(rec[idx].sum()), float(xo[idx].sum()),
+                         float(mod[idx].sum()), float(hc[idx].sum()))
+        r = dep + x                    # recorded = departures + transfers out
+        ytd_r += r
+        ytd_m += md
+        rows.append({
+            "Month": m,
+            "Weeks": (f"{len(idx)} of {len(idx_all)}" if len(idx) < len(idx_all) else str(len(idx))),
+            "Departures": round(dep, 1), "Transfers out": round(x, 1),
+            "Recorded": round(r, 1), "Modelled": round(md, 1), "Δ": round(r - md, 1),
+            "Recorded %/yr": (round(r * 52 / h * 100, 1) if h > 0 else np.nan),
+            "Assumed %/yr": (round(md * 52 / h * 100, 1) if h > 0 else np.nan),
+            "Projected": round(proj, 1),
+            "YTD recorded": round(ytd_r, 1), "YTD modelled": round(ytd_m, 1),
+            "YTD Δ": round(ytd_r - ytd_m, 1),
+            "Year projected (cum.)": round(cum_proj, 1),
+        })
+    return pd.DataFrame(rows)
+
+
+def attrition_by_month(plan: pd.DataFrame, roster: pd.DataFrame,
+                       line: str = "all") -> pd.DataFrame | None:
+    """One LOB's month-over-month recorded vs modelled departures to date."""
+    w = _attrition_weekly(plan, roster, line)
+    if w is None:
+        return None
+    rec, mod, hc, last, xo = w
+    return _monthly_rows(plan["Week"].tolist(), rec, mod, hc, last, xo)
+
+
+def attrition_by_month_consolidated(lobs: dict, line: str = "all") -> pd.DataFrame | None:
+    """Org-wide: departures and headcount summed across LOBs week by week,
+    each LOB counted through ITS OWN last recorded week (a line that stopped
+    recording in June contributes nothing to August rather than zeros)."""
+    n = None
+    tot_r = tot_m = tot_h = None
+    weeks = None
+    last_any = -1
+    proj = []          # (modelled, start HC) of EVERY line, recorded or not
+    for d in lobs.values():
+        plan = compute_plan(d)
+        lines = ("ft", "pt") if line == "all" else (line,)
+        parts = [x for x in (_line_arrays(plan, d["roster"], ln) for ln in lines)
+                 if x is not None]
+        if parts:
+            proj.append((sum(x[1] for x in parts), sum(x[2] for x in parts)))
+        w = _attrition_weekly(plan, d["roster"], line)
+        if w is None:
+            continue
+        rec, mod, hc, last, xo = w
+        if tot_r is None:
+            n = len(rec)
+            weeks = plan["Week"].tolist()
+            tot_r, tot_m, tot_h, tot_x = np.zeros(n), np.zeros(n), np.zeros(n), np.zeros(n)
+        if len(rec) != n:
+            continue
+        mask = np.arange(n) <= last
+        tot_r += np.where(mask, rec, 0.0)
+        tot_m += np.where(mask, mod, 0.0)
+        tot_h += np.where(mask, hc, 0.0)
+        tot_x += np.where(mask, xo, 0.0)
+        last_any = max(last_any, last)
+    if tot_r is None:
+        return None
+    # The projection is the whole org's modelled year — every line through
+    # every week, including a line that has recorded nothing yet.
+    proj = [(m, h) for m, h in proj if len(m) == n]
+    p_mod = sum((m for m, _ in proj), np.zeros(n))
+    p_hc = sum((h for _, h in proj), np.zeros(n))
+    return _monthly_rows(weeks, tot_r, tot_m, tot_h, last_any, tot_x,
+                         proj_mod=p_mod, proj_hc=p_hc)
+
+
+def _safe_name(x) -> str:
+    """Filename-safe LOB name for an export."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", str(x or "plan")).strip("-") or "plan"
+
+
+def _model_members(lob: str | None, weeks) -> np.ndarray | None:
+    """The membership series the MODEL used, week by week: the org-wide
+    forecast spread with `Members (actual)` REPLACING it wherever a real figure
+    was entered — exactly the rule compute_plan applies.
+
+    Using the model's own series (rather than requiring actual membership, as
+    the aggregate measured_cpm() does) is what makes a per-week CPM readable
+    today: no team has entered actual membership yet, and a column that is
+    blank in every row teaches nobody anything. Membership is org-wide, so any
+    SHARING LOB's frame answers for all of them — that is what
+    apply_global_members guarantees — which is why the consolidated view can
+    use the first. Once any LOB owns its own base that stops being true, so
+    the consolidated readout is OMITTED rather than divided by the wrong
+    denominator (honest omission over a silent guess)."""
+    lobs = _S().get("lobs") or {}
+    if lob is None and any(_lob_owns_members(v.get("assumptions"))
+                           for v in lobs.values()):
+        return None
+    d = lobs.get(lob) if lob else next(iter(lobs.values()), None)
+    if d is None:
+        return None
+    dem = d["demand"]
+    if len(dem) != len(weeks) or "Members" not in dem.columns:
+        return None
+    m = pd.to_numeric(dem["Members"], errors="coerce").to_numpy(dtype=float)
+    if "Members (actual)" in dem.columns:
+        ma = pd.to_numeric(dem["Members (actual)"], errors="coerce").to_numpy(dtype=float)
+        m = np.where(np.isnan(ma), m, ma)
+    return m
+
+
+def _planned_cpm(lob: str | None, weeks) -> np.ndarray | None:
+    """The CPM sitting in the demand grid, for the row above. Consolidated view
+    has no single CPM — each LOB applies its own to the shared member base —
+    so it returns None rather than an average that means nothing."""
+    lobs = _S().get("lobs") or {}
+    if lob is None or lob not in lobs:
+        return None
+    dem = lobs[lob]["demand"]
+    if len(dem) != len(weeks) or "CPM" not in dem.columns:
+        return None
+    return pd.to_numeric(dem["CPM"], errors="coerce").to_numpy(dtype=float)
+
+
+def plan_with_demand_benchmarks(plan: pd.DataFrame, lob: str | None) -> pd.DataFrame:
+    """Append Actual Offered rows (+ variance vs the plan forecast) for weeks
+    that overlap the loaded ACD data. Rows are omitted entirely when no weeks
+    overlap, so the grid never shows a wall of blanks.
+
+    The WFM feed's own forecast rows were removed with that feed
+    (2026-07-31): a second forecast beside the plan's answered a question
+    nobody was asking, and this grid now compares the plan against MEASURED
+    contacts only.
+
+    Variance convention: actual − plan forecast (positive = more contacts
+    arrived than the planner forecast, i.e. we under-forecast)."""
+    weeks = plan["Week"].tolist()
+    df = plan.copy()
+    fcst = plan["Forecast (final)"].to_numpy()
+
+    a = _bench_series("acd_weekly", "Actual Contacts", lob, weeks)
+    if a is not None:
+        av = a.to_numpy()
+        df["Actual Offered"] = av
+        df["Actual Variance"] = (av - fcst).round(0)
+
+        # Measured CPM per week, alongside the CPM that was planned. Derived,
+        # never entered: actual contacts × 52 ÷ the membership the model used
+        # that week. Same definition as measured_cpm(), just not aggregated —
+        # so it is a like-for-like check on the assumption sitting in the
+        # demand grid rather than a second, differently-defined number.
+        mem = _model_members(lob, weeks)
+        if mem is not None:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                cpm_act = np.where(mem > 0, av * WEEKS_PER_YEAR / mem, np.nan)
+            df["CPM (actual)"] = np.round(cpm_act, 2)
+            planned = _planned_cpm(lob, weeks)
+            if planned is not None:
+                df["CPM (plan)"] = np.round(planned, 2)
+
+    order = ["Week", "Model Forecast", "Forecast (final)",
+             "Actual Offered", "Actual Variance",
+             "CPM (plan)", "CPM (actual)",
+             "Workload (hrs)", "Available Hrs/FTE", "Required FTE",
+             "Workload Req FTE", "Erlang Req FTE",
+             "Production HC (start)", "Production HC",
+             "Prod HC — FT (start)", "Prod HC — FT", "Prod HC — PT",
+             "Supervisors", "Supervisor Ratios", "Leads/Project", "Leads/Project Ratios", "Support Staff", "Overall HC",
+             "Attrition", "Attrition (actual)", "Attrition (modelled)",
+             "Transfers +/-", "NH Grads",
+             "Attrition — PT", "PT Attrition (actual)", "Attrition — PT (modelled)",
+             "PT Hires +/-",
+             "Ramp Discount",
+             "PT Discount", "Closure Discount", "NH Lab HC", "Lab FTE",
+             "LOA", "Mentors", "Staffed FTE", "Net FTE",
+             "Volume Capacity"]
+    return df[[c for c in order if c in df.columns]]
+
+
+def build_reconciliation(plan: pd.DataFrame, lob_data: dict, lob: str) -> pd.DataFrame | None:
+    """Plan vs. measured-actual reconciliation for one LOB, weeks-as-columns.
+
+    Each reconcilable metric contributes a Plan / Actual / Variance triple
+    (Variance = Actual − Plan); service metrics with no plan target show actual
+    only. Weeks with no overlapping actuals are dropped, so the table appears
+    only where real data exists."""
+    weeks = plan["Week"].tolist()
+    a = lob_data["assumptions"]
+    pf = plan.set_index("Week")
+    dem = lob_data["demand"].set_index("Week")
+    rows: dict[str, pd.Series] = {}
+
+    def const(v):
+        return pd.Series([v] * len(weeks), index=weeks, dtype="float")
+
+    def triple(name, plan_s, act_s):
+        rows[f"{name} — Plan"] = plan_s.reindex(weeks)
+        rows[f"{name} — Actual"] = act_s
+        rows[f"{name} — Var"] = act_s - plan_s.reindex(weeks)
+
+    # Every actual now comes from the ACD feed (2026-07-31). It measures all
+    # of these directly, and the plan reconciles against MEASURED reality —
+    # never against another system's forecast.
+    off = _bench_series("acd_weekly", "Actual Contacts", lob, weeks)
+    if off is not None:
+        triple("Contacts", pf["Forecast (final)"], off)
+    aht = _bench_series("acd_weekly", "Actual AHT (sec)", lob, weeks)
+    if aht is not None:
+        triple("AHT (sec)", dem["AHT (sec)"], aht)
+    # SL% reconciles against the LOB's own target assumption. It used to
+    # reconcile against the WFM forecast's SL, which made this row a
+    # forecast-vs-forecast comparison the plan had no stake in; the target is
+    # policy the team actually sets and is answerable for.
+    sla = _bench_series("acd_weekly", "Actual SL %", lob, weeks)
+    if sla is not None:
+        triple("SL %", const(a.get("sl_target_pct")), sla)
+    stf = _bench_series("acd_weekly", "Actual Staffed FTE", lob, weeks)
+    shr = _bench_series("acd_weekly", "In-Office Shrink %", lob, weeks)
+    if stf is not None and shr is not None:
+        # Both sides in FTE AVAILABLE TO TAKE CALLS (this row only — the
+        # chart is in the plan's own FTE, see demand_supply_fte):
+        # payroll Required × (1 − planned shrinkage) vs logged-in time minus
+        # AUX. Comparing payroll Required with logged-in time read "short" by
+        # the out-of-office share every week.
+        _av = 1 - _weekly_assumption(dem, "Shrinkage %",
+                                     a.get("shrinkage_pct", 32.0), len(weeks)) / 100
+        triple("Available FTE (req vs staffed)",
+               pd.Series(pf["Required FTE"].to_numpy(dtype=float) * _av, index=pf.index).round(1),
+               stf * (1 - shr / 100))
+    if shr is not None:
+        # Plan side is the weekly column now, not one scalar for the year.
+        triple("Shrink %", dem.get("Shrinkage %",
+                                   const(a.get("shrinkage_pct"))), shr)
+    occ = _bench_series("acd_weekly", "Occupancy % (actual)", lob, weeks)
+    if occ is not None:
+        triple("Occupancy %", const(a.get("occupancy_pct")), occ)
+    asa = _bench_series("acd_weekly", "Actual ASA (sec)", lob, weeks)
+    if asa is not None:
+        rows["ASA (sec) — Actual"] = asa
+    # Abandon is a RATE now, and correct for the first time. The WFM feed's
+    # Actual_Abandonment is a per-interval COUNT (0-16 on the sample) which
+    # wfm_weekly ran a volume-weighted AVERAGE over — so the old
+    # "Abandon — Actual" was neither a rate nor a total. ARC read 0.70 where
+    # the truth is 19 abandons on 126 offered = 15.1%.
+    ab = _bench_series("acd_weekly", "Abandon %", lob, weeks)
+    if ab is not None:
+        rows["Abandon % — Actual"] = ab
+
+    if not rows:
+        return None
+    wide = pd.DataFrame(rows, index=weeks)
+    actual_cols = [c for c in wide.columns if c.endswith("Actual")]
+    wide = wide.dropna(how="all", subset=actual_cols)  # keep only weeks with actuals
+    return wide.T if not wide.empty else None
+
+
+def _org_actual_aht(lobs: list[str], weeks: list[str]) -> tuple[float, int] | None:
+    """(org-wide actual AHT in seconds, weeks covered), CONTACT-WEIGHTED.
+
+    Weighted, not averaged. A plain mean over LOBs would let Wires — a few
+    hundred contacts a week — pull the org number as hard as Customer Support at
+    forty thousand, and the result would not be the AHT of any real call.
+    `_bench_series` sums its column, which is right for contacts and nonsense
+    for a rate, so the per-LOB series are combined here instead of asking it
+    for a consolidated one. Partial feed weeks are already excluded inside it.
+    """
+    num = den = 0.0
+    covered: set = set()
+    for lob in lobs:
+        a = _bench_series("acd_weekly", "Actual AHT (sec)", lob, weeks)
+        c = _bench_series("acd_weekly", "Actual Contacts", lob, weeks)
+        if a is None or c is None:
+            continue
+        a = pd.to_numeric(a, errors="coerce")
+        c = pd.to_numeric(c, errors="coerce")
+        m = a.notna() & c.notna() & (c > 0)
+        if not m.any():
+            continue
+        num += float((a[m] * c[m]).sum())
+        den += float(c[m].sum())
+        covered |= set(a.index[m])
+    return (num / den, len(covered)) if den > 0 else None
+
+
+def _org_measured_attrition(plans: dict) -> dict | None:
+    """Annualized attrition across every LOB, from the weeks a planner actually
+    entered an Attrition (actual) figure.
+
+    Returns the INPUTS as well as the answer — pct, weeks, departures,
+    avg_at_risk, blank_elapsed — so the tile can show its own arithmetic
+    instead of asking anyone to take 42.6% on faith.
+
+    Aggregated from the numerator and denominator — Σ departures ÷ Σ
+    headcount-at-risk × 52 — NOT by averaging the per-LOB percentages, which
+    would weigh a 12-person specialty line the same as the main group.
+    Deliberately counts ENTERED weeks only, the same discipline as
+    measured_attrition_pct: a week nobody recorded is missing data, and letting
+    it read as zero departures would teach the org a falsely low rate.
+    Caller must respect ATTR_MIN_WEEKS before presenting it as fact."""
+    dep = risk = 0.0
+    weeks_recorded = blanks = 0
+    for name, d in _S().lobs.items():
+        ros = d["roster"]
+        if "Attrition (actual)" not in ros.columns or name not in plans:
+            continue
+        act = pd.to_numeric(ros["Attrition (actual)"], errors="coerce").to_numpy(dtype=float)
+        m = ~np.isnan(act)
+        if not m.any():
+            continue
+        hc = plans[name]["Prod HC — FT"].to_numpy(dtype=float)   # PT never attrites
+        start = np.concatenate(([float(d["assumptions"]["starting_hc"])], hc[:-1]))
+        dep += float(act[m].sum())
+        risk += float(start[m].sum())
+        weeks_recorded = max(weeks_recorded, int(m.sum()))
+        # Elapsed weeks with NOTHING entered are the inflation risk: they are
+        # excluded from the denominator, so recording only the weeks where
+        # someone LEFT divides by the bad weeks alone and annualizes from
+        # them. The walk already reads a blank elapsed week as zero
+        # departures; the measurement deliberately does not, to stop Adopt
+        # learning a falsely LOW rate from missing data. That asymmetry is
+        # correct but it has a mirror image, so it has to be visible.
+        blanks += int((_weeks_passed(d["demand"]["Week"].tolist()) & ~m).sum())
+    if risk <= 0:
+        return None
+    return {"pct": float(dep / risk * 52 * 100), "weeks": weeks_recorded,
+            "departures": dep, "avg_at_risk": risk / max(weeks_recorded, 1),
+            "blank_elapsed": blanks}
+
+
+def _compact(v: float) -> str:
+    """2,175,004 → "2.18M". Contact volumes run to seven digits and five tiles
+    across is not seven digits of room; the exact figure goes in the sub line."""
+    if abs(v) >= 1_000_000:
+        return f"{v / 1_000_000:,.2f}M"
+    if abs(v) >= 10_000:
+        return f"{v / 1_000:,.1f}k"
+    return f"{v:,.0f}"
+
+
+def period_key(iso_week: str, grain: str) -> str:
+    """Which month/quarter a plan week belongs to. Convention: a week belongs to
+    the period containing its MONDAY (plan weeks are Monday-anchored), so a week
+    straddling a month boundary counts once, in the month it started. Stated
+    plainly on the page — leadership will ask."""
+    d = date.fromisoformat(iso_week)
+    if grain == "Quarterly":
+        return f"{d.year} Q{(d.month - 1) // 3 + 1}"
+    return f"{d.year}-{d.month:02d} {d.strftime('%b')}"
+
+
+def budget_table(grain: str, lobs: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(long table, period order) — the budget artifact.
+
+    Per LOB per period: contacts are SUMMED (a volume budget), FTE figures are
+    AVERAGED across the period's weeks (headcount is a level, not a flow), and
+    peak required FTE is the MAX (the week the period has to survive).
+    `lobs` defaults to the working plan; scenario compare passes parsed
+    snapshot payloads instead."""
+    rows, order = [], []
+    for lob, d in (_S().lobs if lobs is None else lobs).items():
+        plan = compute_plan(d)
+        weeks = plan["Week"].tolist()
+        keys = [period_key(w, grain) for w in weeks]
+        for k in keys:
+            if k not in order:
+                order.append(k)
+        g = plan.assign(_p=keys).groupby("_p", sort=False)
+        for per, sub in g:
+            rows.append({
+                "LOB": lob, "Period": per, "Weeks": int(len(sub)),
+                "Contacts": float(sub["Forecast (final)"].sum()),
+                "Avg Required FTE": float(sub["Required FTE"].mean()),
+                "Peak Required FTE": float(sub["Required FTE"].max()),
+                "Avg Staffed FTE": float(sub["Staffed FTE"].mean()),
+                "Worst Net FTE": float(sub["Net FTE"].min()),
+                "Avg Overall HC": float(sub["Overall HC"].mean())
+                if "Overall HC" in sub.columns else np.nan,
+            })
+    long = pd.DataFrame(rows)
+    return long, order
+
+
+# ---- budget baseline: the locked-in plan, and how far we have drifted -------
+# `active` is the latest published truth; `budget` is what was committed to
+# before the year started. Both point at immutable snapshots, so "drift" is a
+# recomputation of two payloads through ONE engine — never a stored number that
+# could disagree with the plan it claims to describe.
+BUDGET_DRIFT_COLS = ["Contacts", "Avg Required FTE", "Peak Required FTE",
+                     "Avg Staffed FTE", "Worst Net FTE", "Avg Overall HC"]
+
+
+def budget_baseline(year: int | None = None) -> dict | None:
+    """The locked budget pointer for `year`, or None if nothing is locked."""
+    return collab.read_budget(_scen(), plan_year() if year is None else year)
+
+
+# Weekly DRIVERS live in the grids, not the assumptions dict, but a planner
+# calls them assumptions all the same — "we planned AHT 400" is a demand-grid
+# column. They are summarised as the mean across the horizon, with a count of
+# how many weeks actually moved, because a single number cannot say whether a
+# change was one week or the whole year.
+BUDGET_DRIVER_COLS = [("demand", "CPM"), ("demand", "AHT (sec)"),
+                      ("demand", "Shrinkage %"),
+                      ("demand", "Seasonality"), ("demand", "Members"),
+                      ("roster", "LOA"), ("roster", "Mentors"),
+                      ("roster", "PT Hires +/-"),
+                      ("roster", "Supervisors"), ("roster", "Leads/Project")]
+
+
+def _num(v):
+    try:
+        f = float(v)
+        return None if np.isnan(f) else f
+    except (TypeError, ValueError):
+        return None
+
+
+def _serialize_plan_scalar(key: str):
+    """Plan-level scalars as the payload serializer would write them, without
+    paying to serialize every LOB frame just to read three numbers."""
+    if key == "n_weeks":
+        return int(_S().n_weeks)
+    return _S().get(key)
+
+
+def _member_variant_payload(me_new: float) -> dict:
+    """The working plan with ONLY the year-end member target changed. Members
+    re-spread with the SAME linear rule as apply_global_members (org-wide,
+    settled); Members (actual) is untouched — actuals are facts, not scenario
+    inputs. Round-trips through the payload serializer so the variant mutates
+    copies, never the live working frames."""
+    p = _serialize_lobs()
+    n = int(p["n_weeks"])
+    ms = float(p["members_start"] or 0.0)
+    members = np.round(np.linspace(ms, float(me_new), n), 0)
+    lobs = _payload_lobs(p)
+    for d in lobs.values():
+        # An own-base LOB is untouched by an ORG-membership what-if — its
+        # demand runs on its own count, which this scenario does not vary.
+        if len(d["demand"]) == n and not _lob_owns_members(d.get("assumptions")):
+            d["demand"]["Members"] = members
+    p["members_end"] = float(me_new)
+    p["lobs"] = {lob: {"demand": d["demand"].to_json(orient="split"),
+                       "roster": d["roster"].to_json(orient="split"),
+                       "nh": d["nh"].to_json(orient="split"),
+                       "assumptions": d["assumptions"]}
+                 for lob, d in lobs.items()}
+    return p
+
+
+def _scenario_candidates() -> dict:
+    """Label → payload for everything comparable: the working plan (None), my
+    personal what-ifs, published versions. Snapshot payloads come back whole
+    from collab (lobs included), so no extra file reads."""
+    cands = {"▶ Working plan": None}
+
+    def add(label, j):
+        base, i = label, 2
+        while label in cands:          # same name saved twice in one minute
+            label, i = f"{base} ({i})", i + 1
+        cands[label] = j
+
+    for j in collab.personal_snapshots(_scen(), _S().user):
+        add(f"{j.get('name', 'what-if')} · {_when(j.get('published_at', ''))}", j)
+    # The locked budget is just a published version, but it is the one people
+    # come here to compare against — mark it so it is findable in a long list.
+    _b = collab.read_budget(_scen(), plan_year()) or {}
+    _bver = _b.get("version")
+    for j in collab.changelog(_scen()):
+        _star = "★ Budget · " if j["version"] == _bver else ""
+        add(f"{_star}v{j['version']} {j.get('name', '')} · "
+            f"{j.get('plan_year', DEFAULT_PLAN_YEAR)}", j)
+    return cands
+
+
+def _scenario_frames(payload) -> tuple[dict, dict]:
+    """(lobs dict for budget_table, scenario meta). None = the working plan.
+
+    Accepts either a full payload or a listing entry — `_scenario_candidates`
+    holds METADATA now, so the plan is fetched here, for the two-to-four
+    scenarios actually picked, rather than for every version on every rerun."""
+    if payload is not None and "lobs" not in payload and payload.get("_file"):
+        payload = collab.load_snapshot(_scen(), payload["_file"]) or payload
+    if payload is None or "lobs" not in payload:
+        return _S().lobs, {
+            "plan_year": plan_year(),
+            "n_weeks": int(_S().n_weeks),
+            "members_start": float(_S().get("members_start", 0.0) or 0.0),
+            "members_end": float(_S().get("members_end", 0.0) or 0.0)}
+    lobs = _payload_lobs(payload)
+    ms, me = payload.get("members_start"), payload.get("members_end")
+    if ms is None or me is None:       # pre-members-driver snapshots
+        first = next(iter(lobs.values()), None)
+        m = first["demand"]["Members"] if first is not None else None
+        ms = float(m.iloc[0]) if m is not None else 0.0
+        me = float(m.iloc[-1]) if m is not None else 0.0
+    return lobs, {"plan_year": int(payload.get("plan_year", DEFAULT_PLAN_YEAR)),
+                  "n_weeks": int(payload["n_weeks"]),
+                  "members_start": float(ms or 0.0), "members_end": float(me or 0.0)}
+
+
+def _budget_headline(long: pd.DataFrame, order: list) -> dict:
+    """One scenario's headline figures, aggregated exactly like the page's
+    stat row (mean/max of per-period sums; worst Net = worst LOB-period)."""
+    peak = long.groupby("Period", sort=False)["Peak Required FTE"].sum().reindex(order)
+    avg = long.groupby("Period", sort=False)["Avg Required FTE"].sum().reindex(order)
+    return {"Contacts": float(long["Contacts"].sum()),
+            "Avg Required FTE": float(avg.mean()),
+            "Peak Required FTE": float(peak.max()),
+            "Worst Net FTE": float(long["Worst Net FTE"].min())}
+
+
+CHANGELOG_MAX_VERSIONS = 25   # newest N; anything dropped is NAMED, never silent
+
+
+# One home for "read a published snapshot", and it is CACHED (perf, 2026-08-03).
+#
+# A `vNNNN` snapshot is immutable, so its filename is a complete cache key — no
+# mtime, no invalidation. That matters because several surfaces re-read the
+# ACTIVE snapshot on EVERY RERUN: the auto-draft comparison (twice), the
+# published-vs-working drift caption, the weekly checklist, the Executive
+# View's reference metrics. Each read is the whole plan. Measured on the share
+# path: an edit while holding the lock cost 13 reads / 73 KB, most of it the
+# same file fetched repeatedly. On a slow network share that is felt as lag on
+# every keystroke.
+#
+# st.cache_data returns a COPY per call, so callers can treat the result as
+# theirs without a shared-mutation hazard.
+#
+# A FAILED read is never cached (audit 2026-10-14 #14). Immutability makes
+# the content a safe key, not the outcome: a share hiccup at boot used to be
+# remembered as "no snapshot" for the life of the process — a blank plan that
+# could be published over the team's, and a change log stuck on "(no field
+# changes)". st.cache_data does not cache a raised exception, so the miss is
+# raised inside and turned back into None outside.
+class _SnapshotUnreadable(Exception):
+    pass
+
+
+@_cache("data", max_entries=64)
+def _cached_snapshot_ok(scen_dir: str, fname: str):
+    snap = collab.load_snapshot(scen_dir, fname)
+    if snap is None:
+        raise _SnapshotUnreadable(fname)
+    return snap
+
+
+def _cached_snapshot(scen_dir: str, fname: str):
+    try:
+        return _cached_snapshot_ok(scen_dir, fname)
+    except _SnapshotUnreadable:
+        return None
+
+
+def _startup_draft_check():
+    """If a previous session left a draft that differs from the freshly loaded
+    plan, offer Resume/Discard (sidebar banner). A draft matching the loaded
+    plan means everything was published — silently clean it up."""
+    src = _live_draft_path()
+    d = _read_draft(src)
+    if d is None:
+        return
+    payload = d.get("payload", {})
+    keys = ("n_weeks", "plan_year", "members_start", "members_end", "lobs")
+    # Compare against the ACTIVE SNAPSHOT FILE, not a re-serialized session:
+    # both draft and snapshot were written from live frames, so they're
+    # string-comparable; frames reloaded from JSON re-serialize with dtype
+    # drift and would false-positive every boot.
+    act = collab.read_active(_scen(), _plan_year())
+    snap = _cached_snapshot(str(_scen()), act["file"]) if act else None
+    if snap is not None:
+        ref = {k: snap.get(k) for k in keys if k in snap}
+    else:   # nothing published yet — compare to the freshly built session
+        ref = {k: v for k, v in _serialize_lobs().items() if k in keys}
+    mine = {k: payload.get(k) for k in keys if k in payload}
+    if json.dumps(mine, sort_keys=True, default=str) == json.dumps(ref, sort_keys=True, default=str):
+        collab.async_cancel(src)      # a queued write must not resurrect it
+        src.unlink(missing_ok=True)   # everything was published — clean up
+        return
+    # The string compare assumes draft and snapshot were written by the SAME
+    # code. Right after an app update that is exactly false: loading MIGRATES
+    # the plan (new assumption keys, normalized dtypes), the autosave writes
+    # the migrated form, and the draft can never byte-match an active file
+    # published by the older code — so every boot and year switch offered
+    # "unsaved changes" nobody typed, and Discard could not stick because the
+    # next autosave recreated the mismatch (field report 2026-08-24: "that
+    # prompt keeps popping back up"). diff_payloads runs BOTH sides through
+    # the one migration path with float/blank-tolerant cells: zero rows means
+    # nothing a planner typed differs, however different the bytes are.
+    try:
+        _base = snap if snap is not None else _serialize_lobs()
+        if not diff_payloads(_base, payload):
+            collab.async_cancel(src)
+            src.unlink(missing_ok=True)
+            return
+    except Exception:
+        pass       # a malformed draft still gets OFFERED — never crash a boot
+    # Park the offered work in its OWN file before anything else can touch it
+    # (fixed 2026-08-03). Previously this left the payload in memory only: the
+    # session goes on to load the ACTIVE plan, and the first autosave wrote
+    # THAT over the draft — so closing the tab without clicking Resume
+    # destroyed the work, in the feature whose whole purpose is that closing a
+    # tab never loses work.
+    #
+    # Suppressing the autosave instead was the wrong fix and briefly shipped:
+    # it protects the offered draft by leaving NEW edits unprotected, which is
+    # the same failure moved. A separate file lets both be true at once — the
+    # offer survives, and the live draft keeps saving whatever is typed next.
+    rp = _resume_path()
+    try:
+        if src != rp:
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            collab._atomic_write(rp, json.dumps(d))
+    except OSError:
+        rp = src                       # share hiccup: fall back to the original
+    _S()["_draft_pending"] = d
+    _S()["_draft_file"] = str(rp)   # discard must delete what we OFFER
+
+
+def _load_active_into_session():
+    """Point the working plan at the current shared active version (if any).
+
+    A published version whose frames disagree with its plan_year label still
+    LOADS — it is the team's shared truth and refusing the pointer would
+    strand the year — but the rail warns loudly (see _payload_year_mismatch;
+    publish now refuses to mint one, so the repair is re-roll + republish)."""
+    _S()["_mislabeled_active"] = None
+    act = collab.read_active(_scen(), _plan_year())
+    snap = _cached_snapshot(str(_scen()), act["file"]) if act else None
+    if snap:
+        _apply_payload(snap)
+        _set_safe(snap)
+        _S().loaded_version = act["version"]
+        _wrong = _payload_year_mismatch(snap)
+        if _wrong is not None:
+            _S()["_mislabeled_active"] = (act["version"], _wrong)
+        return True
+    return False
+
+
+def _mapped_blank_lobs(n_weeks: int) -> dict | None:
+    """Blank scaffolds named for the LOBs in Skill_Mapping.csv (see _autoload),
+    seeding AHT from ACD measured AHT where the export is present. Returns
+    None if the mapping file is absent or unreadable (caller falls back to demo)."""
+    mp_path = _autoload("Skill_Mapping.csv")       # team folder, else beside the code
+    if mp_path is None:
+        return None
+    # Through the parse cache (defined later in the module; resolved at call
+    # time from the boot block) — this seeding read must never re-parse an
+    # export the session already paid for (2026-07-15).
+    _msig = _files_sig([mp_path])
+    mapping, rep = _cached_mapping(
+        _msig, json.dumps(load_field_maps().get("mapping") or {}))
+    if mapping is None:
+        return None
+    meas_aht: dict = {}
+    s_path = _autoload("split.csv")
+    if s_path is not None:
+        try:
+            sdf, r, _secs, _mb = _cached_feed_raw(
+                "acd", _files_sig([s_path]), _msig,
+                json.dumps(load_field_maps().get("acd") or {}), mapping,
+                json.dumps(load_field_maps().get("mapping") or {}))
+            if r.ok:
+                _sw = sx.split_weekly(sdf)
+                if "Actual AHT (sec)" in _sw.columns:
+                    meas_aht = (_sw.groupby("LOB")["Actual AHT (sec)"]
+                                .mean().dropna().round().to_dict())
+        except Exception:  # noqa: BLE001 — seeding is best-effort
+            meas_aht = {}
+    return {lob: make_blank_lob(n_weeks, float(meas_aht.get(lob, 400.0)))
+            for lob in mapping.lobs}
+
+
+# ----------------------------------------------------------------------
+# Sync start from the prior year (user 2026-09-15: "get the 2027 plan to use
+# the end staffing from 2026's last week so I don't have to keep going in and
+# changing it when actuals occur in 2026 … and all years after do the same").
+#
+# A BUTTON, not a live link (user's pick over the linked-start design): the
+# start counts stay numbers a person chose to put in the plan, with no hidden
+# dependency between years. What makes a button good rather than merely cheap:
+# every LOB records WHICH prior-year version its start came from, so the app
+# can say "2026 moved to v15 since this was synced from v12" — the reminder
+# comes from the app, not memory — and the panel previews every delta before
+# anything changes. Source is always the prior year's PUBLISHED version: the
+# team's truth, never someone's draft.
+#
+# What it copies, in one click: FT and PT starting counts from the prior
+# plan's last week (its ending walks), org-wide membership start (the last
+# recorded actual if the final week has one, else the year-end forecast),
+# and own-base LOBs' membership start. NOT classes straddling December or the
+# LOA level — those are typed rows the planner may have edited since rollover,
+# and merging derived rows with typed ones is where this would get messy.
+# ----------------------------------------------------------------------
+@_cache("data", max_entries=16)
+def _prior_year_end_cached(scen_dir: str, fname: str, prior_year: int) -> dict:
+    """What a published plan ENDS with, per LOB. Keyed on the version file,
+    which is immutable, so this costs one computation per version ever."""
+    snap = _cached_snapshot(scen_dir, fname)
+    lobs = _payload_lobs(snap)
+    n = int(snap.get("n_weeks", 52) or 52)
+    new_week0 = week_starts(n, int(prior_year) + 1)[0].isoformat()
+    out = {}
+    for name, d in lobs.items():
+        # Closures do not touch the headcount walk, so an explicit empty
+        # context keeps this pure and cacheable.
+        plan = compute_plan(d, closures=({}, (DEFAULT_WEEKDAY_HOURS,
+                                              DEFAULT_SATURDAY_HOURS)))
+        a = d.get("assumptions") or {}
+        ros = d["roster"]
+        loa_last = pd.to_numeric(ros["LOA"], errors="coerce").iloc[-1] if "LOA" in ros.columns else np.nan
+        out[name] = {"ft": float(plan["Prod HC — FT"].iloc[-1]),
+                     "pt": float(plan["Prod HC — PT"].iloc[-1]),
+                     "own": _lob_owns_members(a),
+                     "members_end_own": float(a.get("members_end_own", 0.0) or 0.0),
+                     "loa": float(loa_last) if pd.notna(loa_last) else 0.0,
+                     "classes": straddling_class_rows(d["nh"], d["demand"]["Week"].tolist(),
+                                                      new_week0)}
+    m_end = float(snap.get("members_end", 0.0) or 0.0)
+    ma = snap.get("members_actual") or []
+    last_actual = ma[-1] if ma else None
+    return {"lobs": out,
+            "members_start_next": (float(last_actual) if last_actual is not None
+                                   else m_end),
+            "members_from_actual": last_actual is not None}
+
+
+def prior_year_end_state(year: int) -> dict | None:
+    """The prior year's published end state for `year` to sync from, or None
+    when the prior year has nothing published (nothing to sync from is not an
+    error — the panel simply does not render)."""
+    py = int(year) - 1
+    act = collab.read_active(_scen(), py)
+    if not act:
+        return None
+    st_ = dict(_prior_year_end_cached(str(_scen()), act["file"], py))
+    st_["year"] = py
+    st_["version"] = int(act["version"])
+    st_["name"] = act.get("name", "")
+    return st_
+
+
+def start_sync_status(year: int, lobs: dict) -> tuple[str, dict]:
+    """('none' | 'never' | 'stale' | 'current', detail). 'none' = the prior
+    year has nothing published; 'never' = no LOB carries a sync record;
+    'stale' = the prior year has been republished since the (oldest) record."""
+    st_ = prior_year_end_state(year)
+    if st_ is None:
+        return "none", {"prior_year": int(year) - 1}
+    recs = [int(d["assumptions"]["start_sync_version"]) for d in lobs.values()
+            if (d.get("assumptions") or {}).get("start_sync_version") is not None
+            and int((d.get("assumptions") or {}).get("start_sync_year") or 0) == st_["year"]]
+    detail = {"prior_year": st_["year"], "current_version": st_["version"],
+              "recorded_version": min(recs) if recs else None}
+    if not recs or len(recs) < len(lobs):
+        return ("never" if not recs else "stale"), detail
+    return ("stale" if min(recs) < st_["version"] else "current"), detail
+
+
+def start_sync_preview(year: int, lobs: dict, members_start_now: float) -> list[dict]:
+    """Every number the sync would change, before it changes: one row per
+    LOB per line (FT, PT, own membership) plus the org-wide membership row.
+    Columns: LOB · Line · Now · From <prior year> · Δ."""
+    st_ = prior_year_end_state(year)
+    if st_ is None:
+        return []
+    py = st_["year"]
+    col_from = f"From {py}"
+    rows = []
+    for name, d in lobs.items():
+        src = st_["lobs"].get(name)
+        if src is None:
+            rows.append({"LOB": name, "Line": "FT", "Now": None, col_from: None, "Δ": None})
+            continue
+        a = d.get("assumptions") or {}
+        for line, key, val in (("FT", "starting_hc", src["ft"]),
+                               ("PT", "starting_hc_pt", src["pt"])):
+            now = float(a.get(key, 0.0) or 0.0)
+            rows.append({"LOB": name, "Line": line, "Now": round(now, 1),
+                         col_from: round(val, 1), "Δ": round(val - now, 1)})
+        if _lob_owns_members(a):
+            now = float(a.get("members_start_own", 0.0) or 0.0)
+            rows.append({"LOB": name, "Line": "Members (own)", "Now": now,
+                         col_from: src["members_end_own"],
+                         "Δ": src["members_end_own"] - now})
+        ros = d["roster"]
+        loa_now = (float(pd.to_numeric(ros["LOA"], errors="coerce").fillna(0).iloc[0])
+                   if "LOA" in ros.columns and len(ros) else 0.0)
+        rows.append({"LOB": name, "Line": "LOA (week 1 level)", "Now": loa_now,
+                     col_from: src["loa"], "Δ": round(src["loa"] - loa_now, 1)})
+        carried = a.get("carried_classes") or []
+        present = sum(1 for c in carried
+                      if any(_row_matches(r, c) for _, r in d["nh"].iterrows()))
+        rows.append({"LOB": name, "Line": "Classes straddling Dec 31",
+                     "Now": float(present), col_from: float(len(src["classes"])),
+                     "Δ": None})
+    rows.append({"LOB": "Members (org-wide)",
+                 "Line": "actual" if st_["members_from_actual"] else "forecast",
+                 "Now": float(members_start_now),
+                 col_from: st_["members_start_next"],
+                 "Δ": st_["members_start_next"] - float(members_start_now)})
+    return rows
+
+
+def sync_start_from_prior_year() -> dict:
+    """Apply the sync to the working plan. Returns {"changed": [LOBs],
+    "kept": [(LOB, what)]} — `kept` names carried rows the planner had edited
+    here, which the sync leaves alone rather than overwrite or duplicate.
+
+    LOA (2026-09-16): the prior year's final level replaces this plan's
+    LEADING run — week 1 up to the first week whose LOA differs from week 1's.
+    That run is what rollover seeded; a level the planner typed from week 20
+    on is theirs and stays.
+    Straddling classes: identity is the class's start week in the prior year
+    (`src_start`). A carried row still exactly as carried is REPLACED by the
+    fresh derivation (remaining weeks may have changed); one the planner
+    edited or deleted is KEPT as they left it and no fresh copy is added; a
+    class that no longer straddles (removed in the prior year) is dropped if
+    untouched; a newly straddling class is appended."""
+    year = plan_year()
+    st_ = prior_year_end_state(year)
+    if st_ is None:
+        return {"changed": [], "kept": []}
+    changed, kept = [], []
+    for name, d in _S().lobs.items():
+        src = st_["lobs"].get(name)
+        if src is None:
+            continue                       # a LOB the prior year never had
+        a = d["assumptions"]
+        a["starting_hc"] = src["ft"]
+        a["starting_hc_pt"] = src["pt"]
+        if _lob_owns_members(a):
+            a["members_start_own"] = src["members_end_own"]
+        # LOA: replace the leading constant run only.
+        ros = d["roster"]
+        if "LOA" in ros.columns and len(ros):
+            # .copy(): pandas 3 CoW can hand back a read-only view here.
+            loa = pd.to_numeric(ros["LOA"], errors="coerce").fillna(0).to_numpy(dtype=float).copy()
+            first = loa[0]
+            k = int(np.argmax(loa != first)) if (loa != first).any() else len(loa)
+            loa[:k] = src["loa"]
+            ros["LOA"] = loa
+        # Classes.
+        nh = d["nh"]
+        carried = {c.get("src_start"): c for c in (a.get("carried_classes") or [])}
+        fresh = {r["src_start"]: r for r in src["classes"]}
+        keep_mask = np.ones(len(nh), dtype=bool)
+        new_rows, new_carried = [], []
+        for src_start, c in carried.items():
+            hits = [i for i, (_, r) in enumerate(nh.iterrows()) if _row_matches(r, c)]
+            if not hits:                   # edited or deleted here → theirs
+                if src_start in fresh:
+                    kept.append((name, f"class from {src_start}"))
+                    new_carried.append(c)  # still remembered so it is not re-added
+                continue
+            keep_mask[hits[0]] = False     # untouched carried row → replaced/dropped
+            if src_start in fresh:
+                new_rows.append(fresh[src_start])
+                new_carried.append(fresh[src_start])
+        for src_start, r in fresh.items():
+            if src_start not in carried:   # newly straddling → append
+                new_rows.append(r)
+                new_carried.append(r)
+        cols = list(nh.columns)
+        d["nh"] = pd.concat([nh[keep_mask], pd.DataFrame(new_rows, columns=cols)],
+                            ignore_index=True) if new_rows else nh[keep_mask].reset_index(drop=True)
+        a["carried_classes"] = _stored_rows(new_carried)
+        a["start_sync_year"] = st_["year"]
+        a["start_sync_version"] = st_["version"]
+        changed.append(name)
+    _S().members_start = st_["members_start_next"]
+    _purge_assumption_widgets()
+    return {"changed": changed, "kept": kept}
+
+
+# ----------------------------------------------------------------------
+# ACD shrinkage — ingest ACD hsplit interval exports
+# ----------------------------------------------------------------------
+AUX_COLS = [f"i_auxtime{i}" for i in range(100)]
+
+
+def load_acd(sources) -> tuple[pd.DataFrame, str | None]:
+    """(frame, split-code warning or None). Parsed ONCE per file version per
+    process (audit 2026-10-14 #23): this page used to re-read the whole
+    export — ~100 MB on the share — on every rerun. The frame is a SHARED
+    reference; treat it as immutable."""
+    return _cached_acd(_files_sig(sources),
+                       json.dumps(load_field_maps().get("acd") or {}))
+
+
+@_cache("resource", max_entries=2)
+def _cached_acd(sig: tuple, fmap_json: str) -> tuple[pd.DataFrame, str | None]:
+    frames = [pd.read_csv(x[0], encoding="utf-8-sig") for x in sig]
+    df = pd.concat(frames, ignore_index=True)
+    # Same canonical-field resolution as the Real Data page, so a mapped
+    # non-standard export works on BOTH pages (one mapping, one truth).
+    df, _, _, _ = sx.resolve_columns(
+        df, "acd", json.loads(fmap_json) if fmap_json != "{}" else None)
+    keep = ["row_date", "starttime", "split", "i_stafftime", "i_auxtime",
+            "i_availtime", "i_acdtime", "i_acwtime", "i_othertime"]
+    present = [c for c in keep if c in df.columns]
+    aux_present = [c for c in AUX_COLS if c in df.columns]
+    df = df[present + aux_present]
+    # A "Grand Total" footer used to crash this page in the split sort below;
+    # the same whole-number rule as the Real Data import now sets it aside.
+    if "split" not in df.columns:
+        return df, None
+    df, w1 = sx.clean_split_codes(df)
+    df, w2 = sx.drop_overlapping_rows(df)
+    return df, " ".join(w for w in (w1, w2) if w) or None
+
+
+def ensure_maps(df: pd.DataFrame, mapping=None):
+    """Create / extend the split→LOB and AUX-code→category mapping tables.
+
+    When `Skill_Mapping.csv` is loaded, each split is auto-assigned its LOB via
+    Skill_ID → Line_of_Business; splits absent from the mapping (blend / overhead
+    skills like 173) are marked unmapped and excluded by default. Without a
+    mapping we fall back to the first LOB so the page still works manually.
+    Existing rows (and the planner's edits) are preserved across reruns."""
+    fallback = list(_S().lobs.keys())[0]
+    splits = sorted(df["split"].unique())
+    if "split_map" not in _S():
+        saved = load_acd_maps().get("splits", [])
+        if saved:
+            sm0 = pd.DataFrame(saved)[["Split", "LOB", "Include"]]
+            # plain int64, not nullable Int64: extension dtypes crossing the
+            # pyarrow bridge in st.data_editor have segfaulted on Linux hosts
+            sm0["Split"] = pd.to_numeric(sm0["Split"], errors="coerce").fillna(0).astype("int64")
+            sm0["Include"] = sm0["Include"].astype(bool)
+            _S().split_map = sm0
+        else:
+            _S().split_map = pd.DataFrame(columns=["Split", "LOB", "Include"])
+    sm = _S().split_map
+    for s in splits:
+        if s in sm["Split"].values:
+            continue
+        lob = mapping.lob_for_split(s) if mapping else None
+        if lob:
+            sm.loc[len(sm)] = [s, lob, True]
+        elif mapping:                       # mapping present but this split unmapped
+            sm.loc[len(sm)] = [s, UNMAPPED_LOB, False]
+        else:                               # no mapping at all — legacy manual default
+            sm.loc[len(sm)] = [s, fallback, True]
+    _S().split_map = sm
+
+    aux_present = [c for c in AUX_COLS if c in df.columns]
+    used = [int(c.replace("i_auxtime", "")) for c in aux_present if df[c].sum() > 0]
+    if "aux_map" not in _S():
+        saved = load_acd_maps().get("aux", [])
+        if saved:
+            am0 = pd.DataFrame(saved)[["Code", "Category", "Count as In-Office Shrink"]]
+            am0["Code"] = pd.to_numeric(am0["Code"], errors="coerce").fillna(0).astype("int64")
+            am0["Count as In-Office Shrink"] = am0["Count as In-Office Shrink"].astype(bool)
+            _S().aux_map = am0
+        else:
+            _S().aux_map = pd.DataFrame(
+                columns=["Code", "Category", "Count as In-Office Shrink"])
+    am = _S().aux_map
+    for code in sorted(used):
+        if code not in am["Code"].values:
+            am.loc[len(am)] = [code, f"AUX {code}", True]
+    _S().aux_map = am
+
+
+def shrinkage_tables(df: pd.DataFrame):
+    sm = _S().split_map
+    am = _S().aux_map
+    inc_splits = sm[sm["Include"]].copy()
+    d = df.merge(inc_splits, left_on="split", right_on="Split", how="inner")
+
+    aux_present = [c for c in AUX_COLS if c in d.columns]
+    long = d.melt(
+        id_vars=["row_date", "starttime", "LOB", "i_stafftime"],
+        value_vars=aux_present, var_name="aux_col", value_name="sec")
+    long["Code"] = long["aux_col"].str.replace("i_auxtime", "").astype(int)
+    long = long.merge(am, on="Code", how="left")
+    long = long[long["Count as In-Office Shrink"].fillna(False)]
+
+    staff_by_lob = d.groupby("LOB")["i_stafftime"].sum()
+    cat = long.groupby(["LOB", "Category"])["sec"].sum().reset_index()
+    cat["% of Staffed"] = (cat["sec"] / cat["LOB"].map(staff_by_lob) * 100).round(2)
+    by_lob = (long.groupby("LOB")["sec"].sum() / staff_by_lob * 100).round(2)
+
+    intr = d.groupby("starttime")["i_stafftime"].sum()
+    intr_aux = long.groupby("starttime")["sec"].sum()
+    intr = intr[intr >= 3 * 900]  # skip intervals with <3 staffed FTE-intervals (overnight noise)
+    intraday = (intr_aux / intr * 100).dropna().rename("In-Office Shrink %")
+    # ACD starttime is a military-time integer (HHMM: 0, 15, …, 45, 100 = 1:00 AM),
+    # already in the center's local clock. Convert to 12-hour AM/PM labels; the
+    # series stays in numeric-starttime order (groupby sorts the ints), and the
+    # chart must render with sort=None since AM/PM strings don't sort lexically.
+    def _clock(t):
+        h, m = int(t) // 100, int(t) % 100
+        return f"{h % 12 or 12}:{m:02d} {'AM' if h < 12 else 'PM'}"
+    intraday.index = [_clock(t) for t in intraday.index]
+
+    staff_sec = d["i_stafftime"].sum(min_count=1)
+    overall = (long["sec"].sum() / staff_sec * 100
+               if pd.notna(staff_sec) and staff_sec > 0 else np.nan)
+    return overall, by_lob, cat, intraday
+
+
+# ----------------------------------------------------------------------
+# Cached feed loading + boot auto-load
+#
+# The expensive step is READING + PARSING the exports (the team's real ACD
+# file is ~100 MB on a notoriously slow share) — cache THAT per app process,
+# keyed on path+mtime+size so any file change busts it. The weekly rollups
+# stay live: they depend on per-LOB assumptions and the toggles, and they
+# are cheap at weekly grain. st.cache_resource (not cache_data) so the big
+# raw frames are SHARED REFERENCES, never per-rerun copies — every consumer
+# must treat them as immutable (apply_acd_toggles copies before mutating).
+# ----------------------------------------------------------------------
+def _files_sig(files) -> tuple:
+    """Hashable cache key for feed files: (path, mtime, size) each. ABSOLUTE
+    path: the team folder is "." unless CP_TEAM_DIR is set, so a relative
+    `split.csv` in two different folders would otherwise share one parse-cache
+    entry (caught 2026-10-28 by feed_boot_guard_check, whose per-leg copies
+    carry identical files)."""
+    out = []
+    for f in files:
+        fp = Path(f).absolute()
+        try:
+            stt = fp.stat()
+            out.append((str(fp), stt.st_mtime_ns, stt.st_size))
+        except OSError:
+            out.append((str(fp), 0, 0))
+    return tuple(out)
+
+
+# Bounded (audit 2026-10-14 #24): each new daily export is a new key, and an
+# unbounded cache kept every parsed ~100 MB frame for the life of the process.
+@_cache("resource", max_entries=4)
+def _cached_mapping(sig: tuple, fmap_json: str):
+    """(mapping, report) — parsed once per file version per process."""
+    return sx.load_mapping(Path(sig[0][0]),
+                           json.loads(fmap_json) if fmap_json != "{}" else None)
+
+
+@_cache("resource", max_entries=4)
+def _cached_feed_raw(feed: str, sig: tuple, map_sig: tuple, fmap_json: str,
+                     _mapping, map_fmap_json: str = "{}") -> tuple:
+    """(raw_df, report, parse_secs, mb) for one interval feed. `_mapping` is
+    keyed by `map_sig` + `map_fmap_json` — the mapping file AND its column
+    map, which together decide the parsed mapping (the object itself is
+    unhashable). The returned frame is a shared reference — NEVER mutate it."""
+    files = [Path(x[0]) for x in sig]
+    mb = sum(x[2] for x in sig) / 1e6
+    t0 = time.perf_counter()
+    df, rep = _load_split_safe(files, _mapping,
+                               json.loads(fmap_json) if fmap_json != "{}" else None)
+    return df, rep, time.perf_counter() - t0, mb
+
+
+def autoload_feeds():
+    """Boot-time feed load (user 2026-07-15): the Executive View must open
+    with actuals — visiting Real Data was a hidden per-session toll booth.
+    Loads exactly what that page would auto-load; the parse is cached per
+    process so a fresh session against unchanged 100 MB exports is instant.
+    Perf lands in _feed_perf (MB, parse seconds, wall seconds) so the slow
+    share's cost is measured, not guessed; import errors land in _feed_errors
+    and surface on the Executive View's data-health band."""
+    if "acd_weekly" in _S():
+        return
+    _S()["acd_weekly"] = None
+    # Runs at the top of EVERY page, before anything renders. An exception
+    # here used to be a traceback on every page for every planner — and the
+    # Column-mapping UI that fixes a bad file sat behind it (audit
+    # 2026-10-14). Known bad cells are handled in sources; this guard is for
+    # the failure nobody has thought of yet: name it on the data-health band
+    # and let the app open without actuals. Set to None ABOVE, so a failure
+    # is not retried on every rerun.
+    try:
+        _autoload_feeds_inner()
+    except Exception as e:                  # noqa: BLE001 — see above
+        _S()["acd_weekly"] = None
+        _S()["_feed_errors"] = [
+            f"Feed auto-load failed ({type(e).__name__}: {str(e)[:200]}). "
+            "The app opened without actuals — open Real Data to check the "
+            "file and its column mapping."]
+        _S().setdefault("_feed_perf", {})
+
+
+def _autoload_feeds_inner():
+    saved = load_data_paths()
+    m_files, s_files = _feed_sources_from_saved(saved)
+    if not m_files or not s_files:
+        return                          # nothing to load — page explains
+    errors, perf = [], {}
+    fmaps = load_field_maps()
+    t_all = time.perf_counter()
+    with _busy("Loading feeds from remembered locations…"):
+        map_sig = _files_sig(m_files)
+        mapping, rep = _cached_mapping(map_sig,
+                                       json.dumps(fmaps.get("mapping") or {}))
+        errors += rep.errors
+        if mapping is not None:
+            t0 = time.perf_counter()
+            df, rep, secs, mb = _cached_feed_raw(
+                "acd", _files_sig(s_files), map_sig,
+                json.dumps(fmaps.get("acd") or {}), mapping,
+                json.dumps(fmaps.get("mapping") or {}))
+            errors += rep.errors
+            perf["ACD"] = {"mb": mb, "parse_s": secs,
+                           "wall_s": time.perf_counter() - t0,
+                           "files": len(s_files)}
+            _S()["acd_weekly"] = (_rollups_from_raw(df)
+                                              if rep.ok else None)
+            if rep.ok:
+                _remember_acd_raw(df)
+    perf["total_s"] = time.perf_counter() - t_all
+    _S()["_feed_perf"] = perf
+    _S()["_feed_errors"] = errors
+
+
+def _reference_metrics(scope: str | None = None) -> dict | None:
+    """Headline metrics of the last PUBLISHED version — the baseline for the
+    Executive View's Δ chips ("what changed since we last published").
+
+    `scope` is a LOB name to restrict to, or None for the consolidated figure.
+    It is part of the CACHE KEY, not just a filter: the Executive View's scope
+    selector must not be able to chart one LOB's today against every LOB's
+    last publish, and a cache keyed on the file alone would do exactly that
+    the moment the selector moved. Recomputed only when the pointer or the
+    scope moves; None when nothing is published yet."""
+    act = collab.read_active(_scen(), _plan_year())
+    if not act:
+        return None
+    cache = _S().get("_ref_metrics")
+    if cache and cache.get("file") == act.get("file") \
+            and cache.get("scope") == scope:
+        return cache
+    snap = _cached_snapshot(str(_scen()), act["file"])
+    if not snap:
+        return None
+    try:
+        # Through the SHARED migration path — this used to hand-roll its own
+        # partial copy (Seasonality only), so every column added since
+        # (Members (actual), Attrition (actual), Mentors) was missing here
+        # while present everywhere else. `_payload_lobs` is the one path.
+        lobs = {l: d for l, d in _payload_lobs(snap).items()
+                if scope is None or l == scope}
+        if not lobs:            # the scoped LOB did not exist at publish time
+            return None
+        plans = [compute_plan(v) for v in lobs.values()]
+        req = sum(pl["Required FTE"].to_numpy() for pl in plans)
+        stf = sum(pl["Staffed FTE"].to_numpy() for pl in plans)
+        net = stf - req
+        # Forecast volume and the headcount walk get Δ chips too. The MEASURED
+        # metrics (actual volume, actual AHT, actual attrition) deliberately do
+        # not: a published plan has no actuals to be a baseline for, so a Δ
+        # there would be comparing a measurement to a forecast and calling it
+        # a change.
+        fcst = sum(pl["Forecast (final)"].to_numpy() for pl in plans)
+        hc = sum(pl["Production HC"].to_numpy() for pl in plans)
+        cache = {"file": act["file"], "version": act["version"], "scope": scope,
+                 "avg_req": float(req.mean()), "avg_stf": float(stf.mean()),
+                 "coverage": float((net >= 0).mean() * 100),
+                 "weeks_short": int((net < 0).sum()),
+                 "fcst_total": float(fcst.sum()), "hc": [float(x) for x in hc]}
+    except Exception:   # a malformed old snapshot must never break the page
+        cache = None
+    _S()["_ref_metrics"] = cache
+    return cache
+
+
+def budget_drift(grain: str, lobs: dict | None = None
+                 ) -> tuple[pd.DataFrame, dict] | None:
+    """(per-LOB-per-period drift frame, meta) for working plan vs locked budget.
+
+    Δ = working − budget, so a POSITIVE Required FTE drift means the year is
+    asking for more people than were budgeted. Returns None when no budget is
+    locked, when its snapshot is unreadable, or when the two cannot be lined up
+    (different plan year or horizon) — a misaligned comparison is refused, not
+    approximated, the same rule scenario compare already follows.
+
+    `lobs` defaults to the working plan, mirroring `budget_table`; passing it
+    explicitly is how read-only consumers (and headless checks, which run
+    OUTSIDE a script run where `st.session_state` is not the app's) compare
+    frames they already hold."""
+    ptr = budget_baseline()
+    if not ptr:
+        return None
+    snap = _cached_snapshot(str(_scen()), ptr.get("file", ""))
+    if not snap:
+        return None
+    b_lobs, b_meta = _scenario_frames(snap)
+    w_lobs, w_meta = _scenario_frames(None)
+    if lobs is not None:
+        w_lobs = lobs
+        w_meta = {**w_meta, "n_weeks": b_meta["n_weeks"]
+                  if all(len(d["demand"]) == b_meta["n_weeks"] for d in lobs.values())
+                  else w_meta["n_weeks"]}
+    if (b_meta["plan_year"] != w_meta["plan_year"]
+            or b_meta["n_weeks"] != w_meta["n_weeks"]):
+        return None, {"misaligned": True, "ptr": ptr,
+                      "budget": b_meta, "working": w_meta}
+    b_long, b_order = budget_table(grain, lobs=b_lobs)
+    w_long, _ = budget_table(grain, lobs=w_lobs)
+    if b_long.empty or w_long.empty:
+        return None
+    keys = ["LOB", "Period"]
+    m = w_long.merge(b_long, on=keys, how="outer", suffixes=(" (plan)", " (budget)"))
+    for c in BUDGET_DRIFT_COLS:
+        m[f"{c} Δ"] = m[f"{c} (plan)"] - m[f"{c} (budget)"]
+    return m, {"misaligned": False, "ptr": ptr, "order": b_order,
+               "budget": b_meta, "working": w_meta}
+
+
+def budget_drift_headline(grain: str = "Monthly", lobs: dict | None = None
+                          ) -> dict | None:
+    """One-line drift for the Executive View: totals across the year, so the
+    landing page can say how far we are from budget without opening Budget."""
+    got = budget_drift(grain, lobs=lobs)
+    if not got or got[0] is None:
+        return None
+    m, meta = got
+    order = meta["order"]
+    per = m.groupby("Period", sort=False)
+    return {
+        "version": meta["ptr"].get("version"),
+        "name": meta["ptr"].get("name", ""),
+        "contacts": float(m["Contacts Δ"].sum()),
+        "contacts_pct": (float(m["Contacts Δ"].sum())
+                         / float(m["Contacts (budget)"].sum()) * 100
+                         if float(m["Contacts (budget)"].sum()) else np.nan),
+        # FTE is a LEVEL, so the year figure is the mean of period sums — the
+        # same aggregation the Budget page's own stat row uses. Summing an
+        # average across twelve months would report twelve times the drift.
+        "req": float(per["Avg Required FTE (plan)"].sum().reindex(order).mean()
+                     - per["Avg Required FTE (budget)"].sum().reindex(order).mean()),
+        "stf": float(per["Avg Staffed FTE (plan)"].sum().reindex(order).mean()
+                     - per["Avg Staffed FTE (budget)"].sum().reindex(order).mean()),
+    }
+
+
+def budget_assumption_drift(lobs: dict | None = None
+                            ) -> tuple[pd.DataFrame, dict] | None:
+    """What we PLANNED WITH, budget vs now — the assumptions behind the numbers.
+
+    The output table (contacts, FTE) says the year moved; this says WHY. Both
+    read the same locked snapshot: a published version already carries every
+    assumption and every weekly driver, so locking a budget captured all of
+    this from the start — only the view was missing (user 2026-08-02: "the
+    budget will need all the plan assumptions like AHT and shrinkage … my
+    manager means locking assumptions of what we planned for").
+
+    Columns: LOB, Assumption, Budget, Now, Δ, Weeks changed. Non-numeric
+    assumptions (requirement basis, one-class-at-a-time) carry a blank Δ rather
+    than a fabricated 0."""
+    ptr = budget_baseline()
+    if not ptr:
+        return None
+    snap = _cached_snapshot(str(_scen()), ptr.get("file", ""))
+    if not snap:
+        return None
+    b_lobs = _payload_lobs(snap)
+    w_lobs = _S().lobs if lobs is None else lobs
+    rows = []
+
+    def add(lob, name, was, now, weeks=""):
+        a, b = _num(was), _num(now)
+        rows.append({
+            "LOB": lob, "Assumption": name,
+            "Budget": _fmt_cell(was), "Now": _fmt_cell(now),
+            "Δ": "" if (a is None or b is None) else round(b - a, 3),
+            "Weeks changed": weeks,
+            "_changed": not _cells_equal(was, now)})
+
+    # Plan-level drivers first — they are org-wide, so repeating them per LOB
+    # would read as six independent decisions.
+    for key, label in (("members_start", "Members — start"),
+                       ("members_end", "Members — year-end"),
+                       ("n_weeks", "Planning horizon (weeks)")):
+        add("(plan)", label, snap.get(key), _serialize_plan_scalar(key))
+
+    for lob in sorted(set(b_lobs) | set(w_lobs)):
+        if lob not in b_lobs:
+            add(lob, "Line of business", "", "added since the budget")
+            continue
+        if lob not in w_lobs:
+            add(lob, "Line of business", "in the budget", "removed")
+            continue
+        ba, wa = b_lobs[lob]["assumptions"], w_lobs[lob]["assumptions"]
+        for k in ASSUMPTION_LABELS:
+            if k in ("members_start", "members_end"):
+                continue                       # plan-level, already above
+            if k not in ba and k not in wa:
+                continue
+            add(lob, ASSUMPTION_LABELS[k], ba.get(k), wa.get(k))
+        for frame, col in BUDGET_DRIVER_COLS:
+            bf, wf = b_lobs[lob][frame], w_lobs[lob][frame]
+            if col not in bf.columns or col not in wf.columns:
+                continue
+            bs = pd.to_numeric(bf[col], errors="coerce")
+            ws = pd.to_numeric(wf[col], errors="coerce")
+            moved = ("" if len(bs) != len(ws)
+                     else int((~np.isclose(bs.to_numpy(dtype=float),
+                                           ws.to_numpy(dtype=float),
+                                           equal_nan=True)).sum()))
+            add(lob, f"{col} (weekly avg)", bs.mean(), ws.mean(), moved)
+
+    frame = pd.DataFrame(rows)
+    return frame, {"ptr": ptr}
+
+
+# Both caches key on FILENAME ALONE, with no mtime and no invalidation, and
+# that is correct rather than sloppy: a published `vNNNN` snapshot is IMMUTABLE
+# by design — restoring one republishes it under a NEW name rather than
+# rewriting it. So the diff between two versions is a pure function of two
+# filenames and can be cached for the life of the process.
+#
+# Measured before adding these (25 versions, 6 LOBs, 52 weeks): 1.9 s to build
+# the page, on EVERY rerun — every filter click, every widget touch — because
+# 24 pairs x 2 sides x 6 LOBs x 3 frames is 864 read_json calls. The row count
+# was irrelevant (449 rows); parsing is the whole cost. On the network share
+# the file reads dominate instead, which is why the raw JSON is cached
+# separately from the diff: consecutive pairs share a file, so each snapshot
+# would otherwise be READ twice per build.
+@_cache("data", max_entries=256)
+def _cached_version_diff(scen_dir: str, older_file: str, newer_file: str) -> list[dict]:
+    a = _cached_snapshot(scen_dir, older_file)
+    b = _cached_snapshot(scen_dir, newer_file)
+    if a is None or b is None:
+        return []
+    return diff_payloads(a, b)
+
+
+def _changelog_rows(log: list[dict], limit: int) -> tuple[pd.DataFrame, int]:
+    """Full history: every consecutive pair of published versions, newest first.
+
+    Returns the flat audit frame plus the number of versions actually walked,
+    so the caller can say what it covered rather than implying "everything"."""
+    walk = log[:limit]                       # changelog() is already newest-first
+    rows = []
+    for newer, older in zip(walk, walk[1:]):
+        try:
+            diffs = _cached_version_diff(str(_scen()), older["_file"],
+                                         newer["_file"])
+        except Exception as e:               # one unreadable old snapshot must
+            diffs = [{"LOB": "(plan)", "Area": "Plan",   # never blank the page
+                      "Field": "could not compare", "Week": "",
+                      "Was": f"v{older['version']}", "Now": str(e)[:80]}]
+        head = {"Version": f"v{newer['version']}",
+                "When": _when(newer.get("published_at", "")),
+                "Who": newer.get("author", ""),
+                "Why": newer.get("note", "") or "(no note)"}
+        if not diffs:
+            rows.append({**head, "LOB": "", "Area": "", "Field": "(no field changes)",
+                         "Week": "", "Was": "", "Now": ""})
+        for d in diffs:
+            rows.append({**head, **d})
+    cols = ["Version", "When", "Who", "Why"] + DIFF_COLS
+    return pd.DataFrame(rows, columns=cols), len(walk)

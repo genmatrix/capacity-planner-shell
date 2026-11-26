@@ -106,7 +106,7 @@ the share. Only the code moves.
   an update reaches everyone at once — except a session someone left OPEN. That
   session does not simply keep running the old version, which would at least be
   consistent. Streamlit re-reads the MAIN script from disk on every interaction,
-  while the modules beside it (`collab.py`, `sources.py`, `brand.py`) are loaded
+  while the modules beside it (`collab.py`, `sources.py`, `brand.py`, `engine.py`, `palette.py`) are loaded
   once when the app starts and stay in memory until relaunch. So an open session
   ends up running the NEW main script against the OLD supporting modules — a
   combination that has never existed anywhere and has never been tested. Changes

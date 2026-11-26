@@ -41,7 +41,7 @@ if errorlevel 1 (
 rem Copy ONLY the code. robocopy skips files that have not changed, so a
 rem normal launch copies nothing; after an update it copies the new files.
 rem Exit codes 0-7 are success; 8 or more is a failure.
-robocopy "%CD%\." "%LOCALAPP%" capacity_planner.py collab.py sources.py brand.py data_io.py /NJH /NJS /NFL /NDL /NP >nul
+robocopy "%CD%\." "%LOCALAPP%" capacity_planner.py collab.py sources.py brand.py data_io.py engine.py palette.py /NJH /NJS /NFL /NDL /NP >nul
 if errorlevel 8 (
   echo Could not copy the app to this PC. Use the normal launcher instead.
   pause & exit /b 1
