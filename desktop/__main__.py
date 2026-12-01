@@ -1,10 +1,16 @@
 """Run with:  python -m desktop   (from the app folder, like the Streamlit app)"""
 import gc
 import sys
+import time
 
-from PySide6.QtWidgets import QApplication
+_T0 = time.perf_counter()       # before the heavy imports: they are part of the wait
 
-from .main_window import MainWindow
+from PySide6.QtWidgets import QApplication   # noqa: E402
+
+from . import startup                         # noqa: E402
+from .main_window import MainWindow           # noqa: E402
+
+startup.mark("loading the app", since=_T0)
 
 _APP = None      # kept for the life of the process — see main()
 

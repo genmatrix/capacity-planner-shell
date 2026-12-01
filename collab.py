@@ -802,6 +802,70 @@ def _all_snapshots(d) -> list[dict]:
     return _memo(("snaps", str(d)), lambda: _all_snapshots_uncached(d))
 
 
+# ---- a per-PC index of snapshot headers ------------------------------------
+# `_SNAP_CACHE` lives for one process. The Streamlit server is long-lived, so
+# it pays the "read every version to learn its header" cost once per launch
+# and forgot about it. The desktop app is a new process on EVERY start, and
+# with a year of versions and what-ifs on a slow share that is every file in
+# the folder, read in full, before the window appears (field report
+# 2026-12-01: "it took a while to load"). Published snapshots never change,
+# so their headers can be remembered between runs — in a small file on THIS
+# PC (never on the share), validated by the same (name, mtime, size) the
+# directory scan already provides. A file that changed, or is new, is simply
+# read as before.
+#
+# Only when the launcher has named the team folder (CP_TEAM_DIR). Dev runs
+# and the checks work in throwaway folders, and would fill the index with
+# thousands of dead entries.
+_INDEX_LOADED: set = set()
+
+
+def _index_file() -> Path | None:
+    if not os.environ.get("CP_TEAM_DIR", "").strip():
+        return None
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".cache")
+    return Path(base) / "CapacityPlanner" / "snapshot_index.json"
+
+
+def _index_load(d) -> None:
+    """Seed `_SNAP_CACHE` for folder `d` from the local index, once a process."""
+    key = os.path.abspath(str(d))
+    if key in _INDEX_LOADED:
+        return
+    _INDEX_LOADED.add(key)
+    f = _index_file()
+    if f is None:
+        return
+    try:
+        rows = json.loads(f.read_text(encoding="utf-8")).get(key) or {}
+        for name, (mtime_ns, size, meta) in rows.items():
+            _SNAP_CACHE.setdefault((str(Path(d) / name), int(mtime_ns), int(size)), meta)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass                            # a bad index is just a cold start
+
+
+def _index_save(d, rows: dict) -> None:
+    """Remember this folder's current headers. Local, atomic, best-effort."""
+    f = _index_file()
+    if f is None:
+        return
+    try:
+        key = os.path.abspath(str(d))
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError):
+            data = {}
+        data[key] = rows                # replaced whole: deleted files drop out
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(f".tmp-{os.getpid()}")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, f)
+    except OSError:
+        pass
+
+
 def _all_snapshots_uncached(d) -> list[dict]:
     """Every snapshot's METADATA, newest-first ordering left to callers.
 
@@ -818,13 +882,21 @@ def _all_snapshots_uncached(d) -> list[dict]:
     that is the 15-20 seconds — the reads were already cached; it was the
     METADATA calls that had not been.
     """
-    out = []
+    _index_load(d)
+    out, rows, fresh = [], {}, 0
     for name, mtime_ns, size, is_file in sorted(_dir_entries(d)):
         if name == "active.json" or not name.endswith(".json") or not is_file:
             continue
+        fresh += (str(Path(d) / name), mtime_ns, size) not in _SNAP_CACHE
         meta = _snapshot_meta(Path(d) / name, (mtime_ns, size))
         if meta is not None:
+            # Only real headers are remembered. None means "not a snapshot"
+            # OR "could not be read just now" — and a share hiccup must not be
+            # written down as permanent.
+            rows[name] = [mtime_ns, size, meta]
             out.append(meta)
+    if fresh:                           # something was actually read: remember it
+        _index_save(d, rows)
     return out
 
 

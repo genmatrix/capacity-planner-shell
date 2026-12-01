@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel
 
 import engine
 import palette
-from . import theme
+from . import startup, theme
 from .assumptions import AssumptionsPanel
 from .grids import GridModel, GridView
 from .planview import PlanTableModel
@@ -66,6 +66,7 @@ class MainWindow(QMainWindow):
         self.session = session or Session()
         if "lobs" not in self.session.state:
             self.session.boot()
+        startup.mark("reading the plan")
         ident = palette.identity()
         self.setWindowTitle(f"{ident['word']} Capacity Planner — desktop")
         self.resize(1320, 820)
@@ -221,8 +222,15 @@ class MainWindow(QMainWindow):
         split.setSizes([980, 340])
         body.addWidget(split, 1)
 
+        foot = QHBoxLayout()
         self.feed_note = QLabel("", objectName="caption")
-        body.addWidget(self.feed_note)
+        self.startup_note = QLabel("", objectName="caption")
+        self.startup_note.setToolTip(
+            "How long the window took to open, and on what. The plan and the lists "
+            "come from the shared folder; the app itself loads from this PC's Python.")
+        foot.addWidget(self.feed_note, 1)
+        foot.addWidget(self.startup_note)
+        body.addLayout(foot)
 
         self.year_box.activated.connect(self._year_picked)
         self.lob_box.activated.connect(lambda _i: self.refresh_all())
@@ -248,8 +256,12 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence.Undo, self, activated=self.undo)
         QShortcut(QKeySequence.Redo, self, activated=self.redo)
 
+        startup.mark("building the window")
         self._fill_pickers()
         self.refresh_all()
+        startup.mark("version and what-if lists")
+        self.startup_note.setText(startup.summary())
+        startup.reset()
 
         self._pool = QThreadPool.globalInstance()
         if load_feeds:
