@@ -162,6 +162,10 @@ it.
 - Run the normal `Launch Capacity Planner.bat` once first on each PC. The
   desktop launcher then installs one extra package the first time (a minute
   or two).
+- The launcher copies the app's code to the PC and runs it from there (it
+  opens far faster than from the share). Only code is copied: the plan, the
+  edit locks, drafts and settings are always the shared ones. The footer of
+  the window shows how long it took to open and on what.
 - **To change the team plan:** open the *Team plan* tab on the right, click
   **Take control**, edit, then **Publish** with a one-line note. Closing the
   window releases edit control for you.

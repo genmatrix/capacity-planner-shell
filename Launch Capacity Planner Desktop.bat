@@ -42,8 +42,30 @@ if errorlevel 1 (
   copy /y requirements-desktop.txt "%VENVROOT%\requirements-desktop.installed" >nul
 )
 
-rem The working folder stays on the share (pushd above) and CP_TEAM_DIR names
-rem it, so the plan, locks and settings are the shared ones.
+rem Run the app's CODE from a copy on this PC. Measured 2026-12-01: started
+rem from the share, the window took three minutes to open, two of them before
+rem anything was read from the plan. Python looks in the folder it is started
+rem from FIRST for every module it loads - about 300 lookups for this app and
+rem its packages - and on the share each lookup is a network round trip.
+rem
+rem Only code is copied. CP_TEAM_DIR (set above) still names the share, so the
+rem plan, the edit locks, drafts and settings are the shared ones.
+rem robocopy skips unchanged files, so this costs nothing after an update has
+rem been copied once. Exit codes 0-7 are success; 8 or more is a failure.
+set "LOCALAPP=%VENVROOT%\desktop-app"
+rem (No goto/labels below on purpose: this file has Unix line endings, and
+rem cmd can fail to find a label in such a file.)
+set COPYOK=1
+robocopy "%CD%\." "%LOCALAPP%" engine.py collab.py sources.py palette.py /NJH /NJS /NFL /NDL /NP >nul
+if errorlevel 8 set COPYOK=
+if defined COPYOK robocopy "%CD%\desktop" "%LOCALAPP%\desktop" *.py /MIR /XD __pycache__ /NJH /NJS /NFL /NDL /NP >nul
+if defined COPYOK if errorlevel 8 set COPYOK=
+if defined COPYOK (
+  cd /d "%LOCALAPP%"
+) else (
+  echo Could not copy the app to this PC - starting it from the shared folder
+  echo instead. It works the same but takes much longer to open.
+)
 "%PYEXE%" -m desktop
 if errorlevel 1 pause
 popd
