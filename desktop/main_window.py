@@ -22,6 +22,8 @@ import engine
 import palette
 from . import startup, theme
 from .assumptions import AssumptionsPanel
+from .charts import AttritionTrendChart, DemandSupplyChart, MonthBarsChart
+from .frames import FrameModel
 from .grids import GridModel, GridView
 from .planview import PlanTableModel
 from .teampanel import TeamPanel
@@ -46,6 +48,14 @@ class _FeedLoad(QRunnable):
             self.session.load_feeds()
         finally:
             self.signals.done.emit()
+
+
+def rich(md: str) -> str:
+    """The engine words its readouts in Markdown; Qt labels take a little HTML."""
+    import re
+    out = (md or "").replace("&", "&amp;").replace("<", "&lt;")
+    out = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", out)
+    return re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<i>\1</i>", out)
 
 
 def _tile(label: str) -> tuple[QFrame, QLabel]:
@@ -187,7 +197,89 @@ class MainWindow(QMainWindow):
             lay.setContentsMargins(0, 4, 0, 0)
             lay.addWidget(QLabel(title, objectName="section"))
             lay.addWidget(self.views[kind])
+            if kind == "demand":
+                # Measured CPM — the entered CPM checked against reality.
+                crow = QHBoxLayout()
+                self.cpm_note = QLabel("", objectName="caption")
+                self.cpm_note.setWordWrap(True)
+                self.cpm_note.setTextFormat(Qt.RichText)
+                self.adopt_cpm_btn = QPushButton("Adopt measured CPM (all weeks)")
+                crow.addWidget(self.cpm_note, 1)
+                crow.addWidget(self.adopt_cpm_btn)
+                lay.addLayout(crow)
             inputs.addWidget(box)
+
+        # ---- plan tab: the demand vs. supply chart above the table --------------------
+        self.chart = DemandSupplyChart()
+        self.chart_note = QLabel("", objectName="caption")
+        self.chart_note.setWordWrap(True)
+        self.chart_note.setTextFormat(Qt.RichText)
+        chart_box = QWidget()
+        cl = QVBoxLayout(chart_box)
+        cl.setContentsMargins(0, 4, 0, 0)
+        cl.addWidget(self.chart, 1)
+        cl.addWidget(self.chart_note)
+        plan_tab = QSplitter(Qt.Vertical)
+        plan_tab.addWidget(chart_box)
+        plan_tab.addWidget(self.table)
+        plan_tab.setSizes([330, 380])
+
+        # ---- reconciliation ----------------------------------------------------------------
+        self.recon_model = FrameModel(row_names=True, tone_var=True, week_headers=True)
+        self.recon_view = QTableView()
+        self.recon_view.setModel(self.recon_model)
+        self.recon_view.setEditTriggers(QTableView.NoEditTriggers)
+        self.recon_view.horizontalHeader().setDefaultSectionSize(66)
+        self.recon_view.verticalHeader().setDefaultSectionSize(24)
+        self.recon_view.verticalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.recon_note = QLabel("", objectName="caption")
+        self.recon_note.setWordWrap(True)
+        recon_tab = QWidget()
+        rl = QVBoxLayout(recon_tab)
+        rl.setContentsMargins(0, 4, 0, 0)
+        rl.addWidget(QLabel("Reconciliation — plan vs. measured actuals", objectName="section"))
+        rl.addWidget(self.recon_note)
+        rl.addWidget(self.recon_view, 1)
+
+        # ---- attrition: recorded vs. modelled --------------------------------------------
+        attr_tab = QWidget()
+        al = QVBoxLayout(attr_tab)
+        al.setContentsMargins(0, 4, 0, 0)
+        al.addWidget(QLabel("Attrition — recorded vs. modelled", objectName="section"))
+        self.attr_readouts = {}
+        for line, label in (("ft", "Adopt measured attrition"),
+                            ("pt", "Adopt measured part-time attrition")):
+            row = QHBoxLayout()
+            note = QLabel("", objectName="caption")
+            note.setWordWrap(True)
+            note.setTextFormat(Qt.RichText)
+            btn = QPushButton(label)
+            btn.clicked.connect(lambda _c=False, ln=line: self.adopt_attrition(ln))
+            row.addWidget(note, 1)
+            row.addWidget(btn)
+            holder = QWidget()
+            holder.setLayout(row)
+            row.setContentsMargins(0, 0, 0, 0)
+            al.addWidget(holder)
+            self.attr_readouts[line] = (holder, note, btn)
+        self.attr_note = QLabel("", objectName="caption")
+        self.attr_note.setWordWrap(True)
+        self.attr_note.setTextFormat(Qt.RichText)
+        al.addWidget(self.attr_note)
+        self.trend_chart = AttritionTrendChart()
+        self.month_chart = MonthBarsChart()
+        self.month_model = FrameModel()
+        self.month_view = QTableView()
+        self.month_view.setModel(self.month_model)
+        self.month_view.setEditTriggers(QTableView.NoEditTriggers)
+        self.month_view.verticalHeader().setVisible(False)
+        self.month_view.verticalHeader().setDefaultSectionSize(24)
+        asplit = QSplitter(Qt.Vertical)
+        asplit.addWidget(self.trend_chart)
+        asplit.addWidget(self.month_chart)
+        asplit.addWidget(self.month_view)
+        asplit.setSizes([220, 160, 260])
+        al.addWidget(asplit, 1)
         nh_tab = QWidget()
         nl = QVBoxLayout(nh_tab)
         nl.setContentsMargins(0, 4, 0, 0)
@@ -206,9 +298,11 @@ class MainWindow(QMainWindow):
         nl.addWidget(self.nh_warn)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.table, "Plan")
+        self.tabs.addTab(plan_tab, "Plan")
         self.tabs.addTab(inputs, "Weekly inputs")
         self.tabs.addTab(nh_tab, "New-hire classes")
+        self.tabs.addTab(recon_tab, "Reconciliation")
+        self.tabs.addTab(attr_tab, "Attrition")
         self.panel = AssumptionsPanel(self.session)
         self.team = TeamPanel(self.session)
         self.side = QTabWidget()
@@ -241,6 +335,7 @@ class MainWindow(QMainWindow):
         self.redo_btn.clicked.connect(self.redo)
         self.across_box.toggled.connect(self.set_across)
         self.del_class_btn.clicked.connect(self.delete_selected_classes)
+        self.adopt_cpm_btn.clicked.connect(self.adopt_cpm)
         self.panel.changed.connect(self.after_edit)
         self.resume_btn.clicked.connect(self.resume_draft)
         self.discard_btn.clicked.connect(self.discard_draft)
@@ -499,9 +594,77 @@ class MainWindow(QMainWindow):
         self._refresh_edit_state()
 
     # ---- drawing ----------------------------------------------------------------------
+    def adopt_cpm(self) -> None:
+        lob = self.edit_lob()
+        if lob and self.session.adopt_cpm(lob):
+            self.say("Every week's CPM set to the measured rate.")
+            self.after_edit()
+
+    def adopt_attrition(self, line: str) -> None:
+        lob = self.edit_lob()
+        if lob and self.session.adopt_attrition(lob, line):
+            self.say("Attrition assumption set to the measured rate.")
+            self.after_edit()
+
+    def refresh_capacity_view(self) -> None:
+        """The chart, the reconciliation, the attrition tab and the measured
+        readouts — everything on the Capacity Plan view beyond the grids."""
+        s, lob = self.session, self.edit_lob()
+        weeks, ser = s.chart_series(self.current_lob())
+        self.chart.set_data(weeks, ser)
+        self.chart_note.setText(rich(
+            engine.PLAN_BASIS_NOTE + (" Actuals run to the last complete ACD week."
+                                      if self.chart.has_actuals else
+                                      " Planned only — the actual line and area appear "
+                                      "for the weeks the loaded ACD export covers.")))
+        rec = s.reconciliation(lob)
+        self.recon_model.set_frame(rec)
+        self.recon_view.setVisible(rec is not None)
+        self.recon_note.setText(
+            "Each metric shows Plan, Actual and Var (Actual − Plan) for the weeks the "
+            "loaded actuals cover. Variance ink: red below plan, green at or above."
+            if rec is not None else
+            ("Pick a line of business to see its reconciliation." if lob is None else
+             "No actuals overlap this plan yet — load the ACD export (remembered "
+             "locations) and the weeks it covers appear here."))
+        trend, months = s.attrition(lob)
+        self.trend_chart.set_data(trend)
+        self.trend_chart.setVisible(trend is not None)
+        self.month_chart.set_data(months)
+        self.month_model.set_frame(months)
+        has_m = months is not None and not months.empty
+        self.month_chart.setVisible(has_m)
+        self.month_view.setVisible(has_m)
+        if has_m:
+            self.month_view.resizeColumnsToContents()
+        self.attr_note.setText(rich(
+            engine.attrition_trend_caption(trend) if trend is not None else
+            ("Org-wide month by month, each line counted through its own last "
+             "recorded week." if lob is None and has_m else
+             "No departures recorded yet — enter them week by week in the roster grid "
+             "(*Attrition (actual)* / *PT Attrition (actual)*) and the trend appears here.")))
+        can = s.editable()
+        if lob is None:
+            self.cpm_note.setText("")
+            self.adopt_cpm_btn.setVisible(False)
+            for holder, _n, _b in self.attr_readouts.values():
+                holder.setVisible(False)
+            return
+        r = s.cpm_readout(lob)
+        self.cpm_note.setText(rich(r["text"]))
+        self.adopt_cpm_btn.setVisible(r["value"] is not None)
+        self.adopt_cpm_btn.setEnabled(can and r["can_adopt"])
+        for line, (holder, note, btn) in self.attr_readouts.items():
+            ar = s.attrition_readout(lob, line)
+            holder.setVisible(bool(ar["text"]))
+            note.setText(rich(ar["text"]))
+            btn.setVisible(ar["value"] is not None)
+            btn.setEnabled(can and ar["can_adopt"])
+
     def refresh_view(self) -> None:
         lob = self.current_lob()
         self.model.set_plan(self.session.plan_frame(lob))
+        self.refresh_capacity_view()
         h = self.session.headline(lob)
         self.tiles["avg_required"].setText(f"{h['avg_required']:.1f}")
         self.tiles["avg_staffed"].setText(f"{h['avg_staffed']:.1f}")

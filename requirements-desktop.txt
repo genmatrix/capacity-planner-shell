@@ -6,3 +6,6 @@
 # "Essentials" on purpose: the full PySide6 pulls in a bundled browser engine
 # the app does not use.
 PySide6-Essentials==6.12.0
+# Charts on the Capacity Plan view (demand vs. supply, attrition). Pure Python
+# on top of numpy, which requirements.txt already installs.
+pyqtgraph==0.14.0

@@ -253,6 +253,52 @@ class Session:
             return engine.consolidated_plan(self.state.lobs)
         return engine.plan_with_demand_benchmarks(self.plans[lob], lob)
 
+    # ---- the Capacity Plan view's data (all the engine's) ----------------------------
+    def chart_series(self, lob: str | None) -> tuple[list[str], dict]:
+        """(weeks, the four demand/supply series) for one LOB or all of them."""
+        names = self.lob_names() if lob is None or lob == CONSOLIDATED else [lob]
+        weeks = next(iter(self.plans.values()))["Week"].tolist() if self.plans else []
+        return weeks, engine.demand_supply_fte(names, weeks, self.plans)
+
+    def reconciliation(self, lob: str | None):
+        """Plan vs measured actuals, weeks across — None when there is no
+        overlap to show (or on the consolidated view, which has no single LOB)."""
+        if lob is None or lob == CONSOLIDATED or lob not in self.plans:
+            return None
+        return engine.build_reconciliation(self.plans[lob], self.state.lobs[lob], lob)
+
+    def attrition(self, lob: str | None):
+        """(cumulative trend frame, month-by-month frame); either may be None."""
+        if lob is None or lob == CONSOLIDATED or lob not in self.plans:
+            return None, engine.attrition_by_month_consolidated(self.state.lobs, "all")
+        plan, roster = self.plans[lob], self.state.lobs[lob]["roster"]
+        return (engine.attrition_trend_frame(plan, roster, "all"),
+                engine.attrition_by_month(plan, roster, "all"))
+
+    def cpm_readout(self, lob: str) -> dict:
+        return engine.measured_cpm_readout(lob)
+
+    def attrition_readout(self, lob: str, line: str = "ft") -> dict:
+        return engine.measured_attrition_readout(self.state.lobs[lob], line)
+
+    def adopt_cpm(self, lob: str) -> bool:
+        r = self.cpm_readout(lob)
+        if not (self.editable() and r["can_adopt"]):
+            return False
+        before = self._snapshot(lob)
+        engine.adopt_measured_cpm(self.state.lobs[lob], r["value"])
+        self._did(before, "adopt measured CPM")
+        return True
+
+    def adopt_attrition(self, lob: str, line: str = "ft") -> bool:
+        r = self.attrition_readout(lob, line)
+        if not (self.editable() and r["can_adopt"]):
+            return False
+        before = self._snapshot(lob)
+        engine.adopt_measured_attrition(self.state.lobs[lob], r["value"], line)
+        self._did(before, "adopt measured attrition")
+        return True
+
     def headline(self, lob: str | None) -> dict:
         p = (engine.consolidated_plan(self.state.lobs)
              if lob is None or lob == CONSOLIDATED else self.plans[lob])

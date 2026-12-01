@@ -33,6 +33,8 @@ from engine import (  # noqa: F401 — the planning engine, shared with the desk
 from engine import (  # noqa: F401 — the planning engine, shared with the desktop app
     _cache, _busy, DEMAND_FILL_COLS, ROSTER_FILL_COLS,
     replace_plan, take_control_clash, take_control, release_control,
+    measured_cpm_readout, adopt_measured_cpm, measured_attrition_readout,
+    adopt_measured_attrition, attrition_trend_caption,
     publish_working_plan, save_whatif, restore_request, discard_draft_offer,
     _serialize_lobs, TEXT_GRID_COLS, _float_cols, ASSUMPTION_DEFAULTS,
     _payload_lobs, ASSUMPTION_LABELS, DIFF_COLS, _is_blank, _cells_equal,
@@ -1624,26 +1626,16 @@ with st.sidebar:
                      "**Attrition (actual)** cell in the roster grid use that number "
                      "instead. The readout below annualizes what you actually entered "
                      "— use it to check this assumption against reality.")
-            _meas = measured_attrition_pct(st.session_state.lobs[view])
-            if _meas is None:
-                st.caption("No actual attrition entered yet (roster grid → "
-                           "*Attrition (actual)*).")
-            else:
-                _pct, _wks = _meas
-                _enough = _wks >= ATTR_MIN_WEEKS
-                _delta = _pct - float(a["annual_attrition_pct"])
-                st.caption(f"Actual, annualized from **{_wks}** week(s): "
-                           f"**{_pct:.1f}%** · {_delta:+.1f} pts vs assumption"
-                           + ("" if _enough else
-                              f" — ⚠️ too few weeks to trust "
-                              f"(≥{ATTR_MIN_WEEKS} recommended; a single bad week "
-                              f"annualizes absurdly)"))
-                if st.button("Adopt measured attrition", disabled=RO or not _enough,
+            _ro_at = measured_attrition_readout(st.session_state.lobs[view])
+            st.caption(_ro_at["text"])
+            if _ro_at["value"] is not None:
+                if st.button("Adopt measured attrition",
+                             disabled=RO or not _ro_at["can_adopt"],
                              key=f"adopt_attr_{view}",
                              help=f"Set the assumption to the annualized rate from your "
                                   f"entered weeks. Enabled at {ATTR_MIN_WEEKS}+ weeks of "
                                   f"actuals."):
-                    a["annual_attrition_pct"] = round(float(_pct), 1)
+                    adopt_measured_attrition(st.session_state.lobs[view], _ro_at["value"])
                     st.session_state.pop(f"as_attr_{view}", None)   # let the widget re-seed
                     st.rerun()
             # Part-time has its own walk (2026-09-04). Default 0 keeps the
@@ -1658,19 +1650,14 @@ with st.sidebar:
                      "0 = the part-time line only moves when you record a "
                      "departure in **PT Attrition (actual)** or an add in "
                      "**PT Hires +/-** on the roster grid.")
-            _meas_pt = measured_attrition_pct(st.session_state.lobs[view], line="pt")
-            if _meas_pt is not None:
-                _ppct, _pwks = _meas_pt
-                _penough = _pwks >= ATTR_MIN_WEEKS
-                st.caption(f"Part-time actual, annualized from **{_pwks}** week(s): "
-                           f"**{_ppct:.1f}%** · "
-                           f"{_ppct - float(a.get('annual_attrition_pct_pt', 0.0) or 0.0):+.1f} "
-                           f"pts vs assumption"
-                           + ("" if _penough else
-                              f" — ⚠️ too few weeks to trust (≥{ATTR_MIN_WEEKS})"))
+            _ro_pt = measured_attrition_readout(st.session_state.lobs[view], line="pt")
+            if _ro_pt["value"] is not None:
+                st.caption(_ro_pt["text"])
                 if st.button("Adopt measured part-time attrition",
-                             disabled=RO or not _penough, key=f"adopt_attrpt_{view}"):
-                    a["annual_attrition_pct_pt"] = round(float(_ppct), 1)
+                             disabled=RO or not _ro_pt["can_adopt"],
+                             key=f"adopt_attrpt_{view}"):
+                    adopt_measured_attrition(st.session_state.lobs[view],
+                                             _ro_pt["value"], line="pt")
                     st.session_state.pop(f"as_attrpt_{view}", None)
                     st.rerun()
             # Shrinkage moved to a WEEKLY column (2026-08-11) because the team
@@ -1919,14 +1906,7 @@ def render_attrition_trend(plan: pd.DataFrame, roster: pd.DataFrame, view: str):
                        "roster grid (*Attrition (actual)* / *PT Attrition (actual)*) "
                        "and the trend appears here.")
             return
-        last = int(df["recorded_through"].iloc[0])
-        wk = df["Week"].iloc[last]
-        rec, mod = float(df["Recorded"].iloc[last]), float(df["Modelled"].iloc[last])
-        gap = rec - mod
-        st.caption(f"Recorded through **{wk}**: **{rec:.1f}** left vs "
-                   f"**{mod:.1f}** modelled — "
-                   + (f"**{gap:+.1f}** " + ("more than" if gap > 0 else "fewer than")
-                      + " the rate predicted." if abs(gap) >= 0.05 else "on the rate."))
+        st.caption(attrition_trend_caption(df))
         long = df.melt("Week", value_vars=["Modelled", "Recorded"],
                        var_name="Series", value_name="Departures").dropna()
         ch = alt.Chart(long).mark_line(strokeWidth=2.2).encode(
@@ -3819,31 +3799,17 @@ else:
                 st.rerun()  # redraw: carried-forward CPM, and actuals mirrored org-wide
 
             # Measured CPM — the entered CPM checked against reality.
-            _mc = measured_cpm(view)
-            if _mc is not None:
-                _cpm_act, _cpm_wks = _mc
-                _cpm_now = float(pd.to_numeric(edited_demand["CPM"],
-                                               errors="coerce").iloc[-1] or 0)
-                _enough = _cpm_wks >= CPM_MIN_WEEKS
-                st.caption(
-                    f"**Measured CPM** (actual contacts × 52 ÷ actual members, "
-                    f"{_cpm_wks} week(s)): **{_cpm_act:.2f}** vs entered "
-                    f"**{_cpm_now:.2f}** ({_cpm_act - _cpm_now:+.2f})"
-                    + ("" if _enough else
-                       f" — ⚠️ fewer than {CPM_MIN_WEEKS} weeks; treat as directional"))
-                if st.button("Adopt measured CPM (all weeks)", disabled=RO or not _enough,
+            _ro_cpm = measured_cpm_readout(view)      # engine: one wording, both apps
+            st.caption(_ro_cpm["text"])
+            if _ro_cpm["value"] is not None:
+                if st.button("Adopt measured CPM (all weeks)",
+                             disabled=RO or not _ro_cpm["can_adopt"],
                              key=f"adopt_cpm_{view}",
                              help=f"Set every week's CPM to the measured rate. Enabled at "
                                   f"{CPM_MIN_WEEKS}+ weeks with both actual members and "
                                   f"actual contacts."):
-                    lob["demand"]["CPM"] = round(float(_cpm_act), 2)
+                    adopt_measured_cpm(lob, _ro_cpm["value"])
                     st.rerun()
-            elif st.session_state.get("acd_weekly") is None:
-                st.caption("Measured CPM needs actual contacts — load the ACD feed on "
-                           "the Real Data page (and enter **Members (actual)**).")
-            else:
-                st.caption("Measured CPM needs **Members (actual)** weeks that overlap "
-                           "the loaded actual contacts.")
 
             # Live readout so the planner sees the reshape is total-preserving.
             _seas = pd.to_numeric(edited_demand["Seasonality"], errors="coerce").fillna(1.0)

@@ -174,6 +174,9 @@ it.
   edits as a what-if first.
 - The weekly grids take Excel paste, have undo, and can be turned with
   **Weeks across** to match the workbook.
+- The Plan tab charts required against staffed FTE; **Reconciliation** shows
+  plan against actuals week by week; **Attrition** shows recorded against
+  modelled departures. Ctrl+D and Ctrl+R fill down and right in the grids.
 - Unpublished work is kept as a draft. If you close with changes you did not
   publish, the next start (of either app) offers them back.
 - The browser app still has everything else: the Executive View, Budget,

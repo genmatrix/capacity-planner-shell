@@ -5152,3 +5152,91 @@ def discard_draft_offer() -> None:
             collab.async_cancel(other)
             other.unlink(missing_ok=True)
     _S()["_draft_pending"] = None
+
+
+# ----------------------------------------------------------------------
+# Capacity Plan READOUTS — the measured-vs-assumed lines and their Adopt
+# rules, worded once for both front ends (2026-12-01). Text is Markdown
+# (`**bold**`); the desktop app renders the same string.
+# ----------------------------------------------------------------------
+def today_week(weeks) -> str | None:
+    """The plan week containing today (its Monday, ISO), when in the horizon —
+    where the dashed "today" marker goes. Through `_today()`: one clock."""
+    t = _today()
+    tw = (t - timedelta(days=t.weekday())).isoformat()
+    return tw if tw in list(weeks) else None
+
+
+def measured_cpm_readout(lob: str) -> dict:
+    """{"text", "value", "weeks", "can_adopt"} for a LOB's measured CPM."""
+    d = (_S().get("lobs") or {}).get(lob)
+    mc = measured_cpm(lob) if d is not None else None
+    if mc is None:
+        text = ("Measured CPM needs actual contacts — load the ACD feed on "
+                "the Real Data page (and enter **Members (actual)**)."
+                if _S().get("acd_weekly") is None else
+                "Measured CPM needs **Members (actual)** weeks that overlap "
+                "the loaded actual contacts.")
+        return {"text": text, "value": None, "weeks": 0, "can_adopt": False}
+    act, wks = mc
+    now = float(pd.to_numeric(d["demand"]["CPM"], errors="coerce").iloc[-1] or 0)
+    enough = wks >= CPM_MIN_WEEKS
+    text = (f"**Measured CPM** (actual contacts × 52 ÷ actual members, "
+            f"{wks} week(s)): **{act:.2f}** vs entered "
+            f"**{now:.2f}** ({act - now:+.2f})"
+            + ("" if enough else
+               f" — ⚠️ fewer than {CPM_MIN_WEEKS} weeks; treat as directional"))
+    return {"text": text, "value": float(act), "weeks": int(wks), "can_adopt": bool(enough)}
+
+
+def adopt_measured_cpm(lob_data: dict, value: float) -> None:
+    """Set every week's CPM to the measured rate (what the Adopt button does)."""
+    lob_data["demand"]["CPM"] = round(float(value), 2)
+
+
+def measured_attrition_readout(lob_data: dict, line: str = "ft") -> dict:
+    """{"text", "value", "weeks", "can_adopt", "key"} for the measured
+    attrition of one line ("ft" or "pt"). `key` is the assumption Adopt sets."""
+    key = "annual_attrition_pct" if line == "ft" else "annual_attrition_pct_pt"
+    meas = measured_attrition_pct(lob_data, line=line)
+    if meas is None:
+        text = ("No actual attrition entered yet (roster grid → "
+                "*Attrition (actual)*)." if line == "ft" else "")
+        return {"text": text, "value": None, "weeks": 0, "can_adopt": False, "key": key}
+    pct, wks = meas
+    enough = wks >= ATTR_MIN_WEEKS
+    assumed = float(lob_data["assumptions"].get(key, 0.0) or 0.0)
+    if line == "ft":
+        text = (f"Actual, annualized from **{wks}** week(s): "
+                f"**{pct:.1f}%** · {pct - assumed:+.1f} pts vs assumption"
+                + ("" if enough else
+                   f" — ⚠️ too few weeks to trust "
+                   f"(≥{ATTR_MIN_WEEKS} recommended; a single bad week "
+                   f"annualizes absurdly)"))
+    else:
+        text = (f"Part-time actual, annualized from **{wks}** week(s): "
+                f"**{pct:.1f}%** · "
+                f"{pct - assumed:+.1f} "
+                f"pts vs assumption"
+                + ("" if enough else
+                   f" — ⚠️ too few weeks to trust (≥{ATTR_MIN_WEEKS})"))
+    return {"text": text, "value": float(pct), "weeks": int(wks),
+            "can_adopt": bool(enough), "key": key}
+
+
+def adopt_measured_attrition(lob_data: dict, value: float, line: str = "ft") -> None:
+    key = "annual_attrition_pct" if line == "ft" else "annual_attrition_pct_pt"
+    lob_data["assumptions"][key] = round(float(value), 1)
+
+
+def attrition_trend_caption(df: pd.DataFrame) -> str:
+    """The headline under the attrition trend: where recorded stands against
+    the modelled rate at the last recorded week."""
+    last = int(df["recorded_through"].iloc[0])
+    wk = df["Week"].iloc[last]
+    rec, mod = float(df["Recorded"].iloc[last]), float(df["Modelled"].iloc[last])
+    gap = rec - mod
+    return (f"Recorded through **{wk}**: **{rec:.1f}** left vs "
+            f"**{mod:.1f}** modelled — "
+            + (f"**{gap:+.1f}** " + ("more than" if gap > 0 else "fewer than")
+               + " the rate predicted." if abs(gap) >= 0.05 else "on the rate."))

@@ -283,6 +283,10 @@ class GridView(QTableView):
         elif event.key() in (Qt.Key_Delete, Qt.Key_Backspace) and \
                 self.state() != QTableView.EditingState:
             self.clear_selection()
+        elif event.modifiers() & Qt.ControlModifier and event.key() == Qt.Key_D:
+            self.fill(down=True)
+        elif event.modifiers() & Qt.ControlModifier and event.key() == Qt.Key_R:
+            self.fill(down=False)
         else:
             super().keyPressEvent(event)
 
@@ -327,6 +331,29 @@ class GridView(QTableView):
                     continue
                 changes.append((rec, fields[fld], cell))
         return m.apply(changes, explicit=True, label="paste") if changes else False
+
+    def fill(self, down: bool) -> bool:
+        """Excel's Ctrl+D / Ctrl+R: copy the first row (or first column) of the
+        selected block into the rest of it."""
+        b = self._block()
+        m = self.model()
+        if b is None or not m.editable():
+            return False
+        r0, c0, r1, c1 = b
+        changes = []
+        for r in range(r0, r1 + 1):
+            for c in range(c0, c1 + 1):
+                if (down and r == r0) or (not down and c == c0):
+                    continue
+                src = m.index(r0, c) if down else m.index(r, c0)
+                dst = m.index(r, c)
+                if not (m.flags(dst) & Qt.ItemIsEditable):
+                    continue
+                rec, col = m.cell(dst)
+                if rec < len(m.frame()):
+                    changes.append((rec, col, m.data(src, Qt.EditRole)))
+        return m.apply(changes, explicit=True,
+                       label="fill down" if down else "fill right") if changes else False
 
     def clear_selection(self) -> bool:
         m = self.model()
