@@ -18,6 +18,9 @@ import collab
 import brand
 import engine
 from engine import (  # noqa: F401 — the planning engine, shared with the desktop app
+    _switch_year_plan, init_state,
+)
+from engine import (  # noqa: F401 — the planning engine, shared with the desktop app
     _SnapshotUnreadable, _cached_snapshot_ok, _cached_snapshot,
     _startup_draft_check, _load_active_into_session, _mapped_blank_lobs,
     _prior_year_end_cached, prior_year_end_state, start_sync_status,
@@ -28,7 +31,9 @@ from engine import (  # noqa: F401 — the planning engine, shared with the desk
     budget_assumption_drift, _cached_version_diff, _changelog_rows,
 )
 from engine import (  # noqa: F401 — the planning engine, shared with the desktop app
-    _cache, _busy,
+    _cache, _busy, DEMAND_FILL_COLS, ROSTER_FILL_COLS,
+    replace_plan, take_control_clash, take_control, release_control,
+    publish_working_plan, save_whatif, restore_request, discard_draft_offer,
     _serialize_lobs, TEXT_GRID_COLS, _float_cols, ASSUMPTION_DEFAULTS,
     _payload_lobs, ASSUMPTION_LABELS, DIFF_COLS, _is_blank, _cells_equal,
     _fmt_cell, _diff_grid, _diff_nh, _diff_assumptions, diff_payloads,
@@ -166,140 +171,19 @@ def _run_staged_replace() -> None:
         st.session_state["_replace_msg"] = ("That action did not complete, so "
                                             "nothing was changed — click it again.")
         st.rerun()
-    reason = kw.get("reason", kind)
-    if kind == "restore" and not collab.holds_lock(
-            SCENARIO_DIR, _plan_year(), st.session_state.user,
-            st.session_state.get(f"lock_token_{_plan_year()}")):
-        st.session_state["_replace_msg"] = ("You no longer hold edit control — "
-                                            "nothing was restored.")
-        st.rerun()
-    if kind == "open_version" or kind == "load_whatif":
-        full = collab.load_snapshot(SCENARIO_DIR, kw["file"])
-        if full is None:
-            st.session_state["_replace_msg"] = (
-                "That version could not be read." if kind == "open_version"
-                else "That what-if could not be read.")
-            st.rerun()
-    if not _rescue_unsaved(reason):
-        st.session_state["_replace_msg"] = _RESCUE_FAILED
-        st.rerun()
-    if kind == "reload":
-        _load_active_into_session()
-    elif kind == "exit_sandbox":
-        st.session_state.sandbox = False
-        if not _load_active_into_session():
-            if collab.read_active(SCENARIO_DIR, _plan_year()):
-                # Published, but unreadable right now (a share hiccup). Leaving
-                # Sandbox anyway would make its private frames look like the
-                # team plan — one Take control + Publish from overwriting it
-                # (auditor 2026-10-28). Stay put; the edits are already rescued.
-                st.session_state.sandbox = True
-                st.session_state["_replace_msg"] = (
-                    "The team plan could not be read just now, so you are still "
-                    "in Sandbox and nothing was lost — try again "
-                    "in a moment.")
-            else:
-                st.session_state.loaded_version = None
-    elif kind in ("open_version", "load_whatif"):
-        st.session_state.sandbox = True
-        _apply_payload(full)
-        _set_safe(full)
-        if kind == "open_version":
-            st.session_state.loaded_version = None
-    elif kind == "restore":
-        meta, _ = collab.publish(SCENARIO_DIR, kw["payload"], kw["name"],
-                                 st.session_state.user,
-                                 st.session_state.get("loaded_version"),
-                                 note=kw["note"])
-        _apply_payload(meta)
-        _set_safe(meta)
-        st.session_state.loaded_version = meta["version"]
-    elif kind == "resume":
-        d = kw["draft"]
-        _apply_payload(d["payload"])               # a draft is NOT safe
-        st.session_state.sandbox = bool(d.get("sandbox"))
-        st.session_state.loaded_version = d.get("base_version")
-        st.session_state["_draft_pending"] = None
-        # The offer is answered — drop the parked copy, or every future
-        # boot re-offers work the planner already took back.
-        _resume_path().unlink(missing_ok=True)
-        st.session_state.pop("_draft_blob", None)   # force a fresh autosave
+    # The action itself is the engine's (shared with the desktop app): rescue
+    # unpublished edits, refuse if that fails, then replace.
+    msg = replace_plan(kind, **kw)
+    if msg:
+        st.session_state["_replace_msg"] = msg
     st.rerun()
 
 
 def _switch_year(year: int) -> None:
-    """Move this session to another plan year.
-
-    Nothing is at risk: drafts are per-year, so the year you leave keeps its own
-    auto-saved draft and offers to resume it when you come back.
-
-    The lock token is NOT dropped. Tokens are stored per year
-    (`lock_token_<year>`) precisely so this session can hold 2026 and 2027 at
-    once — dropping a single shared token on every switch meant returning to a
-    year you had locked left you tokenless, `owns_lock` failed, and the app
-    announced that you had been "taken over by" yourself (reported 2026-07-29)."""
-    st.session_state.plan_year = int(year)
-    _purge_assumption_widgets()
-    st.session_state.pop("_draft_pending", None)
-    if not _load_active_into_session():
-        # Nothing published for that year yet — a fresh rollover, typically.
-        # It used to KEEP the frames on screen and call them that year's
-        # working plan. They are not: after "roll into 2027, close, reopen",
-        # switching to 2027 left 2026's WEEK LABELS in the grid under a 2027
-        # heading (field report 2026-08-10 — "the dates on the weekly inputs
-        # are not changing to reflect 2027"). Worse than confusing: typing
-        # into that grid and publishing would have stored a 2027 plan whose
-        # weeks say 2026.
-        #
-        # The year's real working plan is its DRAFT, so load it outright
-        # rather than showing the wrong year and hoping the planner notices a
-        # Resume banner. Nothing is lost either way — the draft is the same
-        # file the banner would have offered.
-        st.session_state.loaded_version = None
-        d = _read_draft(_live_draft_path())
-        if d and int(d.get("payload", {}).get("plan_year", 0)) == int(year):
-            _apply_payload(d["payload"])
-            st.session_state.loaded_version = d.get("base_version")
-            st.session_state.pop("_draft_blob", None)   # re-arm the autosave
-            st.rerun()
-        # No draft either: the year genuinely has nothing. Give it its own
-        # blank scaffold rather than another year's numbers.
-        init_state(WEEKS_PER_YEAR)        # a new year is always a full year
-        st.session_state.plan_year = int(year)
-        st.rerun()
-    # A year WITH a published version may still hold unpublished work on top
-    # of it — offer that the way boot does (field report 2026-07-30: someone
-    # who added classes, rolled over and came back found the year apparently
-    # empty with no hint the work still existed).
-    _startup_draft_check()
+    """Streamlit side of a year switch: load that year's plan (engine), then
+    rerun so every widget is rebuilt against it."""
+    _switch_year_plan(year)
     st.rerun()
-
-
-def init_state(n_weeks: int):
-    st.session_state.plan_year = plan_year()   # keep year across horizon changes
-    st.session_state.n_weeks = n_weeks
-    st.session_state["_safe_payload"] = None
-    _mark_safe()                               # a fresh scaffold: nothing typed yet
-    mapped = _mapped_blank_lobs(n_weeks)
-    if mapped:
-        # Real mapped LOBs, blank for the planner to fill with CPM per LOB.
-        st.session_state.lobs = mapped
-        st.session_state.members_start = 0.0
-        st.session_state.members_end = 0.0
-    else:
-        # No mapping file present — fall back to the demo LOBs.
-        st.session_state.lobs = {
-            "Customer Support": make_lob(n_weeks, 7, 380_000, 2.10, 430, 89.0),
-            "Lending": make_lob(n_weeks, 11, 150_000, 0.42, 540, 19.0),
-            "Digital Support": make_lob(n_weeks, 13, 210_000, 0.77, 370, 29.0),
-        }
-        # demo: CS hiring pipeline starts EMPTY so attrition erosion is not
-        # silently backfilled — the Hiring Advisor recommends the fix live.
-        st.session_state.lobs["Customer Support"]["nh"] = (
-            st.session_state.lobs["Customer Support"]["nh"].iloc[0:0])
-        # One org-wide member base shared by every LOB (only CPM differs).
-        st.session_state.members_start = 380_000.0
-        st.session_state.members_end = 387_600.0
 
 
 def stable_editor(state_df: pd.DataFrame, *, state_key: str, **editor_kwargs
@@ -1176,9 +1060,7 @@ def render_team_status() -> tuple[bool, str]:
         st.success(f"You have **edit control of {year}** "
                    f"(since {collab.lock_local_str(lock, 'acquired_at')}).")
         if st.button("Release edit control", width="stretch"):
-            collab.release_lock(SCENARIO_DIR, year, user, tok)
-            st.session_state.pop(f"lock_token_{year}", None)
-            st.session_state[_we_key] = False
+            release_control(year)
             st.rerun()
         return True, "editor"
 
@@ -1211,17 +1093,7 @@ def render_team_status() -> tuple[bool, str]:
     # Only computed in the rare state that can actually lose something: we do
     # NOT hold the lock, a newer version exists, and the session differs from
     # it. That keeps `diff_payloads` off every rerun.
-    _clash = 0
-    _act_pre = collab.read_active(SCENARIO_DIR, year)
-    _newer = (_act_pre and lv is not None
-              and _act_pre.get("version") != lv and not st.session_state.sandbox)
-    if _newer:
-        try:
-            _snap_pre = _cached_snapshot(str(SCENARIO_DIR), _act_pre["file"])
-            if _snap_pre:
-                _clash = len(diff_payloads(_snap_pre, _serialize_lobs()))
-        except Exception:
-            _clash = 0
+    _act_pre, _clash = take_control_clash(year)
     _ready = True
     if _clash:
         st.warning(
@@ -1235,32 +1107,7 @@ def render_team_status() -> tuple[bool, str]:
         _ready = st.checkbox(f"Yes — load v{_act_pre['version']} and set my "
                              "edits aside", key=f"take_confirm_{year}")
     if c1.button(take_label, width="stretch", disabled=not _ready):
-        ok, info = collab.acquire_lock(SCENARIO_DIR, year, user, force=True)
-        st.session_state[f"lock_token_{year}"] = (info or {}).get("token")
-        # Re-seed from the shared truth ONLY when it actually moved under us
-        # (a colleague published while we were viewing). Reloading the version
-        # we are already on is not the no-op it looks like: _apply_payload
-        # overwrites every frame, so it silently discarded work held in the
-        # session — the other half of the vanishing-new-hires report
-        # (2026-07-31). Same-version case: keep what we have.
-        _act = collab.read_active(SCENARIO_DIR, year)
-        if _act and _act.get("version") != st.session_state.get("loaded_version"):
-            # A colleague published while we were away, so their version wins —
-            # otherwise we would republish over their work. But the session may
-            # hold UNPUBLISHED edits (resumed from a draft, say), and replacing
-            # every frame destroys them: the draft file is rewritten on the next
-            # autosave, so they are gone from disk too. Park them as a personal
-            # what-if FIRST. It costs one small file in the rare case and keeps
-            # the app's promise that nothing is ever silently lost.
-            try:
-                _, _f = collab.save_personal(
-                    SCENARIO_DIR, _serialize_lobs(),
-                    f"before taking control of {year}", user)
-                st.session_state["_rescued_whatif"] = f"before taking control of {year}"
-            except OSError:
-                pass
-            _load_active_into_session()
-        st.session_state[_we_key] = True
+        take_control(year)       # engine: lock, re-seed if the plan moved
         st.rerun()
     if c2.button("Sandbox", width="stretch"):
         st.session_state.sandbox = True
@@ -1290,44 +1137,17 @@ def render_publish_panel(mode: str):
         c1, c2 = st.columns(2)
         for label, col, release in [("Publish", c1, False), ("Publish & release", c2, True)]:
             if col.button(label, width="stretch", key=f"pub_{label}"):
-                _pl = _serialize_lobs()
-                _wrong_yr = _payload_year_mismatch(_pl)
-                if not (note or "").strip():
-                    st.error("Add a one-line note on what changed — it is the "
-                             "'why' column of the Change log, and nothing else "
-                             "can supply it.")
-                elif _wrong_yr is not None:
-                    # Closes the creation end of the mislabel bug class for
-                    # good: a payload like this is how "2026 recommendations
-                    # inside the 2027 plan" happened (2026-08-25).
-                    st.error(f"Refusing to publish: this plan says "
-                             f"{_plan_year()} but its weeks are dated for "
-                             f"{_wrong_yr}. That happens when a session was "
-                             f"moved to a year without its frames — re-roll "
-                             f"the year (or reload it) and try again.")
-                elif not collab.holds_lock(SCENARIO_DIR, _plan_year(), user,
-                                           st.session_state.get(f"lock_token_{_plan_year()}")):
-                    st.error("You no longer hold edit control — can't publish.")
+                meta, _err = publish_working_plan(name, note, release)
+                if _err:
+                    st.error(_err)
                 else:
-                    meta, _ = collab.publish(SCENARIO_DIR, _pl,
-                                             name, user, parent, note)
-                    st.session_state.loaded_version = meta["version"]
-                    _set_safe(_pl)                   # what was published, exactly
-                    if release:
-                        collab.release_lock(
-                            SCENARIO_DIR, _plan_year(), user,
-                            st.session_state.get(f"lock_token_{_plan_year()}"))
-                        st.session_state.pop(f"lock_token_{_plan_year()}", None)
-                        st.session_state[f"was_editor_{_plan_year()}"] = False
                     st.success(f"Published v{meta['version']}.")
                     st.rerun()
     elif mode == "sandbox":
         st.subheader("Sandbox")
         name = st.text_input("What-if name", value="my what-if", key="sb_name")
         if st.button("Save as personal what-if", width="stretch"):
-            _sv = _serialize_lobs()
-            _, f = collab.save_personal(SCENARIO_DIR, _sv, name, user)
-            _set_safe(_sv)
+            f = save_whatif(name)
             st.success(f"Saved → {f}")
 
     _yr = _plan_year()
@@ -1372,30 +1192,11 @@ def render_publish_panel(mode: str):
                                reason=f"opening v{j['version']} in sandbox")
             if mode == "editor" and cols[1].button("Restore", width="stretch",
                                                    key=f"restore_{_k}"):
-                j = collab.load_snapshot(SCENARIO_DIR, j["_file"]) or j
-                payload = {k: j[k] for k in PLAN_PAYLOAD_KEYS if k in j}
-                payload["plan_year"] = j.get("plan_year", DEFAULT_PLAN_YEAR)
-                if payload.get("members_actual") is None:
-                    # Deep copy: _payload_lobs migrates assumptions IN PLACE, and the
-                    # restored payload must republish the version as it was.
-                    _heal = _members_actual_from_lobs(
-                        _payload_lobs(json.loads(json.dumps(payload, default=str))))
-                    if _heal is not None:
-                        payload["members_actual"] = [
-                            None if not np.isfinite(v) else float(v) for v in _heal]
-                _wrong_yr = _payload_year_mismatch(payload)
-                if _wrong_yr is not None:
-                    # Same gate as Publish: restoring would republish another
-                    # year's numbers under this year's name (2026-08-25).
-                    st.error(f"v{j['version']} says {payload['plan_year']} but "
-                             f"its weeks are dated for {_wrong_yr} — restoring "
-                             f"it would republish the wrong year's numbers. "
-                             f"Open it in Sandbox to inspect instead.")
+                _kw, _err = restore_request(j["_file"])
+                if _err:
+                    st.error(_err)
                 else:
-                    _stage_replace("restore", payload=payload,
-                                   name=j.get("name", "restored"),
-                                   note=f"restored from v{j['version']}",
-                                   reason=f"restoring v{j['version']}")
+                    _stage_replace("restore", **_kw)
 
     with st.expander("How the team plan works"):
         st.markdown(
@@ -1574,10 +1375,7 @@ with st.sidebar:
             # Delete the file the check actually READ — which may be the
             # pre-per-year name, in which case deleting _draft_path() would
             # leave the legacy draft to be offered again on every boot.
-            _dp = Path(st.session_state.get("_draft_file") or _draft_path())
-            collab.async_cancel(_dp)  # a queued write must not resurrect it
-            _dp.unlink(missing_ok=True)
-            st.session_state["_draft_pending"] = None
+            discard_draft_offer()
             st.rerun()
         st.divider()
 
@@ -4010,7 +3808,7 @@ else:
             # the fill OFF Mentors a day earlier, applied in the other
             # direction: step changes fill, bounded events do not.
             cpm_filled = any([forward_fill_step(prev_demand, edited_demand, c)
-                              for c in ("CPM", "AHT (sec)", "Shrinkage %")])
+                              for c in DEMAND_FILL_COLS])
             # An own-base LOB's actual-membership entries are ITS OWN history
             # — capturing them here would overwrite the org-wide series with
             # (e.g.) business-member counts for every sharing line.
@@ -4129,7 +3927,7 @@ else:
             # December until someone remembers to stop it, and a forgotten zero
             # understates the line all year. Closer to Transfers than to LOA.
             filled = [forward_fill_step(prev_roster, edited_roster, c)
-                      for c in ("LOA", "Supervisors", "Leads/Project")]
+                      for c in ROSTER_FILL_COLS]
             lob["roster"] = edited_roster
             if any(filled):
                 st.rerun()  # redraw so the carried-forward cells show

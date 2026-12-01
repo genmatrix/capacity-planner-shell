@@ -1,0 +1,8 @@
+# Extra packages for the DESKTOP editor only (Launch Capacity Planner Desktop.bat).
+# The Streamlit app does not need them; the desktop app also needs everything
+# in requirements.txt, which the normal launcher installs.
+#
+# Pinned to what was tested (Python 3.14, win_amd64 abi3 wheel confirmed).
+# "Essentials" on purpose: the full PySide6 pulls in a bundled browser engine
+# the app does not use.
+PySide6-Essentials==6.12.0

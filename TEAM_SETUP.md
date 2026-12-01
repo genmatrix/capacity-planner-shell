@@ -150,3 +150,27 @@ the share. Only the code moves.
 - **"You're read-only" in the app** — someone else holds the edit lock
   (sidebar shows who). That's the collaboration model, not a bug: take over,
   wait, or use Sandbox.
+
+## The desktop app
+
+`Launch Capacity Planner Desktop.bat` opens the same shared plan in a desktop
+window instead of a browser tab. It works on the same folder by the same
+rules, so the version, the numbers and who holds edit control are exactly
+what the browser app shows — you can publish from either and the other sees
+it.
+
+- Run the normal `Launch Capacity Planner.bat` once first on each PC. The
+  desktop launcher then installs one extra package the first time (a minute
+  or two).
+- **To change the team plan:** open the *Team plan* tab on the right, click
+  **Take control**, edit, then **Publish** with a one-line note. Closing the
+  window releases edit control for you.
+- **To try something privately:** click **Open a Sandbox**. Save it as a
+  what-if from the Team plan tab; leaving the Sandbox saves any unsaved
+  edits as a what-if first.
+- The weekly grids take Excel paste, have undo, and can be turned with
+  **Weeks across** to match the workbook.
+- Unpublished work is kept as a draft. If you close with changes you did not
+  publish, the next start (of either app) offers them back.
+- The browser app still has everything else: the Executive View, Budget,
+  Real Data, Shrinkage, the Change log, rollover and settings.

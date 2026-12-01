@@ -54,6 +54,7 @@ import inspect
 import threading
 from collections import OrderedDict
 
+pd.set_option("mode.string_storage", "python")
 _HOST = {"state": None, "live": None, "scen": None, "cache": None, "busy": None}
 
 
@@ -676,11 +677,16 @@ def _live_draft_path() -> Path:
     return p
 
 
-def _autosave_draft():
+def _autosave_draft(write: bool = True):
     """Trust net for spreadsheet-minded planners: the working plan auto-saves to a
     per-user draft file on every change, so a closed browser tab never loses
     work. Runs at the end of every rerun; a failed write must never take the
-    app down (share offline → planner keeps working, just unprotected)."""
+    app down (share offline → planner keeps working, just unprotected).
+
+    `write=False` does the bookkeeping (the safe-baseline capture) without
+    touching the file. The desktop app passes it for a CLEAN read-only
+    session, so a window that is only looking never overwrites the draft of
+    the same person's editing session in the other app."""
     if "lobs" not in _S():
         return
     try:
@@ -688,6 +694,8 @@ def _autosave_draft():
         payload = _serialize_lobs()
         if _S().pop("_capture_safe", False):
             _S()["_safe_payload"] = copy.deepcopy(payload)   # see _mark_safe
+        if not write:
+            return
         blob = json.dumps(payload, sort_keys=True)
         _S()["_perf_draft_ser"] = time.perf_counter() - t0
         if _S().get("_draft_blob") == blob:
@@ -710,7 +718,14 @@ def _autosave_draft():
         # _read_draft flushes first; the discard/cleanup paths cancel first.
         collab.async_write(_draft_path(), json.dumps({
             "user": _S().user,
+            # Which front end wrote it — information for a person reading the
+            # file, never a condition: either app may resume either's draft.
+            "app": _S().get("_app_name", "streamlit"),
             "saved_at": datetime.now().isoformat(timespec="seconds"),
+            # UTC twin, for ORDERING two drafts: the local stamp above is
+            # wall-clock text and cannot be compared across PCs in different
+            # time zones, or across the autumn clock change.
+            "saved_at_utc": datetime.utcnow().isoformat(timespec="seconds") + "Z",
             "sandbox": bool(_S().get("sandbox")),
             "base_version": _S().get("loaded_version"),
             "payload": payload,
@@ -3753,31 +3768,21 @@ def _cached_snapshot(scen_dir: str, fname: str):
         return None
 
 
-def _startup_draft_check():
-    """If a previous session left a draft that differs from the freshly loaded
-    plan, offer Resume/Discard (sidebar banner). A draft matching the loaded
-    plan means everything was published — silently clean it up."""
-    src = _live_draft_path()
-    d = _read_draft(src)
-    if d is None:
-        return
-    payload = d.get("payload", {})
+def _draft_is_published(payload: dict, snap: dict | None) -> bool:
+    """True when a draft holds nothing a planner typed beyond the plan it sits
+    on (the active snapshot, or the fresh session when nothing is published)."""
     keys = ("n_weeks", "plan_year", "members_start", "members_end", "lobs")
     # Compare against the ACTIVE SNAPSHOT FILE, not a re-serialized session:
     # both draft and snapshot were written from live frames, so they're
     # string-comparable; frames reloaded from JSON re-serialize with dtype
     # drift and would false-positive every boot.
-    act = collab.read_active(_scen(), _plan_year())
-    snap = _cached_snapshot(str(_scen()), act["file"]) if act else None
     if snap is not None:
         ref = {k: snap.get(k) for k in keys if k in snap}
     else:   # nothing published yet — compare to the freshly built session
         ref = {k: v for k, v in _serialize_lobs().items() if k in keys}
     mine = {k: payload.get(k) for k in keys if k in payload}
     if json.dumps(mine, sort_keys=True, default=str) == json.dumps(ref, sort_keys=True, default=str):
-        collab.async_cancel(src)      # a queued write must not resurrect it
-        src.unlink(missing_ok=True)   # everything was published — clean up
-        return
+        return True
     # The string compare assumes draft and snapshot were written by the SAME
     # code. Right after an app update that is exactly false: loading MIGRATES
     # the plan (new assumption keys, normalized dtypes), the autosave writes
@@ -3789,13 +3794,88 @@ def _startup_draft_check():
     # the one migration path with float/blank-tolerant cells: zero rows means
     # nothing a planner typed differs, however different the bytes are.
     try:
-        _base = snap if snap is not None else _serialize_lobs()
-        if not diff_payloads(_base, payload):
-            collab.async_cancel(src)
-            src.unlink(missing_ok=True)
-            return
+        return not diff_payloads(snap if snap is not None else _serialize_lobs(), payload)
     except Exception:
-        pass       # a malformed draft still gets OFFERED — never crash a boot
+        return False   # a malformed draft still gets OFFERED — never crash a boot
+
+
+def _draft_newer(a: dict, b: dict) -> bool | None:
+    """Is draft `a` newer than draft `b`? None when it cannot be told (a tie,
+    or stamps that are not comparable). UTC stamps when both carry them; the
+    local wall-clock text only as a fallback for drafts written before
+    2026-12-01."""
+    for key in ("saved_at_utc", "saved_at"):
+        x, y = a.get(key), b.get(key)
+        if x and y:
+            return None if x == y else str(x) > str(y)
+    return None
+
+
+def _select_draft(snap: dict | None, drop_published: bool):
+    """(file, draft) holding this user's unpublished work for the current
+    year, or None.
+
+    There can be TWO files (2026-12-01): the parked offer (`.resume.json`,
+    written when an earlier boot offered a draft that was never answered) and
+    the live draft (what a session has been autosaving since). With one person
+    in both apps that is the ordinary case — the browser app boots, parks the
+    desktop's draft as an offer, and the desktop keeps editing. The parked
+    copy used to win outright, so the NEWER work was never offered, and
+    Resume then let the autosave overwrite it: lost.
+
+    Rule: when the two differ, the newer one is chosen and THE OTHER IS KEPT
+    as a personal what-if ("unpublished draft <when>") — whichever way the
+    ordering falls, and also when it cannot be told (then the parked offer is
+    chosen, as it always was). Nothing unpublished is dropped without a copy."""
+    rp, lp = _resume_path(), _draft_path()
+    if not lp.exists() and _plan_year() == DEFAULT_PLAN_YEAR:
+        legacy = _scen() / "drafts" / f"{_S().user}.json"
+        if legacy.exists():
+            lp = legacy                # pre-per-year name: still offer it
+    found = []
+    for src in (rp, lp):
+        d = _read_draft(src)
+        if d is None:
+            continue
+        if drop_published and _draft_is_published(d.get("payload", {}), snap):
+            collab.async_cancel(src)      # a queued write must not resurrect it
+            src.unlink(missing_ok=True)   # everything was published — clean up
+            continue
+        found.append((src, d))
+    if len(found) < 2:
+        return found[0] if found else None
+    (_, d_parked), (_, d_live) = found
+    if json.dumps(d_parked.get("payload"), sort_keys=True, default=str) == \
+            json.dumps(d_live.get("payload"), sort_keys=True, default=str):
+        return found[0]                # one piece of work, two copies
+    keep, lose = (found[1], found[0]) if _draft_newer(d_live, d_parked) else (found[0], found[1])
+    name = ("unpublished draft "
+            + str(lose[1].get("saved_at", ""))[:16].replace("T", " ")).strip()
+    try:
+        collab.save_personal(_scen(), lose[1]["payload"], name, _S().user)
+    except Exception:                  # noqa: BLE001 — never lose it, never crash a boot
+        return found[0]                # could not copy it: both files stay, as before
+    _S()["_rescued_whatif"] = name
+    try:                               # its work is safe now — or every boot re-copies it
+        collab.async_cancel(lose[0])
+        lose[0].unlink(missing_ok=True)
+    except OSError:
+        pass
+    return keep
+
+
+def _startup_draft_check():
+    """If a previous session left a draft that differs from the freshly loaded
+    plan, offer Resume/Discard (sidebar banner). A draft matching the loaded
+    plan means everything was published — silently clean it up. Which file is
+    offered when there are two: see `_select_draft`."""
+    act = collab.read_active(_scen(), _plan_year())
+    snap = _cached_snapshot(str(_scen()), act["file"]) if act else None
+    picked = _select_draft(snap, drop_published=True)
+    if picked is None:
+        return
+    src, d = picked
+    rp = _resume_path()
     # Park the offered work in its OWN file before anything else can touch it
     # (fixed 2026-08-03). Previously this left the payload in memory only: the
     # session goes on to load the ACTIVE plan, and the first autosave wrote
@@ -3807,7 +3887,6 @@ def _startup_draft_check():
     # it protects the offered draft by leaving NEW edits unprotected, which is
     # the same failure moved. A separate file lets both be true at once — the
     # offer survives, and the live draft keeps saving whatever is typed next.
-    rp = _resume_path()
     try:
         if src != rp:
             rp.parent.mkdir(parents=True, exist_ok=True)
@@ -4555,3 +4634,521 @@ def _changelog_rows(log: list[dict], limit: int) -> tuple[pd.DataFrame, int]:
             rows.append({**head, **d})
     cols = ["Version", "When", "Who", "Why"] + DIFF_COLS
     return pd.DataFrame(rows, columns=cols), len(walk)
+
+
+def _switch_year_plan(year: int) -> None:
+    """Move this session to another plan year.
+
+    Nothing is at risk: drafts are per-year, so the year you leave keeps its own
+    auto-saved draft and offers to resume it when you come back.
+
+    The lock token is NOT dropped. Tokens are stored per year
+    (`lock_token_<year>`) precisely so this session can hold 2026 and 2027 at
+    once — dropping a single shared token on every switch meant returning to a
+    year you had locked left you tokenless, `owns_lock` failed, and the app
+    announced that you had been "taken over by" yourself (reported 2026-07-29)."""
+    _S().plan_year = int(year)
+    _purge_assumption_widgets()
+    _S().pop("_draft_pending", None)
+    if not _load_active_into_session():
+        # Nothing published for that year yet — a fresh rollover, typically.
+        # It used to KEEP the frames on screen and call them that year's
+        # working plan. They are not: after "roll into 2027, close, reopen",
+        # switching to 2027 left 2026's WEEK LABELS in the grid under a 2027
+        # heading (field report 2026-08-10 — "the dates on the weekly inputs
+        # are not changing to reflect 2027"). Worse than confusing: typing
+        # into that grid and publishing would have stored a 2027 plan whose
+        # weeks say 2026.
+        #
+        # The year's real working plan is its DRAFT, so load it outright
+        # rather than showing the wrong year and hoping the planner notices a
+        # Resume banner. Nothing is lost either way — the draft is the same
+        # file the banner would have offered.
+        _S().loaded_version = None
+        # Same two-file choice as the boot's offer (newer wins, the other is
+        # kept as a what-if) — this loader used to take the parked copy
+        # outright, the bug `_select_draft` exists to close.
+        _sel = _select_draft(None, drop_published=False)
+        d = _sel[1] if _sel else None
+        if d and int(d.get("payload", {}).get("plan_year", 0)) == int(year):
+            _apply_payload(d["payload"])
+            _S().loaded_version = d.get("base_version")
+            _S().pop("_draft_blob", None)   # re-arm the autosave
+            return
+        # No draft either: the year genuinely has nothing. Give it its own
+        # blank scaffold rather than another year's numbers.
+        init_state(WEEKS_PER_YEAR)        # a new year is always a full year
+        _S().plan_year = int(year)
+        return
+    # A year WITH a published version may still hold unpublished work on top
+    # of it — offer that the way boot does (field report 2026-07-30: someone
+    # who added classes, rolled over and came back found the year apparently
+    # empty with no hint the work still existed).
+    _startup_draft_check()
+
+
+def init_state(n_weeks: int):
+    _S().plan_year = plan_year()   # keep year across horizon changes
+    _S().n_weeks = n_weeks
+    _S()["_safe_payload"] = None
+    _mark_safe()                               # a fresh scaffold: nothing typed yet
+    mapped = _mapped_blank_lobs(n_weeks)
+    if mapped:
+        # Real mapped LOBs, blank for the planner to fill with CPM per LOB.
+        _S().lobs = mapped
+        _S().members_start = 0.0
+        _S().members_end = 0.0
+    else:
+        # No mapping file present — fall back to the demo LOBs.
+        _S().lobs = {
+            "Customer Support": make_lob(n_weeks, 7, 380_000, 2.10, 430, 89.0),
+            "Lending": make_lob(n_weeks, 11, 150_000, 0.42, 540, 19.0),
+            "Digital Support": make_lob(n_weeks, 13, 210_000, 0.77, 370, 29.0),
+        }
+        # demo: CS hiring pipeline starts EMPTY so attrition erosion is not
+        # silently backfilled — the Hiring Advisor recommends the fix live.
+        _S().lobs["Customer Support"]["nh"] = (
+            _S().lobs["Customer Support"]["nh"].iloc[0:0])
+        # One org-wide member base shared by every LOB (only CPM differs).
+        _S().members_start = 380_000.0
+        _S().members_end = 387_600.0
+
+
+# ----------------------------------------------------------------------
+# Grid and assumption EDIT RULES — shared by both front ends (2026-11-25).
+#
+# Which columns carry forward, which are read-only, what a cell may hold and
+# what each assumption's range is used to live only in the Streamlit page's
+# widget arguments. The desktop editor needs the same answers, and two copies
+# would drift — so they are stated once here. The Streamlit page passes the
+# fill lists straight to `forward_fill_step`; `mentor_capacity_check` and
+# `desktop_edit_check` both assert against THESE.
+# ----------------------------------------------------------------------
+# Step change vs bounded event: an assumption held until
+# revised FILLS forward; a per-week fact does not. Seasonality, Transfers,
+# Mentors, NH Lab HC and PT Hires are deliberately absent.
+DEMAND_FILL_COLS = ("CPM", "AHT (sec)", "Shrinkage %")
+ROSTER_FILL_COLS = ("LOA", "Supervisors", "Leads/Project")
+GRID_FILL_COLS = {"demand": DEMAND_FILL_COLS, "roster": ROSTER_FILL_COLS, "nh": ()}
+
+# Never typed into: Week is the row's identity; Members is the org-wide (or
+# own-base) spread written by apply_global_members.
+GRID_READONLY_COLS = {"demand": ("Week", "Members"), "roster": ("Week",), "nh": ()}
+
+# (min, max) a cell may hold; None = unbounded. Same bounds the Streamlit
+# column configs enforce.
+GRID_LIMITS = {
+    "demand": {"Seasonality": (0.0, None), "Members (actual)": (0.0, None),
+               "Shrinkage %": (0.0, 99.0)},
+    "roster": {},
+    "nh": {"Class Size": (0.0, None), "Training Wks": (0.0, None),
+           "Coaching Wks": (0.0, None), "Training Attr %": (0.0, 100.0),
+           "Coaching Attr %": (0.0, 100.0), "Actual Grads": (0.0, None)},
+}
+
+_BLANK_CELLS = frozenset({"", "—", "-", "nan", "none", "null"})
+
+
+def forward_fill_cells(edited: pd.DataFrame, col: str, rows) -> bool:
+    """Carry the value of each EXPLICITLY edited row forward to every later
+    week, until the next edited row. Like `forward_fill_step`, but told which
+    cells were edited instead of inferring it from what changed — a pasted
+    column can repeat a week's old value, and inferring would then let the
+    week above overwrite it. For a single changed cell the two agree."""
+    rows = sorted({int(r) for r in rows if 0 <= int(r) < len(edited)})
+    if col not in edited.columns or not rows:
+        return False
+    vals = pd.to_numeric(edited[col], errors="coerce").to_numpy(dtype=float).copy()
+    before = vals.copy()
+    for r in rows:                       # later edits win the tail they overlap
+        vals[r:] = before[r]             # (from the ORIGINAL: an earlier fill
+                                         #  has already overwritten vals[r])
+    edited[col] = vals
+    return not np.array_equal(np.nan_to_num(before, nan=-1e300),
+                              np.nan_to_num(vals, nan=-1e300))
+
+
+def parse_grid_value(kind: str, col: str, value, weeks=None):
+    """(ok, parsed, why) for one typed or pasted cell. Numbers accept
+    thousands separators and a trailing %; a blank clears the cell (NaN)."""
+    if col in GRID_READONLY_COLS.get(kind, ()):
+        return False, None, "read-only column"
+    blank = value is None or (isinstance(value, float) and np.isnan(value)) or (
+        isinstance(value, str) and value.strip().lower() in _BLANK_CELLS)
+    if col in TEXT_GRID_COLS:
+        if blank:
+            return True, None, ""
+        text = str(value).strip()
+        if weeks is not None and text not in weeks:
+            return False, None, "not a week in this plan"
+        return True, text, ""
+    if blank:
+        return True, np.nan, ""
+    try:
+        num = float(str(value).strip().replace(",", "").rstrip("%")) \
+            if isinstance(value, str) else float(value)
+    except (TypeError, ValueError):
+        return False, None, "not a number"
+    if not np.isfinite(num):
+        return False, None, "not a number"
+    lo, hi = GRID_LIMITS.get(kind, {}).get(col, (None, None))
+    if lo is not None and num < lo:
+        return False, None, f"below {lo:g}"
+    if hi is not None and num > hi:
+        return False, None, f"above {hi:g}"
+    return True, num, ""
+
+
+def apply_grid_edits(lob: dict, kind: str, changes, *, explicit: bool = False) -> dict:
+    """Apply typed/pasted cells to one of a LOB's grids — the desktop editor's
+    equivalent of what the Streamlit page does after `stable_editor` returns:
+    validate, carry step-change columns forward, mirror org-wide actual
+    membership, store.
+
+    `changes` = [(row, column name, value)]. `explicit=True` (a paste) treats
+    every listed cell as deliberately set, changed or not. Rows past the end
+    of the new-hire grid are appended. Returns
+    {"changed": bool, "applied": n, "rejected": [(row, col, value, why)]}.
+    Mutates `lob[kind]` only when something changed."""
+    prev = lob[kind]
+    edited = _float_cols(prev.reset_index(drop=True).copy(), TEXT_GRID_COLS)
+    weeks = lob["demand"]["Week"].astype(str).tolist() if kind == "nh" else None
+    rejected, applied, touched = [], 0, {}
+    for row, col, value in changes:
+        row = int(row)
+        if col not in edited.columns or row < 0 or (kind != "nh" and row >= len(edited)):
+            rejected.append((row, col, value, "outside the grid"))
+            continue
+        ok, parsed, why = parse_grid_value(kind, col, value, weeks)
+        if not ok:
+            if why != "read-only column":       # pasting across Week is not an error
+                rejected.append((row, col, value, why))
+            continue
+        while row >= len(edited):               # nh only: a new class row
+            edited.loc[len(edited)] = [None if c in TEXT_GRID_COLS else np.nan
+                                       for c in edited.columns]
+        old = edited.at[row, col]
+        same = (old == parsed) or (pd.isna(old) and (parsed is None or (
+            isinstance(parsed, float) and np.isnan(parsed))))
+        if same and not explicit:
+            continue
+        if col in TEXT_GRID_COLS:
+            edited[col] = edited[col].astype(object)
+        edited.at[row, col] = parsed
+        applied += 1
+        touched.setdefault(col, []).append(row)
+    if not applied:
+        return {"changed": False, "applied": 0, "rejected": rejected}
+    for col in GRID_FILL_COLS.get(kind, ()):
+        if col in touched:
+            forward_fill_cells(edited, col, touched[col])
+    edited = _float_cols(edited, TEXT_GRID_COLS).reset_index(drop=True)
+    for col in touched:                         # text columns keep their dtype
+        if col in TEXT_GRID_COLS:
+            try:
+                edited[col] = edited[col].astype(prev[col].dtype)
+            except (TypeError, ValueError):
+                pass
+    # An own-base LOB's actual-membership entries are its own history.
+    if kind == "demand" and not _lob_owns_members(lob.get("assumptions")):
+        capture_members_actual(edited)
+    lob[kind] = edited
+    return {"changed": True, "applied": applied, "rejected": rejected}
+
+
+def delete_class_rows(lob: dict, rows) -> bool:
+    """Remove new-hire class rows (by position). True when any were removed."""
+    nh = lob["nh"].reset_index(drop=True)
+    keep = [i for i in range(len(nh)) if i not in {int(r) for r in rows}]
+    if len(keep) == len(nh):
+        return False
+    lob["nh"] = nh.iloc[keep].reset_index(drop=True)
+    return True
+
+
+# One row per assumption the planner sets, in the order the Streamlit popover
+# shows them, with the SAME label and range. `when` = (other key, op, value):
+# the input only shows when that holds (its stored value is kept either way).
+_REQ_BASIS_CHOICES = (("workload", "Workload (volume × AHT ÷ occupancy)"),
+                      ("erlang", "Erlang C (service-level staffing)"))
+ASSUMPTION_FIELDS = (
+    dict(key="starting_hc", label="Starting HC — full-time", kind="float", min=0.0, max=2000.0, step=1.0, default=0.0),
+    dict(key="starting_hc_pt", label="Starting HC — part-time", kind="float", min=0.0, max=2000.0, step=1.0, default=0.0),
+    dict(key="annual_attrition_pct", label="Annual attrition %", kind="float", min=0.0, max=100.0, step=0.5, default=0.0),
+    dict(key="annual_attrition_pct_pt", label="Annual attrition % — part-time", kind="float", min=0.0, max=100.0, step=0.5, default=0.0),
+    dict(key="req_basis", label="Required FTE basis", kind="choice", choices=_REQ_BASIS_CHOICES, default="workload"),
+    dict(key="sl_target_pct", label="SL target %", kind="float", min=50.0, max=100.0, step=1.0, default=80.0, when=("req_basis", "==", "erlang")),
+    dict(key="sl_threshold_sec", label="SL threshold (sec)", kind="float", min=5.0, max=600.0, step=5.0, default=40.0, when=("req_basis", "==", "erlang")),
+    dict(key="open_hrs_week", label="Open hours / week", kind="float", min=1.0, max=168.0, step=1.0, default=60.0),
+    dict(key="occupancy_pct", label="Target occupancy %", kind="float", min=50.0, max=100.0, step=0.5, default=85.0),
+    dict(key="paid_hours_per_week", label="Paid hrs / FTE / week", kind="float", min=20.0, max=60.0, step=0.5, default=40.0),
+    dict(key="workload_margin_pct", label="Workload margin %", kind="float", min=0.0, max=30.0, step=0.5, default=5.0),
+    dict(key="lab_productivity_pct", label="Coaching-lab productivity %", kind="float", min=0.0, max=100.0, step=5.0, default=50.0),
+    dict(key="pt_hours_per_week", label="Part-time hours/week", kind="float", min=0.0, max=80.0, step=0.5, default=40.0),
+    dict(key="members_own", label="Own membership base", kind="bool", default=False),
+    dict(key="members_start_own", label="Members — start (own base)", kind="float", min=0.0, max=50_000_000.0, step=100.0, default=0.0, when=("members_own", "==", True)),
+    dict(key="members_end_own", label="Members — year-end forecast (own base)", kind="float", min=0.0, max=50_000_000.0, step=100.0, default=0.0, when=("members_own", "==", True)),
+    dict(key="ramp_weeks", label="NH ramp — weeks to full productivity", kind="int", min=0, max=26, step=1, default=0),
+    dict(key="ramp_start_pct", label="NH ramp — starting productivity %", kind="float", min=10.0, max=100.0, step=5.0, default=60.0, when=("ramp_weeks", ">", 0)),
+    dict(key="transfer_ramp_weeks", label="Transfer ramp — weeks (interims in)", kind="int", min=0, max=12, step=1, default=2),
+    dict(key="transfer_ramp_start_pct", label="Transfer ramp — starting productivity %", kind="float", min=10.0, max=100.0, step=5.0, default=75.0, when=("transfer_ramp_weeks", ">", 0)),
+    dict(key="class_gap_weeks", label="Hiring cadence — min weeks between class starts", kind="int", min=0, max=13, step=1, default=4),
+    dict(key="one_class_at_a_time", label="Only one class in the pipeline at a time", kind="bool", default=False),
+    dict(key="class_min_size", label="Hiring cadence — min class size (seats)", kind="int", min=1, max=50, step=1, default=1),
+    dict(key="class_max_size", label="Hiring cadence — max class size (seats)", kind="int", min=1, max=100, step=1, default=12),
+)
+# Plan-level (one value for the whole plan, not per LOB).
+PLAN_FIELDS = (
+    dict(key="members_start", label="Members — start (actual)", kind="float", min=0.0, max=50_000_000.0, step=1000.0, default=0.0),
+    dict(key="members_end", label="Members — year-end (forecast)", kind="float", min=0.0, max=50_000_000.0, step=1000.0, default=0.0),
+)
+
+
+def assumption_field(key: str) -> dict | None:
+    return next((f for f in ASSUMPTION_FIELDS + PLAN_FIELDS if f["key"] == key), None)
+
+
+def field_visible(field: dict, values: dict) -> bool:
+    cond = field.get("when")
+    if not cond:
+        return True
+    other, op, want = cond
+    have = values.get(other, (assumption_field(other) or {}).get("default"))
+    if op == ">":
+        return float(have or 0) > want
+    return (bool(have) if isinstance(want, bool) else have) == want
+
+
+def coerce_assumption(field: dict, value):
+    """The value as the plan stores it: typed, and clamped to the field's
+    range (what a number input does with an out-of-range entry)."""
+    kind = field["kind"]
+    if kind == "bool":
+        return bool(value)
+    if kind == "choice":
+        keys = [k for k, _ in field["choices"]]
+        return value if value in keys else field["default"]
+    num = float(value)
+    num = min(max(num, field["min"]), field["max"])
+    return int(round(num)) if kind == "int" else float(num)
+
+
+# ----------------------------------------------------------------------
+# Collaboration ACTIONS — shared by both front ends (2026-12-01).
+#
+# Taking control, publishing, releasing, restoring and every action that
+# REPLACES the working plan used to be written inside the Streamlit sidebar,
+# between its buttons. The desktop app needs exactly the same decisions — the
+# same gates, the same "save unpublished work first" rule, the same wording —
+# so they live here and each front end only supplies the button and shows the
+# message. None of these may be re-implemented in a front end.
+# ----------------------------------------------------------------------
+def replace_plan(kind: str, **kw) -> str | None:
+    """REPLACE the working plan: rescue unpublished edits first (refuse if
+    that fails), then act. `kind` = reload | exit_sandbox | open_version |
+    load_whatif | restore | resume. Returns a message to show the planner
+    when the action was refused or only partly done, else None.
+
+    Streamlit calls this from `_run_staged_replace` at the BOTTOM of its run
+    (see `_stage_replace` for why); the desktop app calls it directly, since
+    its edits land the moment they are typed."""
+    reason = kw.get("reason", kind)
+    year = _plan_year()
+    if kind == "restore" and not collab.holds_lock(
+            _scen(), year, _S().user, _S().get(f"lock_token_{year}")):
+        return "You no longer hold edit control — nothing was restored."
+    full = None
+    if kind in ("open_version", "load_whatif"):
+        full = collab.load_snapshot(_scen(), kw["file"])
+        if full is None:
+            return ("That version could not be read." if kind == "open_version"
+                    else "That what-if could not be read.")
+    if not _rescue_unsaved(reason):
+        return _RESCUE_FAILED
+    msg = None
+    if kind == "reload":
+        _load_active_into_session()
+    elif kind == "exit_sandbox":
+        _S().sandbox = False
+        if not _load_active_into_session():
+            if collab.read_active(_scen(), _plan_year()):
+                # Published, but unreadable right now (a share hiccup). Leaving
+                # Sandbox anyway would make its private frames look like the
+                # team plan — one Take control + Publish from overwriting it
+                # (auditor 2026-10-28). Stay put; the edits are already rescued.
+                _S().sandbox = True
+                msg = ("The team plan could not be read just now, so you are still "
+                       "in Sandbox and nothing was lost — try again "
+                       "in a moment.")
+            else:
+                _S().loaded_version = None
+    elif kind in ("open_version", "load_whatif"):
+        _S().sandbox = True
+        _apply_payload(full)
+        _set_safe(full)
+        if kind == "open_version":
+            _S().loaded_version = None
+    elif kind == "restore":
+        meta, _ = collab.publish(_scen(), kw["payload"], kw["name"], _S().user,
+                                 _S().get("loaded_version"), note=kw["note"])
+        _apply_payload(meta)
+        _set_safe(meta)
+        _S().loaded_version = meta["version"]
+    elif kind == "resume":
+        d = kw["draft"]
+        _apply_payload(d["payload"])               # a draft is NOT safe
+        _S().sandbox = bool(d.get("sandbox"))
+        _S().loaded_version = d.get("base_version")
+        _S()["_draft_pending"] = None
+        # The offer is answered — drop the parked copy, or every future
+        # boot re-offers work the planner already took back.
+        _resume_path().unlink(missing_ok=True)
+        _S().pop("_draft_blob", None)   # force a fresh autosave
+    return msg
+
+
+def take_control_clash(year: int) -> tuple[dict | None, int]:
+    """(the active version's metadata, how many fields this session differs
+    from it in) — non-zero only when taking control WOULD replace unsaved
+    work: a newer version exists and the session differs from it. Computed
+    on demand, never per keystroke (`diff_payloads` is not free)."""
+    lv = _S().get("loaded_version")
+    act = collab.read_active(_scen(), year)
+    clash = 0
+    if act and lv is not None and act.get("version") != lv and not _S().get("sandbox"):
+        try:
+            snap = _cached_snapshot(str(_scen()), act["file"])
+            if snap:
+                clash = len(diff_payloads(snap, _serialize_lobs()))
+        except Exception:                   # noqa: BLE001 — a warning, never a blocker
+            clash = 0
+    return act, clash
+
+
+def take_control(year: int) -> None:
+    """Acquire (or take over) edit control of `year` for this session."""
+    user = _S().user
+    ok, info = collab.acquire_lock(_scen(), year, user, force=True)
+    _S()[f"lock_token_{year}"] = (info or {}).get("token")
+    # Re-seed from the shared truth ONLY when it actually moved under us
+    # (a colleague published while we were viewing). Reloading the version
+    # we are already on is not the no-op it looks like: _apply_payload
+    # overwrites every frame, so it silently discarded work held in the
+    # session — the other half of the vanishing-new-hires report
+    # (2026-07-31). Same-version case: keep what we have.
+    act = collab.read_active(_scen(), year)
+    if act and act.get("version") != _S().get("loaded_version"):
+        # A colleague published while we were away, so their version wins —
+        # otherwise we would republish over their work. But the session may
+        # hold UNPUBLISHED edits (resumed from a draft, say), and replacing
+        # every frame destroys them: the draft file is rewritten on the next
+        # autosave, so they are gone from disk too. Park them as a personal
+        # what-if FIRST. It costs one small file in the rare case and keeps
+        # the app's promise that nothing is ever silently lost.
+        try:
+            collab.save_personal(_scen(), _serialize_lobs(),
+                                 f"before taking control of {year}", user)
+            _S()["_rescued_whatif"] = f"before taking control of {year}"
+        except OSError:
+            pass
+        _load_active_into_session()
+    _S()[f"was_editor_{year}"] = True
+
+
+def release_control(year: int) -> None:
+    """Give up edit control of `year` (only this session's own lock)."""
+    collab.release_lock(_scen(), year, _S().user, _S().get(f"lock_token_{year}"))
+    _S().pop(f"lock_token_{year}", None)
+    _S()[f"was_editor_{year}"] = False
+
+
+def publish_working_plan(name: str, note: str, release: bool = False
+                         ) -> tuple[dict | None, str | None]:
+    """Publish the working plan as the year's next version. Returns
+    (version metadata, None) or (None, why it was refused)."""
+    pl = _serialize_lobs()
+    year, user = _plan_year(), _S().user
+    wrong = _payload_year_mismatch(pl)
+    if not (note or "").strip():
+        return None, ("Add a one-line note on what changed — it is the "
+                      "'why' column of the Change log, and nothing else "
+                      "can supply it.")
+    if wrong is not None:
+        # Closes the creation end of the mislabel bug class for good: a
+        # payload like this is how "2026 recommendations inside the 2027
+        # plan" happened (2026-08-25).
+        return None, (f"Refusing to publish: this plan says "
+                      f"{year} but its weeks are dated for "
+                      f"{wrong}. That happens when a session was "
+                      f"moved to a year without its frames — re-roll "
+                      f"the year (or reload it) and try again.")
+    if not collab.holds_lock(_scen(), year, user, _S().get(f"lock_token_{year}")):
+        return None, "You no longer hold edit control — can't publish."
+    meta, _ = collab.publish(_scen(), pl, name, user, _S().get("loaded_version"), note)
+    _S().loaded_version = meta["version"]
+    _set_safe(pl)                   # what was published, exactly
+    if release:
+        release_control(year)
+    return meta, None
+
+
+def save_whatif(name: str) -> str:
+    """Save the working plan as a personal what-if; returns its file name."""
+    sv = _serialize_lobs()
+    _, fname = collab.save_personal(_scen(), sv, name, _S().user)
+    _set_safe(sv)
+    return fname
+
+
+def restore_request(snapshot_file: str) -> tuple[dict | None, str | None]:
+    """What `replace_plan("restore", **kw)` needs to republish a version as
+    the newest one — or (None, why) when it must not be restored."""
+    j = collab.load_snapshot(_scen(), snapshot_file)
+    if j is None:
+        return None, "That version could not be read."
+    payload = {k: j[k] for k in PLAN_PAYLOAD_KEYS if k in j}
+    payload["plan_year"] = j.get("plan_year", DEFAULT_PLAN_YEAR)
+    if payload.get("members_actual") is None:
+        # Deep copy: _payload_lobs migrates assumptions IN PLACE, and the
+        # restored payload must republish the version as it was.
+        heal = _members_actual_from_lobs(
+            _payload_lobs(json.loads(json.dumps(payload, default=str))))
+        if heal is not None:
+            payload["members_actual"] = [
+                None if not np.isfinite(v) else float(v) for v in heal]
+    wrong = _payload_year_mismatch(payload)
+    if wrong is not None:
+        # Same gate as Publish: restoring would republish another
+        # year's numbers under this year's name (2026-08-25).
+        return None, (f"v{j['version']} says {payload['plan_year']} but "
+                      f"its weeks are dated for {wrong} — restoring "
+                      f"it would republish the wrong year's numbers. "
+                      f"Open it in Sandbox to inspect instead.")
+    return dict(payload=payload, name=j.get("name", "restored"),
+                note=f"restored from v{j['version']}",
+                reason=f"restoring v{j['version']}"), None
+
+
+def discard_draft_offer() -> None:
+    """The planner declined the offered draft: delete the file the offer was
+    READ from (which may be the pre-per-year name — deleting `_draft_path()`
+    would leave the legacy draft to be offered again on every boot)."""
+    offered = _S().get("_draft_pending") or {}
+    dp = Path(_S().get("_draft_file") or _draft_path())
+    collab.async_cancel(dp)  # a queued write must not resurrect it
+    dp.unlink(missing_ok=True)
+    # The offer is a parked COPY: the live draft it was copied from still holds
+    # the same work. Streamlit's next autosave overwrites it, which hid this —
+    # but a read-only desktop window writes nothing, so the "discarded" work
+    # was offered again on every start. Remove it too, when it IS that work.
+    for other in (_draft_path(), _scen() / "drafts" / f"{_S().user}.json"):
+        if other == dp or not other.exists():
+            continue
+        if other.name == f"{_S().user}.json" and _plan_year() != DEFAULT_PLAN_YEAR:
+            continue
+        cur = _read_draft(other)
+        if cur is not None and json.dumps(cur.get("payload"), sort_keys=True, default=str) == \
+                json.dumps(offered.get("payload"), sort_keys=True, default=str):
+            collab.async_cancel(other)
+            other.unlink(missing_ok=True)
+    _S()["_draft_pending"] = None

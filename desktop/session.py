@@ -1,0 +1,426 @@
+"""One planner's working session, without any widgets.
+
+This is the desktop counterpart of the Streamlit script's top-to-bottom run:
+it owns the state object the engine reads and writes, and exposes the few
+operations the window needs. Every number comes from `engine`; every file
+from `collab`. Nothing here may compute a plan figure itself.
+"""
+from __future__ import annotations
+
+import copy
+
+import collab
+import engine
+
+UNDO_DEPTH = 200
+
+
+class PlanState(dict):
+    """The engine's session state: a mapping that also allows attribute access
+    (the contract Streamlit's session_state has, see engine.bind)."""
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def __setattr__(self, name, value):
+        self[name] = value
+
+    def __delattr__(self, name):
+        try:
+            del self[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+CONSOLIDATED = "— Consolidated (all LOBs) —"
+
+
+class Session:
+    def __init__(self):
+        self.state = PlanState()
+        self.plans: dict = {}
+        self._undo: list[dict] = []
+        self._redo: list[dict] = []
+        # live=True: the engine uses the team's configured closures, exactly
+        # as it does inside a Streamlit session. scen=None: collab.TEAM_DIR /
+        # "scenarios", the same folder the Streamlit app resolves.
+        engine.bind(state=lambda: self.state, live=lambda: True)
+
+    # ---- lifecycle -------------------------------------------------------------
+    def boot(self) -> None:
+        """Mirror of the Streamlit boot: adopt the shared active plan if one
+        exists, else a fresh scaffold."""
+        self.begin_tick()
+        s = self.state
+        s.user = collab.who()
+        s.sandbox = False
+        s["_app_name"] = "desktop"
+        if not engine._load_active_into_session():
+            engine.init_state(engine.WEEKS_PER_YEAR)
+            s.loaded_version = None
+        # Same as the Streamlit boot: a draft that differs from the plan is
+        # parked and OFFERED (never applied on its own); one that matches is
+        # cleaned up.
+        engine._startup_draft_check()
+        self.recompute()
+        self.autosave()
+
+    def begin_tick(self) -> None:
+        """Start of a refresh: drop the per-run memos so pointers and the lock
+        are read fresh (a colleague's publish becomes visible)."""
+        collab.new_run()
+        engine.new_run()
+
+    def load_feeds(self) -> None:
+        """Load the remembered ACD export (slow on the share — the window
+        calls this on a worker thread). Never raises: the engine records any
+        failure in `_feed_errors`."""
+        engine.autoload_feeds()
+
+    def recompute(self) -> None:
+        engine.apply_global_members()
+        engine.refresh_acd_rollup()
+        self.plans = {name: engine.compute_plan(d)
+                      for name, d in self.state.lobs.items()}
+
+    # ---- what the window shows ---------------------------------------------------
+    @property
+    def year(self) -> int:
+        return engine._plan_year()
+
+    def years(self) -> list[int]:
+        return engine._available_years()
+
+    def lob_names(self) -> list[str]:
+        return list(self.state.lobs)
+
+    def switch_year(self, year: int) -> None:
+        """Move to another plan year. Nothing is at risk: drafts are per year,
+        so the year being left keeps its own (flushed here first)."""
+        self.autosave()
+        collab.async_flush()
+        self.begin_tick()
+        engine._switch_year_plan(int(year))
+        self.clear_history()
+        self.recompute()
+        self.autosave()
+
+    def reload_active(self) -> bool:
+        """Load the published plan WITHOUT rescuing anything — for a session
+        known to be clean. Buttons use `replace("reload")`."""
+        self.begin_tick()
+        ok = engine._load_active_into_session()
+        self.clear_history()
+        self.recompute()
+        return ok
+
+    # ---- the team plan: control, publish, versions, what-ifs, drafts ---------------
+    # Every decision is the engine's (shared with Streamlit); this layer adds
+    # the recompute, the undo reset and the draft save around each one.
+    def dirty(self) -> bool:
+        """Does the session hold work that is stored nowhere safe?"""
+        base = self.state.get("_safe_payload")
+        if base is None:
+            return not self.state.get("_capture_safe")
+        try:
+            return bool(engine.diff_payloads(base, engine._serialize_lobs()))
+        except Exception:                   # noqa: BLE001 — can't tell: assume yes
+            return True
+
+    def autosave(self) -> None:
+        """Keep the per-user draft current. A CLEAN read-only session writes
+        nothing (it would overwrite the draft of this person's editing
+        session in the other app); an editing or dirty one always does."""
+        engine._autosave_draft(write=self.editable() or self.dirty())
+
+    def replace(self, kind: str, **kw) -> str | None:
+        """Replace the working plan (reload, leave sandbox, open a version,
+        load a what-if, restore, resume a draft). Unpublished edits are saved
+        as a what-if first; returns a message when refused."""
+        self.begin_tick()
+        msg = engine.replace_plan(kind, **kw)
+        if msg is None:                     # a REFUSED action replaced nothing:
+            self.clear_history()            # the undo steps still apply
+        self.recompute()
+        self.autosave()
+        return msg
+
+    def rescued_notice(self) -> str | None:
+        """Where unpublished edits went, once, after an action set them aside."""
+        name = self.state.pop("_rescued_whatif", None)
+        return (f"Your unpublished changes were saved as the what-if “{name}” "
+                "(Team plan → My what-ifs) — load it in a Sandbox to copy "
+                "anything across.") if name else None
+
+    def take_control_clash(self) -> tuple[dict | None, int]:
+        return engine.take_control_clash(self.year)
+
+    def take_control(self) -> None:
+        self.begin_tick()
+        version_before = self.state.get("loaded_version")
+        engine.take_control(self.year)
+        if self.state.get("loaded_version") != version_before:
+            self.clear_history()            # a colleague's version was loaded
+        self.recompute()
+        self.autosave()
+
+    def release_control(self) -> None:
+        self.autosave()
+        collab.async_flush()
+        engine.release_control(self.year)
+        self.begin_tick()
+
+    def publish(self, name: str, note: str, release: bool = False):
+        self.begin_tick()
+        meta, err = engine.publish_working_plan(name, note, release)
+        self.begin_tick()
+        if meta is not None:
+            self.autosave()                 # the draft now matches what is published
+        return meta, err
+
+    def save_whatif(self, name: str) -> str:
+        return engine.save_whatif(name)
+
+    def restore(self, snapshot_file: str) -> str | None:
+        kw, err = engine.restore_request(snapshot_file)
+        return err if err else self.replace("restore", **kw)
+
+    def versions(self, limit: int = 15) -> list[dict]:
+        return collab.changelog(engine._scen(), self.year)[:limit]
+
+    def whatifs(self) -> list[dict]:
+        return collab.personal_snapshots(engine._scen(), self.state.user)
+
+    def pending_draft(self) -> dict | None:
+        return self.state.get("_draft_pending")
+
+    def resume_draft(self) -> str | None:
+        d = self.pending_draft()
+        return self.replace("resume", draft=d, reason="resuming an unpublished draft") \
+            if d else None
+
+    def discard_draft(self) -> None:
+        engine.discard_draft_offer()
+
+    def heartbeat(self) -> str | None:
+        """Called on the refresh timer. Keeps our lock alive, and returns the
+        name of whoever now holds the year if this session WAS editing and no
+        longer is (a takeover) — the window then says so. Edits stay in
+        memory; they are not thrown away."""
+        self.begin_tick()
+        s, year = self.state, self.year
+        key = f"was_editor_{year}"
+        lock = collab.read_lock(engine._scen(), year)
+        mine = collab.owns_lock(lock, s.user, s.get(f"lock_token_{year}"))
+        if mine and collab.heartbeat(engine._scen(), year, s.user, s.get(f"lock_token_{year}")):
+            s[key] = True
+            return None
+        if s.get(key) and not s.get("sandbox"):
+            s[key] = False
+            return str((lock or {}).get("user") or "—")
+        return None
+
+    def shutdown(self) -> None:
+        """The window is closing: get the draft onto the share, then let go of
+        edit control so colleagues are not left waiting for the lock to age
+        out. Unpublished work is in the draft and is offered next time."""
+        try:
+            self.autosave()
+            collab.async_flush(10)
+        except Exception:                   # noqa: BLE001 — never block closing
+            pass
+        # Every year this session holds, not just the one on screen. Read the
+        # lock FRESH first: collab may serve a lock read from its few-second
+        # cache, and a colleague's takeover in those seconds would otherwise
+        # look like "still mine" — and releasing would delete THEIR lock.
+        s, scen = self.state, engine._scen()
+        for key in [k for k in list(s) if str(k).startswith("lock_token_")]:
+            try:
+                year = int(str(key).rsplit("_", 1)[1])
+                collab._invalidate(collab._live_lock_path(scen, year))
+                if collab.owns_lock(collab.read_lock(scen, year), s.user, s.get(key)):
+                    engine.release_control(year)
+            except Exception:               # noqa: BLE001
+                pass
+
+    def plan_frame(self, lob: str | None):
+        """The plan as the Capacity Plan page shows it: one LOB (with its
+        actual rows when the feed overlaps), or the consolidated totals."""
+        if lob is None or lob == CONSOLIDATED:
+            return engine.consolidated_plan(self.state.lobs)
+        return engine.plan_with_demand_benchmarks(self.plans[lob], lob)
+
+    def headline(self, lob: str | None) -> dict:
+        p = (engine.consolidated_plan(self.state.lobs)
+             if lob is None or lob == CONSOLIDATED else self.plans[lob])
+        net = p["Net FTE"]
+        return {"avg_required": float(p["Required FTE"].mean()),
+                "avg_staffed": float(p["Staffed FTE"].mean()),
+                "worst_net": float(net.min()),
+                "weeks_short": int((net < 0).sum())}
+
+    def team_status(self) -> dict:
+        """Who holds edit control of this year and which version is live —
+        read through collab, so it is the same answer the Streamlit sidebar
+        gives."""
+        s, year, scen = self.state, self.year, engine._scen()
+        act = collab.read_active(scen, year)
+        lock = collab.read_lock(scen, year)
+        token = s.get(f"lock_token_{year}")
+        stale = bool(lock) and collab.lock_is_stale(lock)
+        loaded = s.get("loaded_version")
+        return {
+            "year": year,
+            "user": s.user,
+            "active": act,
+            "loaded_version": loaded,
+            "advanced": bool(act and loaded is not None and act["version"] > loaded),
+            "lock": lock,
+            "lock_stale": stale,
+            "lock_since": collab.lock_local_str(lock, "acquired_at") if lock else "",
+            "lock_idle_min": max(0, int(collab.lock_age_min(lock))) if lock else None,
+            "i_edit": bool(lock) and collab.owns_lock(lock, s.user, token),
+            "mislabeled": s.get("_mislabeled_active"),
+        }
+
+
+    # ---- editing ------------------------------------------------------------------
+    # Every edit goes through the ENGINE's rules (engine.apply_grid_edits,
+    # coerce_assumption) so a cell typed here lands exactly as it would in the
+    # Streamlit grid. This layer adds only: the may-I-edit gate, undo, and the
+    # recompute afterwards.
+    def editable(self) -> bool:
+        """May this session change the plan? In a Sandbox (private), or while
+        holding edit control of the year — the same two cases as Streamlit."""
+        return bool(self.state.get("sandbox")) or self.team_status()["i_edit"]
+
+    def set_sandbox(self, on: bool) -> None:
+        self.state.sandbox = bool(on)
+
+    def _snapshot(self, lob: str | None) -> dict:
+        s = self.state
+        ma = s.get("members_actual")
+        snap = {"lob": lob,
+                "members_start": s.get("members_start"),
+                "members_end": s.get("members_end"),
+                "members_actual": None if ma is None else ma.copy()}
+        if lob is not None:
+            d = s.lobs[lob]
+            snap["frames"] = {k: d[k].copy() for k in ("demand", "roster", "nh")}
+            snap["assumptions"] = copy.deepcopy(d["assumptions"])
+        return snap
+
+    def _restore(self, snap: dict) -> None:
+        s = self.state
+        s.members_start, s.members_end = snap["members_start"], snap["members_end"]
+        s["members_actual"] = snap["members_actual"]
+        if snap["lob"] is not None and snap["lob"] in s.lobs:
+            d = s.lobs[snap["lob"]]
+            for k, frame in snap["frames"].items():
+                d[k] = frame.copy()
+            # In place: the engine and the widgets hold this dict.
+            d["assumptions"].clear()
+            d["assumptions"].update(copy.deepcopy(snap["assumptions"]))
+
+    def _did(self, before: dict, label: str) -> None:
+        before["label"] = label
+        self._undo.append(before)
+        del self._undo[:-UNDO_DEPTH]
+        self._redo.clear()
+        self.recompute()
+        self.autosave()
+
+    def edit_cells(self, lob: str, kind: str, changes, *, explicit: bool = False,
+                   label: str = "edit") -> dict:
+        """Type or paste into one of a LOB's grids. `changes` = [(row, column
+        name, value)]. Returns the engine's report, plus `refused` when the
+        session may not edit."""
+        if not self.editable():
+            return {"changed": False, "applied": 0, "rejected": [], "refused": True}
+        before = self._snapshot(lob)
+        report = engine.apply_grid_edits(self.state.lobs[lob], kind, changes,
+                                         explicit=explicit)
+        if report["changed"]:
+            self._did(before, label)
+        return report
+
+    def delete_classes(self, lob: str, rows) -> bool:
+        if not self.editable():
+            return False
+        before = self._snapshot(lob)
+        if engine.delete_class_rows(self.state.lobs[lob], rows):
+            self._did(before, "delete class")
+            return True
+        return False
+
+    def set_assumption(self, lob: str | None, key: str, value) -> bool:
+        """Set a per-LOB assumption, or a plan-level one (`members_start`,
+        `members_end`) when the key is plan-level. True when it changed."""
+        field = engine.assumption_field(key)
+        if field is None or not self.editable():
+            return False
+        value = engine.coerce_assumption(field, value)
+        plan_level = any(f["key"] == key for f in engine.PLAN_FIELDS)
+        if plan_level:
+            if self.state.get(key) == value:
+                return False
+            before = self._snapshot(None)
+            self.state[key] = value
+        else:
+            a = self.state.lobs[lob]["assumptions"]
+            if key in a and a[key] == value and type(a[key]) is type(value):
+                return False
+            before = self._snapshot(lob)
+            a[key] = value
+        self._did(before, field["label"])
+        return True
+
+    def can_undo(self) -> bool:
+        return bool(self._undo) and self.editable()
+
+    def can_redo(self) -> bool:
+        return bool(self._redo) and self.editable()
+
+    def _swap(self, src: list, dst: list) -> str | None:
+        if not src or not self.editable():
+            return None
+        snap = src.pop()
+        now = self._snapshot(snap["lob"])
+        now["label"] = snap["label"]
+        dst.append(now)
+        self._restore(snap)
+        self.recompute()
+        self.autosave()
+        return snap["label"]
+
+    def undo(self) -> str | None:
+        return self._swap(self._undo, self._redo)
+
+    def redo(self) -> str | None:
+        return self._swap(self._redo, self._undo)
+
+    def clear_history(self) -> None:
+        """A different plan was loaded: the old steps no longer apply."""
+        self._undo.clear()
+        self._redo.clear()
+
+    def class_warnings(self, lob: str) -> list[str]:
+        """What the engine is ignoring or double-counting on the new-hire
+        grid, in the Streamlit page's own words."""
+        d = self.state.lobs[lob]
+        out = []
+        dbl = engine._lab_overlap_weeks(d["roster"], d["nh"], d["demand"]["Week"].tolist())
+        if dbl:
+            out.append("NH Lab HC is still filled after a class graduated — "
+                       + ", ".join(dbl[:4]) + ("; …" if len(dbl) > 4 else "")
+                       + ". Those people are already in Production HC from the "
+                         "graduation week; clear the lab column from then on.")
+        ig = engine._incomplete_classes(d["nh"])
+        if ig:
+            out.append(f"{len(ig)} class row(s) are not in the plan yet — "
+                       + "; ".join(ig[:4]) + ("; …" if len(ig) > 4 else "")
+                       + ". Fill the missing cells and they start counting.")
+        return [w.replace("**", "") for w in out]      # the engine's text is Markdown
