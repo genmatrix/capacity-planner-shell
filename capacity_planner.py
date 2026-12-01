@@ -1434,7 +1434,7 @@ with st.sidebar:
                    f"full {WEEKS_PER_YEAR}-week year.")
 
     _yr = plan_year()
-    st.caption(f"Plan year: **{_yr}** (Monday-anchored weeks from Jan 1)")
+    st.caption(f"Plan year: **{_yr}** (weeks run Monday–Sunday; a week belongs to the year and month its Wednesday is in)")
     with st.expander(f"Roll into {_yr + 1}"):
         st.caption(
             f"Seeds a fresh **{_yr + 1}** working plan from what's on screen: ending "
@@ -1504,11 +1504,10 @@ with st.sidebar:
             if _snap_now is None:
                 _unpub = True
             else:
-                _keys = ("n_weeks", "plan_year", "members_start", "members_end", "lobs")
-                _mine = {k: v for k, v in _serialize_lobs().items() if k in _keys}
-                _ref = {k: _snap_now.get(k) for k in _keys if k in _snap_now}
-                _unpub = (json.dumps(_mine, sort_keys=True, default=str)
-                          != json.dumps(_ref, sort_keys=True, default=str))
+                # Bytes first, then a migration-aware diff: a version saved
+                # by older code (old year boundary, missing keys) never
+                # byte-matches the session loaded from it.
+                _unpub = not engine._draft_is_published(_serialize_lobs(), _snap_now)
         except Exception:      # never let a check block the panel
             _unpub = False
         if _unpub:
@@ -1924,7 +1923,7 @@ def render_attrition_trend(plan: pd.DataFrame, roster: pd.DataFrame, view: str):
         _mm = attrition_by_month(plan, roster, "all")
         if _mm is not None and not _mm.empty:
             st.markdown("**Month over month, to date**")
-            st.caption("Every month of the year. A week counts in the month its Monday "
+            st.caption("Every month of the year. A week counts in the month its Wednesday "
                        "falls in (the Budget page's calendar). Recorded = departures "
                        "(full-time and part-time) + transfers out of this line. "
                        "Modelled is summed over the same weeks you have recorded, so a "
@@ -2017,8 +2016,11 @@ def _month_axis() -> "alt.Axis":
     week of each month, blank otherwise — replaces 26 rotated MM-DD labels."""
     import altair as alt
     return alt.Axis(
-        labelExpr="date(toDate(datum.value)) <= 7"
-                  " ? timeFormat(toDate(datum.value), '%b') : ''",
+        # +2 days = the week's Wednesday, which decides its month. UTC on
+        # both sides: a date-only string parses as UTC midnight, and reading
+        # it back in local time lands on the day before in US time zones.
+        labelExpr="utcdate(toDate(datum.value) + 172800000) <= 7"
+                  " ? utcFormat(toDate(datum.value) + 172800000, '%b') : ''",
         labelAngle=0, title=None, labelOverlap=False, tickSize=2, labelPadding=4)
 
 
@@ -2969,11 +2971,9 @@ def weekly_checklist(plans: dict | None = None):
         lv = st.session_state.get("loaded_version")
         try:
             snap = _cached_snapshot(str(SCENARIO_DIR), act["file"]) or {}
-            keys = ("n_weeks", "plan_year", "members_start", "members_end", "lobs")
-            cur = {k: v for k, v in _serialize_lobs().items() if k in keys}
-            ref = {k: snap.get(k) for k in keys if k in snap}
-            dirty = json.dumps(cur, sort_keys=True, default=str) != \
-                json.dumps(ref, sort_keys=True, default=str)
+            # Same test the draft offer uses: bytes, then a migration-aware
+            # diff, so a version saved by older code is not "unpublished".
+            dirty = not engine._draft_is_published(_serialize_lobs(), snap)
         except Exception:  # noqa: BLE001
             dirty = False
         if dirty:
@@ -3148,7 +3148,7 @@ def render_budget_page():
         f"{yr} and **how many people** it takes to serve them, by month or quarter. "
         "Contacts are summed across the period; FTE is averaged (headcount is a "
         "level, not a flow) with the peak week shown alongside. A week belongs to "
-        "the period containing its Monday.")
+        "the period its Wednesday falls in.")
     page_help("Budget")
 
     c1, c2 = st.columns([1, 2])

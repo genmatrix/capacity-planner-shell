@@ -218,6 +218,154 @@ def _payload_lobs(p: dict) -> dict:
     assumptions}} shape compute_plan takes, applying every legacy-column
     migration. Pure — never touches session state — so read-only consumers
     (scenario compare) share ONE migration path with plan loading."""
+    _migrate_week_anchor(p)
+    return _parse_lobs(p)
+
+
+def _legacy_anchored(p: dict) -> bool:
+    """True for a payload whose weeks start at the OLD week 1 of the year it
+    claims (the week containing Jan 1) in a year where the Wednesday rule
+    starts a week later."""
+    try:
+        y = int(p.get("plan_year", DEFAULT_PLAN_YEAR) or DEFAULT_PLAN_YEAR)
+        old = _legacy_week0(y)
+        if old == week_starts(1, y)[0]:
+            return False
+        first = next(iter((p.get("lobs") or {}).values()), None)
+        if not first:
+            return False
+        j = json.loads(first["demand"])
+        wk0 = str(j["data"][0][j["columns"].index("Week")])[:10]
+        return wk0 == old.isoformat()
+    except Exception:
+        return False
+
+
+# A blank cell MEANS something in these columns (model / forecast applies),
+# so the week a migration adds must be blank there, never 0.
+_BLANK_MEANS_MODEL = ("Members (actual)", "Fcst Override", "Attrition (actual)",
+                      "PT Attrition (actual)")
+# Columns the added week takes from the week before it. The step-change
+# columns by their own rule; Members is re-spread on load anyway; Seasonality
+# because a neutral 1.0 beside a low late-December week would draw a spike.
+_CARRY_INTO_ADDED_WEEK = ("Members", "CPM", "Seasonality", "AHT (sec)",
+                          "Shrinkage %", "LOA", "Supervisors", "Leads/Project")
+
+
+def _shift_grid_one_week(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop a weekly grid's first week and add one after its last."""
+    last = df.iloc[-1]
+    row = {}
+    for c in df.columns:
+        if c == "Week":
+            row[c] = (date.fromisoformat(str(last[c])[:10])
+                      + timedelta(weeks=1)).isoformat()
+        elif c in _CARRY_INTO_ADDED_WEEK:
+            row[c] = last[c]
+        elif c in _BLANK_MEANS_MODEL:
+            row[c] = np.nan
+        else:
+            row[c] = 0.0
+    return pd.concat([df.iloc[1:], pd.DataFrame([row], columns=df.columns)],
+                     ignore_index=True)
+
+
+def _shift_class_row(r: dict, old_week0: str, new_week0: str) -> dict | None:
+    """A class that started in the dropped week, restated from the new week 1
+    with one week of its pipeline already served (None: it graduated in the
+    dropped week, so its people are in the new starting headcount). Same
+    remaining-weeks rule as `straddling_class_rows`; attrition untouched."""
+    if str(r.get("Class Start Week")) != old_week0:
+        return r
+    r = dict(r)
+    r["Class Start Week"] = new_week0
+    tr = pd.to_numeric(r.get("Training Wks"), errors="coerce")
+    co = pd.to_numeric(r.get("Coaching Wks"), errors="coerce")
+    if pd.isna(tr) and pd.isna(co):
+        return r                      # incomplete row: nothing to restate
+    tr = 0 if pd.isna(tr) else int(tr)
+    co = 0 if pd.isna(co) else int(co)
+    rem = tr + co - 1
+    if rem < 0:
+        return None
+    rem_tr = max(0, tr - 1)
+    r["Training Wks"], r["Coaching Wks"] = float(rem_tr), float(rem - rem_tr)
+    # Stage attrition is left EXACTLY as typed: graduates are size ×
+    # (1 − training%) × (1 − coaching%) whatever the week counts are, and the
+    # class size here is still the size it STARTED with — so zeroing a
+    # finished stage (as rollover does for a class whose size it cannot
+    # restate either) would hand back the people training already lost.
+    return r
+
+
+def _migrate_week_anchor(p: dict) -> dict:
+    """Move a plan saved under the old year boundary onto the Wednesday rule,
+    IN PLACE (frames, assumptions and `members_actual`), once.
+
+    Until 2026-12-01 week 1 was the week containing Jan 1. Now a week belongs
+    to the year its Wednesday is in, so for a year whose Jan 1 is Thu–Sun the
+    old first week belongs to the year before and the year gains the week
+    after its old last one (2026: Dec 29 2025 leaves, Dec 28 2026 arrives).
+    User decisions: the old first week is DROPPED, and the added week carries
+    the plan's own held assumptions forward.
+
+    - Starting headcount (FT and PT) becomes the END of the dropped week's
+      walk, so every later week keeps the headcount it had.
+    - A class that started in the dropped week restarts at the new week 1
+      with one pipeline week served; `carried_classes` moves the same way or
+      a later sync would read every carried class as planner-edited.
+    - `members_start` is left as typed: it now describes the new first week,
+      and the derived Members column is re-spread across the new weeks.
+
+    Every reader goes through here (`_payload_lobs`, `_apply_payload`,
+    `diff_payloads`, `_payload_year_mismatch`), so both sides of a change log
+    or budget comparison move together and show no spurious edit. Detection
+    is the frames' own first week, which the rewrite changes — idempotent."""
+    if not isinstance(p, dict) or not _legacy_anchored(p):
+        return p
+    y = int(p.get("plan_year", DEFAULT_PLAN_YEAR) or DEFAULT_PLAN_YEAR)
+    old0, new0 = _legacy_week0(y).isoformat(), week_starts(1, y)[0].isoformat()
+    for name, d in _parse_lobs(p).items():
+        dem, ros, nh, a = d["demand"], d["roster"], d["nh"], d["assumptions"]
+        if len(dem) < 2 or str(dem["Week"].iloc[0])[:10] != old0:
+            continue
+        try:
+            plan = compute_plan(d, closures=({}, (DEFAULT_WEEKDAY_HOURS,
+                                                  DEFAULT_SATURDAY_HOURS)))
+            a["starting_hc"] = float(plan["Prod HC — FT"].iloc[0])
+            a["starting_hc_pt"] = float(plan["Prod HC — PT"].iloc[0])
+        except Exception:
+            pass                      # an uncomputable plan keeps its start
+        rows = [_shift_class_row(r, old0, new0) for r in nh.to_dict("records")]
+        nh = pd.DataFrame([r for r in rows if r is not None], columns=list(nh.columns))
+        if isinstance(a.get("carried_classes"), list):
+            kept = [_shift_class_row(r, old0, new0) for r in a["carried_classes"]
+                    if isinstance(r, dict)]
+            a["carried_classes"] = _stored_rows([r for r in kept if r is not None])
+        raw = p["lobs"][name]
+        dem = _shift_grid_one_week(dem)
+        # Members is DERIVED: the app re-spreads start → year-end across the
+        # plan's weeks on every run. Spread it here by the same rule, or the
+        # loaded session differs from the version it was loaded from in
+        # every week and each start offers "unsaved changes" nobody typed.
+        own = _lob_owns_members(a)
+        ms = a.get("members_start_own") if own else p.get("members_start")
+        me = a.get("members_end_own") if own else p.get("members_end")
+        if ms is not None and me is not None and "Members" in dem.columns:
+            dem["Members"] = np.round(np.linspace(float(ms or 0.0), float(me or 0.0),
+                                                  len(dem)), 0)
+        raw["demand"] = dem.to_json(orient="split")
+        raw["roster"] = _shift_grid_one_week(ros).to_json(orient="split")
+        raw["nh"] = nh.to_json(orient="split")
+        raw["assumptions"] = a
+    ma = p.get("members_actual")
+    if ma:
+        p["members_actual"] = list(ma[1:]) + [None]
+    return p
+
+
+def _parse_lobs(p: dict) -> dict:
+    """The body of `_payload_lobs`: parse + column migrations, no week move."""
     lobs = {}
     for lob, d in p["lobs"].items():
         dem = pd.read_json(StringIO(d["demand"]), orient="split")
@@ -472,6 +620,8 @@ def diff_payloads(old: dict, new: dict) -> list[dict]:
     applied to BOTH before comparing — otherwise every column added since the
     older version would read as a planner edit on the day the code shipped."""
     rows: list[dict] = []
+    _migrate_week_anchor(old)
+    _migrate_week_anchor(new)
     for key, label in (("n_weeks", "Planning horizon (weeks)"),
                        ("plan_year", "Plan year"),
                        ("members_start", "Members — start"),
@@ -612,6 +762,7 @@ def _apply_payload(p: dict):
     # the draft file. Callers loading a stored version call _mark_safe().
     _S()["_safe_payload"] = None
     _S()["_capture_safe"] = False
+    _migrate_week_anchor(p)           # before members_actual is read below
     _S().n_weeks = p["n_weeks"]
     _S().plan_year = int(p.get("plan_year", DEFAULT_PLAN_YEAR))
     _ma = p.get("members_actual")
@@ -748,7 +899,9 @@ def _payload_year_mismatch(p: dict) -> int | None:
     stopped the creation; the files written during that window survive on
     shares, and every loader trusted their label. The frames' own first week
     is the ground truth: every plan this app writes starts at week 1 of its
-    year (the Monday of the week containing Jan 1)."""
+    year (`week_starts`: the first week whose Wednesday is in the year;
+    before 2026-12-01, the week containing Jan 1)."""
+    _migrate_week_anchor(p)   # a correctly labelled old-boundary plan is fine
     try:
         claimed = int(p.get("plan_year", DEFAULT_PLAN_YEAR) or DEFAULT_PLAN_YEAR)
         first = next(iter((p.get("lobs") or {}).values()), None)
@@ -760,12 +913,17 @@ def _payload_year_mismatch(p: dict) -> int | None:
         return None
     if wk0 == week_starts(1, claimed)[0]:
         return None
-    # A week-1 Monday always has Jan 1 within its 7 days, so the year the
-    # frames belong to is the year six days in. A first week that is not any
-    # year's week 1 (hand-edited file) is not this bug class — leave it alone.
-    anchor = (wk0 + timedelta(days=6)).year
-    return anchor if (anchor != claimed
-                      and wk0 == week_starts(1, anchor)[0]) else None
+    # Which year's week 1 is this? Under the Wednesday rule it is the year
+    # its Wednesday is in; under the old rule (frames written before
+    # 2026-12-01 and never migrated BECAUSE their label is wrong) the year six
+    # days in. A first week that is no year's week 1 (hand-edited file) is
+    # not this bug class — leave it alone.
+    for anchor, week0 in (((wk0 + timedelta(days=WEEK_OWNER_WEEKDAY)).year, week_starts),
+                          ((wk0 + timedelta(days=6)).year,
+                           lambda _n, y: [_legacy_week0(y)])):
+        if anchor != claimed and wk0 == week0(1, anchor)[0]:
+            return anchor
+    return None
 
 
 def _read_draft(src: Path) -> dict | None:
@@ -852,11 +1010,35 @@ def plan_year() -> int:
 WEEKS_PER_YEAR = 52  # annual Members×CPM ÷ 52 → weekly volume (fixed, not the horizon)
 
 
+# The weekday that decides which month — and which YEAR — a week belongs to
+# (director's rule, 2026-12-01: "wherever the Wednesday lands"). Weeks are
+# still Monday–Sunday; only their ownership changed. Monday = 0.
+WEEK_OWNER_WEEKDAY = 2
+
+
+def week_owner_date(iso_week) -> date:
+    """The day of a Monday-anchored week that decides its month and year."""
+    d = iso_week if isinstance(iso_week, date) else date.fromisoformat(str(iso_week)[:10])
+    return d + timedelta(days=WEEK_OWNER_WEEKDAY)
+
+
+def _legacy_week0(year: int) -> date:
+    """Week 1 under the rule every plan used before 2026-12-01: the Monday of
+    the week containing Jan 1. Kept only to recognise and migrate those plans."""
+    jan1 = date(int(year), 1, 1)
+    return jan1 - timedelta(days=jan1.weekday())
+
+
 def week_starts(n: int, year: int | None = None):
-    # Anchor to the Monday of the week containing Jan 1 — same rule sources.py
-    # uses to bucket ACD rows, so real weeks line up with plan weeks.
+    # Week 1 is the first Monday-anchored week whose WEDNESDAY is in the year.
+    # The week holding Jan 1 belongs to the new year only when Jan 1 is a
+    # Monday, Tuesday or Wednesday; otherwise its Wednesday is in December and
+    # the year starts the Monday after. Still Mondays, so plan weeks keep
+    # lining up with the way sources.py buckets ACD rows.
     jan1 = date(year if year is not None else plan_year(), 1, 1)
-    anchor = jan1 - timedelta(days=jan1.weekday())
+    wd = jan1.weekday()
+    anchor = (jan1 - timedelta(days=wd) if wd <= WEEK_OWNER_WEEKDAY
+              else jan1 + timedelta(days=7 - wd))
     return [anchor + timedelta(weeks=i) for i in range(n)]
 
 
@@ -1163,9 +1345,10 @@ def forward_fill_step(prev: pd.DataFrame, edited: pd.DataFrame, col: str) -> boo
 
 
 def week_of_month(iso_week: str) -> int:
-    """Which week of the calendar month this Monday-anchored plan week falls in
-    (1–5), by the day-of-month of its Monday. Days 1–7 → week 1, 8–14 → 2, …"""
-    return (date.fromisoformat(iso_week).day - 1) // 7 + 1
+    """Which week of its month this plan week is (1–5), by the day-of-month
+    of its WEDNESDAY — the day that decides which month a week belongs to, so
+    "week 1" is the first week that month owns. Days 1–7 → 1, 8–14 → 2, …"""
+    return (week_owner_date(iso_week).day - 1) // 7 + 1
 
 
 def wom_seasonality(weeks: list[str], uplift: dict[int, float]) -> np.ndarray:
@@ -2360,7 +2543,7 @@ def roll_over_plan(cpm_seed: dict | None = None) -> None:
     ending production HC → starting HC; year-end members → starting members
     (planner enters the new year-end target); last CPM/AHT carry everywhere
     (step-change semantics, same as their forward-fill); the seasonality shape
-    copies positionally (both years are Jan-anchored Monday weeks); the final
+    copies positionally (both years start at their own week 1); the final
     LOA level stays out until edited back down; Transfers and Fcst Override
     reset; NH classes whose grads land beyond this year's horizon re-enter at
     week 1 with their remaining training/coaching weeks (stage attrition kept
@@ -3172,7 +3355,7 @@ def _monthly_rows(weeks: list[str], rec: np.ndarray, mod: np.ndarray, hc: np.nda
                   last: int, xo: np.ndarray | None = None,
                   proj_mod: np.ndarray | None = None,
                   proj_hc: np.ndarray | None = None) -> pd.DataFrame:
-    """Month-over-month to date. A week belongs to the month its MONDAY is in
+    """Month-over-month to date. A week belongs to the month its WEDNESDAY is in
     (`period_key`, the Budget page's calendar — one calendar for contacts and
     attrition). "To date" = through the last recorded week; the modelled
     figure is summed over the SAME weeks, so a month with two of four weeks
@@ -3554,11 +3737,12 @@ def _compact(v: float) -> str:
 
 
 def period_key(iso_week: str, grain: str) -> str:
-    """Which month/quarter a plan week belongs to. Convention: a week belongs to
-    the period containing its MONDAY (plan weeks are Monday-anchored), so a week
-    straddling a month boundary counts once, in the month it started. Stated
-    plainly on the page — leadership will ask."""
-    d = date.fromisoformat(iso_week)
+    """Which month/quarter a plan week belongs to. Convention (director's
+    rule, 2026-12-01): a week belongs to the period its WEDNESDAY is in, so a
+    week straddling a month boundary counts once — the same rule that decides
+    which plan year a week is in (`week_starts`). It was the Monday until
+    then. Stated plainly on the page — leadership will ask."""
+    d = week_owner_date(iso_week)
     if grain == "Quarterly":
         return f"{d.year} Q{(d.month - 1) // 3 + 1}"
     return f"{d.year}-{d.month:02d} {d.strftime('%b')}"
@@ -3978,7 +4162,7 @@ def _prior_year_end_cached(scen_dir: str, fname: str, prior_year: int) -> dict:
     """What a published plan ENDS with, per LOB. Keyed on the version file,
     which is immutable, so this costs one computation per version ever."""
     snap = _cached_snapshot(scen_dir, fname)
-    lobs = _payload_lobs(snap)
+    lobs = _payload_lobs(snap)        # also moves snap's members_actual
     n = int(snap.get("n_weeks", 52) or 52)
     new_week0 = week_starts(n, int(prior_year) + 1)[0].isoformat()
     out = {}
@@ -5108,6 +5292,10 @@ def restore_request(snapshot_file: str) -> tuple[dict | None, str | None]:
         return None, "That version could not be read."
     payload = {k: j[k] for k in PLAN_PAYLOAD_KEYS if k in j}
     payload["plan_year"] = j.get("plan_year", DEFAULT_PLAN_YEAR)
+    # Move an old-boundary version onto the Wednesday calendar ONCE, here,
+    # before the heal below reads it: healing from a migrated copy and then
+    # migrating the payload shifted members_actual twice (auditor 2026-12-01).
+    _migrate_week_anchor(payload)
     if payload.get("members_actual") is None:
         # Deep copy: _payload_lobs migrates assumptions IN PLACE, and the
         # restored payload must republish the version as it was.

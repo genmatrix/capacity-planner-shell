@@ -51,6 +51,7 @@ class WeekAxis(pg.AxisItem):
                 d = date.fromisoformat(w)
             except ValueError:
                 continue
+            d = engine.week_owner_date(d)   # the Wednesday decides the month
             if d.day <= 7:
                 ticks.append((i, d.strftime("%b")))
         self.setTicks([ticks])
