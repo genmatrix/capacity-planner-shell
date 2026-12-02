@@ -1125,6 +1125,14 @@ def render_publish_panel(mode: str):
         st.subheader("Publish")
         default_name = (collab.read_active(SCENARIO_DIR, _plan_year())
                         or {}).get("name", "Current Outlook")
+        # The name and note belong to ONE year's publish. A session holding
+        # two years kept both widgets alive across the switch, so 2027 was
+        # offered (and would have been published) under 2026's plan name.
+        # Dropped BEFORE the widgets instantiate, which Streamlit allows.
+        if st.session_state.get("_pub_form_year") != _plan_year():
+            st.session_state["_pub_form_year"] = _plan_year()
+            st.session_state.pop("pub_name", None)
+            st.session_state.pop("pub_note", None)
         name = st.text_input("Plan name", value=default_name, key="pub_name")
         # REQUIRED (manager ask 2026-08-01). The Change log computes WHAT
         # changed from the snapshots themselves; this line is the only place

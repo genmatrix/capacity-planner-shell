@@ -122,6 +122,7 @@ class TeamPanel(QScrollArea):
         self.versions.currentRowChanged.connect(lambda _r: self._enable())
         self.whatifs.currentRowChanged.connect(lambda _r: self._enable())
         self._mode = "viewer"
+        self._form_year = None
 
     # ---- intents ------------------------------------------------------------------------------
     def _publish(self, release: bool) -> None:
@@ -169,6 +170,13 @@ class TeamPanel(QScrollArea):
         self.release_btn.setVisible(self._mode == "editor")
         self.pub_box.setVisible(self._mode == "editor")
         self.sb_box.setVisible(self._mode == "sandbox")
+        # The name and note belong to ONE year's publish. Kept across a year
+        # switch, 2027 was offered (and would have been published) under
+        # 2026's plan name.
+        if self._form_year != year:
+            self._form_year = year
+            self.pub_name.clear()
+            self.pub_note.clear()
         if self._mode == "editor" and not self.pub_name.text():
             self.pub_name.setText((act or {}).get("name", "Current Outlook"))
 
