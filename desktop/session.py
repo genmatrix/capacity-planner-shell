@@ -274,6 +274,20 @@ class Session:
             return None
         return engine.build_reconciliation(self.plans[lob], self.state.lobs[lob], lob)
 
+    def plan_export(self, lob: str | None):
+        """(file name, frame) for the plan on screen — the engine's shape."""
+        if not self.plans:
+            return None
+        name = CONSOLIDATED if lob is None or lob == CONSOLIDATED else lob
+        return engine.plan_export(self.plan_frame(lob), name, self.year)
+
+    def reconciliation_export(self, lob: str | None):
+        """(file name, frame), or None when there is no reconciliation."""
+        rec = self.reconciliation(lob)
+        if rec is None:
+            return None
+        return engine.reconciliation_export(rec, lob, self.year)
+
     def attrition(self, lob: str | None):
         """(cumulative trend frame, month-by-month frame); either may be None."""
         if lob is None or lob == CONSOLIDATED or lob not in self.plans:

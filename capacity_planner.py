@@ -71,7 +71,8 @@ from engine import (  # noqa: F401 — the planning engine, shared with the desk
     _when, _default_lob, _PLAN_COUNT_ROWS, _PLAN_RULES, _PLAN_PRECISION,
     _PLAN_ROW_FORMULAS, attrition_trend_frame, _line_arrays,
     _attrition_weekly, _monthly_rows, attrition_by_month,
-    attrition_by_month_consolidated, _safe_name, _model_members, _planned_cpm,
+    attrition_by_month_consolidated, _safe_name, plan_export,
+    reconciliation_export, csv_bytes, _model_members, _planned_cpm,
     plan_with_demand_benchmarks, build_reconciliation, _org_actual_aht,
     _org_measured_attrition, _compact, period_key, budget_table,
     BUDGET_DRIFT_COLS, budget_baseline, BUDGET_DRIVER_COLS, _num,
@@ -1940,18 +1941,13 @@ def render_plan_grid(plan: pd.DataFrame, note: str):
     with st.expander("Open as a sortable grid — sort, resize, copy to Excel"):
         st.dataframe(grid.style.apply(shade_net, axis=1).format("{:,.1f}", na_rep="—"),
                      width="stretch")
-        # WEEKS DOWN, metrics across — the orientation a spreadsheet (or an
-        # assistant reading one) can line up against a workbook. The on-screen
-        # table is weeks-across because that reads better; a file that has to
-        # be JOINED wants the week as a key column, one row per week.
-        _flat = plan.copy()
-        _flat.insert(0, "Line of business", st.session_state.get("lob_view", ""))
+        # Shape, rounding and file name are the engine's (plan_export), so
+        # the desktop app writes the identical file.
+        _fname, _flat = plan_export(plan, st.session_state.get("lob_view", ""),
+                                    _plan_year())
         st.download_button(
             "Download this plan as CSV (weeks down — for comparing to a workbook)",
-            _flat.round(3).to_csv(index=False).encode("utf-8"),
-            file_name=f"plan_{_plan_year()}_"
-                      f"{_safe_name(st.session_state.get('lob_view', 'plan'))}.csv",
-            mime="text/csv",
+            csv_bytes(_flat), file_name=_fname, mime="text/csv",
             help="Every computed row for every week: forecast, workload, "
                  "required, the headcount walk, staffed and net. Rounded to 3 "
                  "decimals rather than the 1 shown above, so a comparison is "
@@ -1968,7 +1964,7 @@ def plan_chart_with_benchmarks(plan: pd.DataFrame, lob: str | None):
         _partial_note(lob)
 
 
-def render_reconciliation(df: pd.DataFrame):
+def render_reconciliation(df: pd.DataFrame, lob: str = ""):
     grid = df.copy()
     grid.columns = [str(c)[5:] for c in grid.columns]  # strip the year, show MM-DD
 
@@ -1989,6 +1985,12 @@ def render_reconciliation(df: pd.DataFrame):
     with st.expander("Open as a sortable grid — sort, resize, copy to Excel"):
         st.dataframe(grid.style.apply(shade_var, axis=1).format("{:,.1f}", na_rep="—"),
                      width="stretch")
+        _fname, _flat = reconciliation_export(df, lob, _plan_year())
+        st.download_button(
+            "Download this reconciliation as CSV (weeks down)",
+            csv_bytes(_flat), file_name=_fname, mime="text/csv", key="recon_csv",
+            help="One row per week the actuals cover; a column for each Plan, "
+                 "Actual and Var row. Rounded to 3 decimals.")
 
 
 def _month_axis() -> "alt.Axis":
@@ -3655,7 +3657,7 @@ else:
         with brand.section("recon", "Actuals & variance"):
             recon = build_reconciliation(plan, lob, view)
             if recon is not None:
-                render_reconciliation(recon)
+                render_reconciliation(recon, view)
                 st.caption(
                     "Plan vs. measured actuals, for weeks that overlap loaded ACD "
                     "data. **Variance = Actual − Plan** (red = actual below plan). Shrink % "

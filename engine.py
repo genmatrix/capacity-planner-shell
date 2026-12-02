@@ -3477,6 +3477,38 @@ def _safe_name(x) -> str:
     return re.sub(r"[^A-Za-z0-9_-]+", "-", str(x or "plan")).strip("-") or "plan"
 
 
+# ---- exports: one shape and one file name for both front ends ----------------
+# WEEKS DOWN, metrics across — the orientation a spreadsheet (or an assistant
+# reading one) can line up against a workbook. The on-screen tables are
+# weeks-across because that reads better; a file that has to be JOINED wants
+# the week as a key column, one row per week. Rounded to 3 decimals rather
+# than the 1 shown on screen, so a comparison is not chasing display rounding.
+def plan_export(plan: pd.DataFrame, lob, year) -> tuple[str, pd.DataFrame]:
+    """(file name, frame) for the Capacity Plan export: every computed row
+    for every week, as shown on the page (actual rows included when loaded)."""
+    flat = plan.copy()
+    flat.insert(0, "Line of business", str(lob or ""))
+    return f"plan_{year}_{_safe_name(lob)}.csv", flat.round(3)
+
+
+def reconciliation_export(recon: pd.DataFrame, lob, year) -> tuple[str, pd.DataFrame]:
+    """(file name, frame) for the reconciliation export: one row per week
+    the actuals cover, a column per Plan / Actual / Var row."""
+    flat = recon.T.copy()
+    flat.columns = [str(c) for c in flat.columns]
+    flat.insert(0, "Week", [str(w) for w in recon.columns])
+    flat.insert(0, "Line of business", str(lob or ""))
+    return (f"reconciliation_{year}_{_safe_name(lob)}.csv",
+            flat.reset_index(drop=True).round(3))
+
+
+def csv_bytes(frame: pd.DataFrame) -> bytes:
+    """An export as bytes. UTF-8 WITH a byte-order mark: the row names carry
+    dashes ("Contacts — Plan") and Excel reads a mark-less UTF-8 file as the
+    Windows code page, turning each into three junk characters."""
+    return frame.to_csv(index=False).encode("utf-8-sig")
+
+
 def _model_members(lob: str | None, weeks) -> np.ndarray | None:
     """The membership series the MODEL used, week by week: the org-wide
     forecast spread with `Members (actual)` REPLACING it wherever a real figure

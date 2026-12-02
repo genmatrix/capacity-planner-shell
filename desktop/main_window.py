@@ -12,9 +12,11 @@ LOOKING still writes nothing to the share.
 """
 from __future__ import annotations
 
+import os
+
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
                                QMainWindow, QMessageBox, QPushButton, QSplitter,
                                QTableView, QTabWidget, QVBoxLayout, QWidget)
 
@@ -219,9 +221,23 @@ class MainWindow(QMainWindow):
         cl.setContentsMargins(0, 4, 0, 0)
         cl.addWidget(self.chart, 1)
         cl.addWidget(self.chart_note)
+        self.export_plan_btn = QPushButton("Export CSV…")
+        self.export_plan_btn.setToolTip(
+            "Save this plan as a CSV file: one row per week, a column for every "
+            "computed row, rounded to 3 decimals — for a workbook or another tool.")
+        self.export_plan_btn.clicked.connect(lambda: self.export_plan())
+        table_box = QWidget()
+        tl = QVBoxLayout(table_box)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(4)
+        trow = QHBoxLayout()
+        trow.addStretch(1)
+        trow.addWidget(self.export_plan_btn)
+        tl.addLayout(trow)
+        tl.addWidget(self.table, 1)
         plan_tab = QSplitter(Qt.Vertical)
         plan_tab.addWidget(chart_box)
-        plan_tab.addWidget(self.table)
+        plan_tab.addWidget(table_box)
         plan_tab.setSizes([330, 380])
 
         # ---- reconciliation ----------------------------------------------------------------
@@ -237,7 +253,16 @@ class MainWindow(QMainWindow):
         recon_tab = QWidget()
         rl = QVBoxLayout(recon_tab)
         rl.setContentsMargins(0, 4, 0, 0)
-        rl.addWidget(QLabel("Reconciliation — plan vs. measured actuals", objectName="section"))
+        self.export_recon_btn = QPushButton("Export CSV…")
+        self.export_recon_btn.setToolTip(
+            "Save this reconciliation as a CSV file: one row per week the actuals "
+            "cover, a column for each Plan, Actual and Var row.")
+        self.export_recon_btn.clicked.connect(lambda: self.export_reconciliation())
+        rhead = QHBoxLayout()
+        rhead.addWidget(QLabel("Reconciliation — plan vs. measured actuals",
+                               objectName="section"), 1)
+        rhead.addWidget(self.export_recon_btn)
+        rl.addLayout(rhead)
         rl.addWidget(self.recon_note)
         rl.addWidget(self.recon_view, 1)
 
@@ -641,6 +666,40 @@ class MainWindow(QMainWindow):
             self.say("Attrition assumption set to the measured rate.")
             self.after_edit()
 
+    # ---- exports (shape and file name are the engine's) -----------------------------
+    def _export(self, pair, path: str | None) -> str | None:
+        """Write (file name, frame) as CSV; asks where unless `path` is given.
+        Returns the path written, or None if there was nothing or it was cancelled."""
+        if pair is None:
+            self.say("Nothing to export yet.")
+            return None
+        fname, frame = pair
+        if path is None:
+            start = getattr(self, "_export_dir", None)
+            if not start or not os.path.isdir(start):
+                start = os.path.join(os.path.expanduser("~"), "Downloads")
+                if not os.path.isdir(start):
+                    start = os.path.expanduser("~")
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Export CSV", os.path.join(start, fname), "CSV files (*.csv)")
+            if not path:
+                return None
+        try:
+            with open(path, "wb") as fh:
+                fh.write(engine.csv_bytes(frame))
+        except OSError as e:
+            self.say(f"Could not write {path}: {e}")
+            return None
+        self._export_dir = os.path.dirname(path)
+        self.say(f"Exported {len(frame)} weeks to {path}")
+        return path
+
+    def export_plan(self, path: str | None = None) -> str | None:
+        return self._export(self.session.plan_export(self.current_lob()), path)
+
+    def export_reconciliation(self, path: str | None = None) -> str | None:
+        return self._export(self.session.reconciliation_export(self.edit_lob()), path)
+
     def refresh_capacity_view(self) -> None:
         """The chart, the reconciliation, the attrition tab and the measured
         readouts — everything on the Capacity Plan view beyond the grids."""
@@ -651,6 +710,7 @@ class MainWindow(QMainWindow):
         rec = s.reconciliation(lob)
         self.recon_model.set_frame(rec)
         self.recon_view.setVisible(rec is not None)
+        self.export_recon_btn.setEnabled(rec is not None)
         self.recon_note.setText(
             "Each metric shows Plan, Actual and Var (Actual − Plan) for the weeks the "
             "loaded actuals cover. Variance ink: red below plan, green at or above."
