@@ -260,6 +260,13 @@ class Session:
         weeks = next(iter(self.plans.values()))["Week"].tolist() if self.plans else []
         return weeks, engine.demand_supply_fte(names, weeks, self.plans)
 
+    def executive(self, lob: str | None) -> dict | None:
+        """The Executive View for one LOB, or all of them — the engine's dict,
+        built on the plans this session already computed."""
+        scope = None if lob is None or lob == CONSOLIDATED else lob
+        plans = {l: p for l, p in self.plans.items() if scope is None or l == scope}
+        return engine.executive_view(scope, plans) if plans else None
+
     def reconciliation(self, lob: str | None):
         """Plan vs measured actuals, weeks across — None when there is no
         overlap to show (or on the consolidated view, which has no single LOB)."""

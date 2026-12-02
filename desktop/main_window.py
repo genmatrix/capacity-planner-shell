@@ -22,7 +22,8 @@ import engine
 import palette
 from . import startup, theme
 from .assumptions import AssumptionsPanel
-from .charts import AttritionTrendChart, DemandSupplyChart, MonthBarsChart
+from .charts import AttritionTrendChart, DemandSupplyChart, MonthBarsChart, basis_note
+from .execview import ExecView
 from .frames import FrameModel
 from .grids import GridModel, GridView
 from .planview import PlanTableModel
@@ -174,7 +175,6 @@ class MainWindow(QMainWindow):
             box, val = _tile(label)
             self.tiles[key] = val
             tiles.addWidget(box)
-        body.addLayout(tiles)
 
         # ---- the plan table: weeks across, metrics down ------------------------------
         self.model = PlanTableModel()
@@ -308,8 +308,24 @@ class MainWindow(QMainWindow):
         self.side = QTabWidget()
         self.side.addTab(self.panel, "Assumptions")
         self.side.addTab(self.team, "Team plan")
+        # ---- pages: the browser app's top navigation, as tabs ---------------------------
+        # The headline tiles belong to the Capacity Plan page: the Executive
+        # View carries its own (fuller) set.
+        cap_page = QWidget()
+        cpl = QVBoxLayout(cap_page)
+        cpl.setContentsMargins(8, 8, 8, 8)
+        cpl.setSpacing(8)
+        cpl.addLayout(tiles)
+        cpl.addWidget(self.tabs, 1)
+        self.exec_view = ExecView()
+        self._exec_stale = True
+        self.pages = QTabWidget()
+        self.pages.addTab(self.exec_view, "Executive View")
+        self.pages.addTab(cap_page, "Capacity Plan")
+        self.pages.currentChanged.connect(self._page_changed)
+        self._lob_chosen = False
         split = QSplitter(Qt.Horizontal)
-        split.addWidget(self.tabs)
+        split.addWidget(self.pages)
         split.addWidget(self.side)
         split.setStretchFactor(0, 1)
         split.setStretchFactor(1, 0)
@@ -327,7 +343,7 @@ class MainWindow(QMainWindow):
         body.addLayout(foot)
 
         self.year_box.activated.connect(self._year_picked)
-        self.lob_box.activated.connect(lambda _i: self.refresh_all())
+        self.lob_box.activated.connect(self._lob_picked)
         self.check_btn.clicked.connect(self.check_updates)
         self.reload_btn.clicked.connect(self._reload)
         self.sandbox_btn.clicked.connect(self._sandbox_clicked)
@@ -387,7 +403,26 @@ class MainWindow(QMainWindow):
         self.lob_box.addItems(s.lob_names() + [CONSOLIDATED])
         if keep and self.lob_box.findText(keep) >= 0:
             self.lob_box.setCurrentText(keep)
+        elif not keep:
+            # First fill: the window opens on the Executive View, which starts
+            # on every line, as the browser page does.
+            self.lob_box.setCurrentText(CONSOLIDATED)
         self.lob_box.blockSignals(False)
+
+    def _lob_picked(self, _i: int) -> None:
+        self._lob_chosen = True          # the planner's own choice: never override it
+        self.refresh_all()
+
+    def _page_changed(self, _i: int) -> None:
+        """The window opens on the Executive View with every line shown. The
+        Capacity Plan page is for editing ONE line, so the first visit there
+        moves the picker to the first line — unless the planner has picked
+        something themselves (Consolidated totals are a legitimate view)."""
+        if (self.pages.currentWidget() is not self.exec_view and not self._lob_chosen
+                and self.current_lob() == CONSOLIDATED and self.session.lob_names()):
+            self.lob_box.setCurrentIndex(0)
+            self.refresh_all()
+        self.refresh_exec()
 
     def _year_picked(self, _i: int) -> None:
         year = self.year_box.currentData()
@@ -612,11 +647,7 @@ class MainWindow(QMainWindow):
         s, lob = self.session, self.edit_lob()
         weeks, ser = s.chart_series(self.current_lob())
         self.chart.set_data(weeks, ser)
-        self.chart_note.setText(rich(
-            engine.PLAN_BASIS_NOTE + (" Actuals run to the last complete ACD week."
-                                      if self.chart.has_actuals else
-                                      " Planned only — the actual line and area appear "
-                                      "for the weeks the loaded ACD export covers.")))
+        self.chart_note.setText(rich(basis_note(self.chart.has_actuals)))
         rec = s.reconciliation(lob)
         self.recon_model.set_frame(rec)
         self.recon_view.setVisible(rec is not None)
@@ -673,6 +704,28 @@ class MainWindow(QMainWindow):
             f"color: {palette.SHORT if h['worst_net'] < 0 else palette.COVERED};")
         self.tiles["weeks_short"].setText(str(h["weeks_short"]))
         self.meta.setText(f"Plan year {self.session.year} · {engine._today():%b %d, %Y}")
+        self._exec_stale = True
+        self.refresh_exec()
+
+    def refresh_exec(self) -> None:
+        """Redraw the Executive View — only while it is the page on screen.
+        It is marked stale by every change and caught up when it is shown, so
+        typing in the grids never pays for a page nobody is looking at."""
+        if not self._exec_stale or self.pages.currentWidget() is not self.exec_view:
+            return
+        lob = self.current_lob()
+        self._exec_stale = False
+        # This runs at the end of every refresh. A fault in a page nobody may
+        # even be editing must not stop the grids, the status line and the
+        # edit state behind it from updating — so it is shown ON the page.
+        try:
+            ev = self.session.executive(lob)
+            series = self.session.chart_series(lob)[1] if ev is not None else None
+            self.exec_view.set_data(ev, series, f"{lob} is no longer in the plan.")
+        except Exception as e:                       # noqa: BLE001
+            self.exec_view.set_data(
+                None, None, f"The Executive View could not be drawn ({type(e).__name__}: {e}). "
+                            "The Capacity Plan page is unaffected.")
 
     def status_text(self) -> str:
         t = self.session.team_status()
@@ -697,7 +750,16 @@ class MainWindow(QMainWindow):
 
     def refresh_status(self) -> None:
         t = self.session.team_status()
+        # The Executive View's pills say the version and who is editing. Judge
+        # by THOSE, not by the status text: it counts idle minutes, and a
+        # redraw every minute would drop whatever the planner was hovering.
+        lock, act0 = t["lock"] or {}, t["active"] or {}
+        key = (t["year"], act0.get("version"), lock.get("user"), t["lock_stale"], t["i_edit"])
+        if key != getattr(self, "_exec_key", None):
+            self._exec_key = key
+            self._exec_stale = True
         self.status.setText(self.status_text())
+        self.refresh_exec()
         act = t["active"]
         if t["advanced"]:
             self.banner.setText(f"The {t['year']} plan advanced to v{act['version']} "

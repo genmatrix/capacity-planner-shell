@@ -258,5 +258,14 @@ class MonthBarsChart(QWidget):
         self.plot.enableAutoRange()
 
 
+def basis_note(has_actuals: bool) -> str:
+    """The sentence under a demand vs. supply chart (Markdown bold) — one
+    copy for every desktop page that shows the chart."""
+    return engine.PLAN_BASIS_NOTE + (
+        " Actuals run to the last complete ACD week." if has_actuals else
+        " Planned only — the actual line and area appear for the weeks the "
+        "loaded ACD export covers.")
+
+
 def body_font() -> QFont:
     return QFont()

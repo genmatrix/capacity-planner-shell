@@ -5428,3 +5428,404 @@ def attrition_trend_caption(df: pd.DataFrame) -> str:
             f"**{mod:.1f}** modelled — "
             + (f"**{gap:+.1f}** " + ("more than" if gap > 0 else "fewer than")
                + " the rate predicted." if abs(gap) >= 0.05 else "on the rate."))
+
+
+# ============================================================================
+# Executive View — the page's DATA and WORDING (2026-12-02)
+# ============================================================================
+# Both front ends draw this page, so everything that is a number, a verdict
+# or a sentence is decided here once and each app only draws it. Text that
+# carries emphasis uses Markdown bold; the Streamlit page turns it into <b>,
+# the desktop app into rich text. Colours are ROLES ("demand", "supply",
+# "covered", "short"), mapped to the palette by each front end.
+EV_ALL = "All lines of business"
+HEAT_CAP_PCT = 40.0     # ± this Net ÷ Required % saturates the heat ramp
+# Where a heat cell's number flips from ink to white, as a share of the cap,
+# on the short side and the covered side. COMPUTED by walking the diverging
+# ramp (white overtakes ink at 62% toward SHORT, 83% toward COVERED — the two
+# ends differ in lightness, so one threshold would misjudge one of them).
+HEAT_INK_SWITCH = (-0.62, 0.83)
+
+
+def pva_block(pva: dict | None) -> dict:
+    """A health card's actual-vs-plan block as text, ready to draw.
+
+    {"empty": md} when there is no usable history, else {"head": md, "rows":
+    [{"label", "now", "ytd" (None when both figures are the same weeks),
+    "tone" ("short"/"covered"/""), "suffix"}]}. Only SL carries a tone: beside
+    a "Short" pill red has to keep meaning understaffed."""
+    if not pva or not pva.get("ytd"):
+        return {"empty": "Plan vs actual — **no complete ACD weeks yet**"}
+    r, y, tgt = pva["recent"], pva["ytd"], pva["sl_target"]
+    # With less history than the recent window both figures are the SAME
+    # weeks — "+3% / +3%" would read as two findings that agree.
+    same = bool(r) and r["weeks"] == y["weeks"]
+
+    def f(v, fmt):
+        if v is None or pd.isna(v):
+            return "—"
+        v = 0.0 if abs(v) < 0.5 else v      # no "-0s"
+        return fmt.format(v)
+
+    def row(label, key, fmt):
+        return {"label": label, "now": f(r.get(key), fmt) if r else "—",
+                "ytd": None if same else f(y.get(key), fmt), "tone": "", "suffix": ""}
+
+    sl_now = (r or {}).get("sl", np.nan)
+    tone = ""
+    if pd.notna(sl_now) and pd.notna(tgt):
+        tone = "short" if sl_now < tgt else "covered"
+    sl_ytd = "—" if pd.isna(y.get("sl", np.nan)) else f"{y['sl']:.0f}%"
+    sl = {"label": "SL", "now": "—" if pd.isna(sl_now) else f"{sl_now:.0f}%",
+          "ytd": None if same else sl_ytd, "tone": tone,
+          "suffix": "" if pd.isna(tgt) else f" · target {tgt:.0f}%"}
+    head = (f'{y["weeks"]} complete wk' if same
+            else f'**last {r["weeks"]} wk** / YTD {y["weeks"]} wk')
+    return {"head": f"Actual vs plan · {head}",
+            "rows": [row("Volume", "vol_pct", "{:+.0f}%"),
+                     row("AHT", "aht_d", "{:+.0f}s"), sl]}
+
+
+def _ev_service(scope: str | None, weeks: list[str]) -> dict | None:
+    """Service level & AHT, actuals vs. plan: {"table", "caption"}, or
+    {"note"} when actuals are loaded but belong to another year, or None."""
+    sw = _S().get("acd_weekly")
+    if sw is None or sw.empty or "Actual SL %" not in sw.columns:
+        return None
+    # ONLY actual weeks inside THIS plan's horizon: the table groups the feed
+    # rollup, so without the filter 2026 actuals sat under a 2027 plan's
+    # targets (field report 2026-08-21).
+    if sw[sw["Week"].isin(weeks)].empty:
+        return {"note": (
+            f"ℹ️ {sw['Week'].nunique()} ACD week(s) are loaded, but none fall "
+            f"inside this plan's {_plan_year()} horizon — service actuals are "
+            "judged only against the year they belong to. Switch the plan "
+            "year to see them.")}
+    sw = sw[sw["Week"].isin(weeks)]
+    rows = []
+    for l, g in sw.groupby("LOB"):
+        if scope is not None and l != scope:
+            continue
+
+        def wavg(col, wcol, g=g):
+            if col not in g:
+                return np.nan
+            v, w = g[col], g[wcol].fillna(0)
+            m = v.notna() & (w > 0)
+            return float((v[m] * w[m]).sum() / w[m].sum()) if m.any() else np.nan
+        _a = (_S().lobs.get(l) or {}).get("assumptions") or {}
+        _dem = (_S().lobs.get(l) or {}).get("demand")
+        _plan_aht = (float(pd.to_numeric(_dem["AHT (sec)"], errors="coerce").mean())
+                     if _dem is not None and "AHT (sec)" in _dem else np.nan)
+        rows.append({
+            "LOB": l,
+            # min_count=1 + float: an all-missing week must SHOW missing
+            "Contacts (act)": float(g["Actual Contacts"].sum(min_count=1))
+                              if "Actual Contacts" in g else np.nan,
+            "SL% Target": float(_a.get("sl_target_pct")) if _a.get("sl_target_pct") else np.nan,
+            "SL% Actual": wavg("Actual SL %", "Actual Contacts"),
+            "Abandon %": wavg("Abandon %", "Actual Contacts"),
+            "AHT Plan (sec)": _plan_aht,
+            "AHT Actual (sec)": wavg("Actual AHT (sec)", "Actual Contacts"),
+        })
+    cols = ["Contacts (act)", "SL% Target", "SL% Actual", "SL Δ",
+            "Abandon %", "AHT Plan (sec)", "AHT Actual (sec)", "AHT Δ"]
+    if rows:
+        svc = pd.DataFrame(rows).set_index("LOB")
+        svc["SL Δ"] = svc["SL% Actual"] - svc["SL% Target"]
+        svc["AHT Δ"] = svc["AHT Actual (sec)"] - svc["AHT Plan (sec)"]
+        svc = svc[cols]
+    else:
+        svc = pd.DataFrame(columns=cols, index=pd.Index([], name="LOB"), dtype=float)
+    if "Days Covered" in sw:   # full = the queue's MODAL norm, never 7
+        _n = (sw.groupby("LOB")["Days Covered"].transform(lambda x: x.mode().max())
+              - _holiday_allowance(sw["Week"]))
+        partial = int((sw["Days Covered"] < _n).sum())
+    else:
+        partial = 0
+    cap = (f"Contact-weighted across {sw['Week'].nunique()} ACD week(s) "
+           "inside this plan's horizon. "
+           "SL% = contacts answered within threshold ÷ offered; "
+           "AHT includes hold time. AHT Plan is the LOB's own assumption.")
+    if partial:
+        cap += (f" ⚠️ {partial} LOB-week(s) cover fewer days than their "
+                "queue's normal week — treat these figures as directional.")
+    return {"table": svc, "caption": cap}
+
+
+def _ev_health(scope: str | None) -> list[str]:
+    """The data-health band's statements (Markdown bold)."""
+    sw = _S().get("acd_weekly")
+    if sw is not None and not sw.empty and scope is not None and "LOB" in sw.columns:
+        sw = sw[sw["LOB"] == scope]     # coverage for the line being looked at
+    bits = []
+    if sw is not None and not sw.empty:
+        if "Days Covered" in sw:   # full = the queue's MODAL norm, never 7
+            _n = (sw.groupby("LOB")["Days Covered"].transform(lambda x: x.mode().max())
+                  - _holiday_allowance(sw["Week"]))
+            full = int((sw["Days Covered"] >= _n).sum())
+        else:
+            full = 0
+        bits.append(f"ACD actuals: **{sw['Week'].nunique()} wk** loaded"
+                    + (f" (**{full}** full)" if full < sw["Week"].nunique()
+                       else " (all full)"))
+    else:
+        bits.append("ACD actuals: **not loaded** — plan is unreconciled")
+    _perf_line = _feed_perf_line()
+    if _perf_line:
+        bits.append(_perf_line)
+    if _S().get("_feed_errors"):
+        bits.append(f"⚠️ feed auto-load hit **{len(_S()['_feed_errors'])}"
+                    "** error(s) — open Real Data for details")
+    ms = float(_S().get("members_start", 0) or 0)
+    me = float(_S().get("members_end", 0) or 0)
+    bits.append(f"Member base **{ms:,.0f} → {me:,.0f}**")
+    return bits
+
+
+def executive_view(scope: str | None = None, plans: dict | None = None) -> dict | None:
+    """Everything the Executive View shows, for one LOB (`scope`) or all.
+
+    None when the scoped LOB is not in the plan. `plans` may be passed when
+    the caller already computed them (they must be this scope's)."""
+    S = _S()
+    if plans is None:
+        plans = {l: compute_plan(d) for l, d in S.lobs.items()
+                 if scope is None or l == scope}
+    if not plans:
+        return None
+    lobs = list(plans)
+    first = next(iter(plans.values()))
+    weeks = first["Week"].tolist()
+    wk_lbl = [w[5:] for w in weeks]                      # MM-DD
+
+    cons_req = sum(p["Required FTE"].to_numpy() for p in plans.values())
+    cons_stf = sum(p["Staffed FTE"].to_numpy() for p in plans.values())
+    cons_net = cons_stf - cons_req
+    worst_i = int(np.argmin(cons_net))
+    worst_net = float(cons_net[worst_i])
+    weeks_under = int((cons_net < 0).sum())
+    coverage = float((cons_net >= 0).mean() * 100)
+
+    act = collab.read_active(_scen(), _plan_year())
+    lock = collab.read_lock(_scen(), _plan_year())
+    n_weeks = int(S.get("n_weeks") or len(weeks))
+
+    # ---- verdict pills ---------------------------------------------------
+    caption = ((f"{lobs[0]} only" if scope else f"{len(lobs)} LOBs")
+               + f" · {n_weeks}-week horizon")
+    _live = bool(lock) and not collab.lock_is_stale(lock)
+    pills = [(f"Plan v{act['version']} · {act['name']}" if act
+              else "Unpublished working plan", "blue"),
+             (f"{lock['user']} editing" if _live else "Plan unlocked",
+              "amber" if _live else "green")]
+    # A consolidated surplus can hide an LOB shortfall — FTE is not fungible
+    # across skills, so the verdict checks every LOB, not just the sum.
+    per_lob = {l: (float(p["Net FTE"].min()), int(p["Net FTE"].to_numpy().argmin()))
+               for l, p in plans.items() if float(p["Required FTE"].mean()) > 0}
+    short_lobs = [l for l, (m, _) in per_lob.items() if m < 0]
+    if short_lobs:
+        worst_lob = min(short_lobs, key=lambda l: per_lob[l][0])
+        wl_net, wl_i = per_lob[worst_lob]
+        pills.append((f"Short: {', '.join(short_lobs)}", "pink"))
+        box = ("Worst LOB Net", f"{wl_net:+.1f}",
+               f"FTE · {worst_lob} · wk {wk_lbl[wl_i]}")
+        verdict = (f"Coverage breaks in {weeks_under} week(s) overall — deepest in "
+                   f"{worst_lob}" if weeks_under
+                   else f"Overall staffing covers, but {len(short_lobs)} of "
+                        f"{len(per_lob)} LOBs run short")
+    else:
+        box = ("Worst-Week Net", f"{worst_net:+.1f}",
+               f"FTE · wk of {wk_lbl[worst_i]}")
+        verdict = ("Coverage holds across the horizon" if weeks_under == 0
+                   else f"Coverage breaks in {weeks_under} week(s) — deepest "
+                        f"{worst_net:+.1f} FTE (week of {wk_lbl[worst_i]})")
+    _vtone = "pink" if (short_lobs or weeks_under) else "green"
+    pills.append((verdict, _vtone))
+    pills.append((f"{box[0]} {box[1]} · {box[2]}", _vtone))
+    # Drift from the locked budget: only at CONSOLIDATED scope — beside one
+    # LOB's numbers it would read as that LOB's drift.
+    if scope is None:
+        _bd = budget_drift_headline()
+        if _bd:
+            _req = _bd["req"]
+            pills.append(
+                (f"vs budget v{_bd['version']}: Required {_req:+.1f} FTE · "
+                 f"Contacts {_bd['contacts']:+,.0f}",
+                 "amber" if abs(_req) >= 1.0 else "green"))
+
+    # ---- headline tiles: what we forecast, what actually happened --------
+    ref = _reference_metrics(scope)
+    cons_fcst = sum(p["Forecast (final)"].to_numpy() for p in plans.values())
+    cons_hc = sum(p["Production HC"].to_numpy() for p in plans.values())
+    # "Now" is the week we are in: the first that has not fully elapsed.
+    now_i = min(int(_weeks_passed(weeks).sum()), len(weeks) - 1)
+    fcst_total = float(cons_fcst.sum())
+    _fd = (fcst_total - ref["fcst_total"]) if (ref and ref.get("fcst_total")) else None
+    hc_now = float(cons_hc[now_i])
+    _ref_hc = (ref.get("hc") if ref else None)
+    _hd = (hc_now - _ref_hc[now_i]) if (_ref_hc and len(_ref_hc) == len(weeks)) else None
+
+    act_vol = _bench_series("acd_weekly", "Actual Contacts", scope, weeks)
+    if act_vol is not None:
+        _av = pd.to_numeric(act_vol, errors="coerce").dropna()
+        act_vol = (float(_av.sum()), int(len(_av))) if len(_av) else None
+    aht = _org_actual_aht(lobs, weeks)
+    attr = _org_measured_attrition(plans)
+    # Say WHICH gap it is: no feed at all, or a feed whose export simply
+    # lacks the volume / handle-time columns.
+    _swk = S.get("acd_weekly")
+    _no_feed = ("no ACD actuals loaded" if _swk is None or _swk.empty
+                else "not in the ACD export")
+    tiles_actual = [
+        {"label": "Forecast Volume", "value": _compact(fcst_total),
+         "sub": f"{fcst_total:,.0f} contacts · {len(weeks)} wks",
+         "delta": (f"{_fd / 1000:+,.0f}k" if _fd is not None and abs(_fd) >= 500
+                   else ("· 0" if _fd is not None else None)),
+         "delta_tone": "",
+         "spark": list(cons_fcst), "spark_role": "demand"},
+        {"label": "Actual Volume",
+         "value": _compact(act_vol[0]) if act_vol else "—",
+         "sub": (f"{act_vol[0]:,.0f} contacts · {act_vol[1]} wk(s) measured"
+                 if act_vol else _no_feed),
+         "sub_warn": act_vol is None},
+        {"label": "Actual AHT", "value": f"{aht[0]:,.0f}s" if aht else "—",
+         "sub": (f"contact-weighted · {aht[1]} wk(s)" if aht else _no_feed),
+         "sub_warn": aht is None},
+        {"label": "Production HC", "value": f"{hc_now:,.1f}",
+         "sub": f"week of {wk_lbl[now_i]} · {scope or 'all LOBs'}",
+         "delta": (f"{_hd:+.1f}" if _hd is not None and abs(_hd) >= 0.05
+                   else ("· 0" if _hd is not None else None)),
+         "delta_tone": ("good" if (_hd or 0) > 0 else "bad") if _hd else "",
+         "spark": list(cons_hc), "spark_role": "supply"},
+        # ANNUALIZED, and the sub shows the arithmetic: "42.6%" on 53
+        # departures reads like a mistake until you can see it is
+        # 53 ÷ (216 × 30 wks) × 52 (field question 2026-07-30).
+        {"label": "Attrition (annualized)",
+         "value": f"{attr['pct']:.1f}%" if attr else "—",
+         "sub": ((f"{attr['departures']:,.0f} left over {attr['weeks']} wk(s), "
+                  f"avg {attr['avg_at_risk']:,.0f} at risk"
+                  + ("" if attr["weeks"] >= ATTR_MIN_WEEKS
+                     else f" — under {ATTR_MIN_WEEKS}, treat as noise")
+                  + (f" · ⚠ {attr['blank_elapsed']} elapsed wk(s) blank, "
+                     "which inflates this"
+                     if attr["blank_elapsed"] else ""))
+                 if attr else "no departures recorded yet"),
+         "sub_warn": (attr is None or attr["weeks"] < ATTR_MIN_WEEKS
+                      or bool(attr["blank_elapsed"]))},
+    ]
+
+    # ---- plan tiles, with Δ vs the last published version -----------------
+    def _delta(cur, prev, better, fmt="{:+.1f}"):
+        if prev is None:
+            return None, ""
+        d = cur - prev
+        if abs(d) < 0.05:
+            return "· 0", ""
+        if better is None:                      # direction is neutral (demand)
+            return fmt.format(d), ""
+        return fmt.format(d), ("good" if (d > 0) == (better == "up") else "bad")
+
+    d1 = _delta(float(cons_req.mean()), ref and ref["avg_req"], None)
+    d2 = _delta(float(cons_stf.mean()), ref and ref["avg_stf"], "up")
+    d3 = _delta(coverage, ref and ref["coverage"], "up", "{:+.0f}pt")
+    d4 = _delta(float(weeks_under), ref and ref["weeks_short"], "down", "{:+.0f}")
+
+    # numpy's mean does NOT skip NaN, so one missing week in one line would
+    # blank an org-wide tile; say how many weeks are missing instead.
+    def _stat(arr, fmt="{:.1f}"):
+        a = np.asarray(arr, dtype=float)
+        bad = int(np.isnan(a).sum())
+        if bad == len(a):
+            return "—", "no weeks with data", True
+        if bad:
+            return (fmt.format(np.nanmean(a)),
+                    f"{bad} week(s) missing — excluded", True)
+        return fmt.format(a.mean()), "", False
+
+    _sv_req, _sub_req, _w_req = _stat(cons_req)
+    _sv_stf, _sub_stf, _w_stf = _stat(cons_stf)
+    tiles_plan = [
+        {"label": "Avg Required", "value": _sv_req,
+         "sub": _sub_req, "sub_warn": _w_req,
+         "delta": d1[0], "delta_tone": d1[1],
+         "spark": list(cons_req), "spark_role": "demand"},
+        {"label": "Avg Staffed", "value": _sv_stf,
+         "sub": _sub_stf, "sub_warn": _w_stf,
+         "delta": d2[0], "delta_tone": d2[1],
+         "spark": list(cons_stf), "spark_role": "supply"},
+        {"label": "Coverage", "value": f"{coverage:.0f}%",
+         "delta": d3[0], "delta_tone": d3[1],
+         "spark": list(cons_net), "spark_role": "covered"},
+        {"label": "Weeks Short", "value": f"{weeks_under}",
+         "delta": d4[0], "delta_tone": d4[1],
+         "spark": list(-cons_net), "spark_role": "short"},
+    ]
+    ref_caption = (f"Δ chips compare the working plan to published "
+                   f"**v{ref['version']}**. Sparklines show the {len(weeks)}-week shape."
+                   if ref else None)
+
+    # ---- heat: who is short, and when -------------------------------------
+    # Colour is RELATIVE depth — Net ÷ Required — so a small team's shortfall
+    # reads as deep as it is for them; the number in the cell stays absolute.
+    heat = pd.concat([
+        pd.DataFrame({"Week": weeks, "LOB": l, "Net FTE": p["Net FTE"],
+                      "Required": p["Required FTE"]})
+        for l, p in plans.items()])
+    _hr = heat["Required"].to_numpy(dtype=float)
+    _hn = heat["Net FTE"].to_numpy(dtype=float)
+    heat["Short %"] = np.where(_hr > 0, _hn / np.where(_hr > 0, _hr, 1.0) * 100, 0.0)
+
+    # ---- per-LOB health cards ------------------------------------------------
+    cards = []
+    for l, p in plans.items():
+        req, net = p["Required FTE"], p["Net FTE"]
+        avg_req = float(req.mean())
+        min_net = float(net.min())
+        wi = int(net.to_numpy().argmin())
+        cov = float((net >= 0).mean() * 100)
+        c_attr = float(p["Attrition"].sum()) + float(p["Attrition — PT"].sum())
+        grads = float(p["NH Grads"].sum())
+        if avg_req <= 0:
+            pill, tone = "No demand entered", ""
+        elif min_net < 0:
+            pill, tone = f"Short — {int((net < 0).sum())} wk(s)", "pink"
+        elif min_net < 0.05 * avg_req:
+            pill, tone = "Tight — thin buffer", "amber"
+        else:
+            pill, tone = "Covered", "green"
+        cards.append({
+            "lob": l, "subtitle": f"{n_weeks}-week outlook",
+            "pill": pill, "tone": tone,
+            "lines": [
+                f"Worst week **{min_net:+.1f}** FTE (wk {wk_lbl[wi]}) · "
+                f"coverage **{cov:.0f}%**",
+                f"Avg required **{avg_req:.1f}** vs staffed "
+                f"**{float(p['Staffed FTE'].mean()):.1f}**",
+                f"Attrition **−{c_attr:.1f}** vs NH grads **+{grads:.1f}** "
+                f"{'⚠️ pipeline behind' if grads < c_attr and avg_req > 0 else ''}"],
+            # The lines above are the FORWARD outlook; this is measured past.
+            "pva": pva_block(_plan_vs_actual(l, p))})
+
+    # ---- supply engine: is hiring keeping up with attrition? ------------------
+    supply = pd.DataFrame({
+        "Week": weeks,
+        "NH Grads": sum(p["NH Grads"].to_numpy() for p in plans.values()),
+        # Departures are departures: FT walk + PT walk.
+        "Attrition": -sum(p["Attrition"].to_numpy() + p["Attrition — PT"].to_numpy()
+                          for p in plans.values())})
+
+    return {
+        "scope": scope, "scope_name": "all lines of business" if scope is None else scope,
+        "lobs": lobs, "weeks": weeks, "plans": plans,
+        "caption": caption, "pills": pills,
+        "tiles_actual": tiles_actual, "tiles_plan": tiles_plan,
+        "ref_caption": ref_caption,
+        "heat": heat, "heat_cap": HEAT_CAP_PCT,
+        "net": np.asarray(cons_net, dtype=float),
+        "cards": cards, "supply": supply,
+        "service": _ev_service(scope, weeks),
+        "health": _ev_health(scope),
+        "health_tail": ("A plan reconciled against nothing is a guess — load "
+                        "actuals on the Real Data page."),
+    }
