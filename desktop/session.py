@@ -385,6 +385,37 @@ class Session:
     def save_hc_budget(self, frame, leads):
         return engine.save_hc_budget(frame, leads)
 
+    # ---- the rest of the Budget page: the engine's page data, passed through ----
+    def budget_rollup(self, grain: str, metric: str):
+        return engine.budget_rollup(grain, metric)
+
+    def budget_lock_view(self) -> dict:
+        return engine.budget_lock_view()
+
+    def lock_budget(self, j: dict, note: str = ""):
+        return engine.lock_budget(j, note)
+
+    def clear_budget_lock(self):
+        return engine.clear_budget_lock()
+
+    def budget_drift_view(self, grain: str, by_lob: bool = False):
+        return engine.budget_drift_view(grain, by_lob)
+
+    def budget_assumption_view(self, only_changed: bool = True):
+        return engine.budget_assumption_view(only_changed)
+
+    def scenario_labels(self) -> list:
+        return list(engine._scenario_candidates())
+
+    def scenario_compare(self, picks, base: str, grain: str, metric: str) -> dict:
+        return engine.scenario_compare(picks, base, grain, metric)
+
+    def member_variant_seed(self):
+        return engine.member_variant_seed()
+
+    def save_member_variants(self, pairs) -> str:
+        return engine.save_member_variants(pairs)
+
     def set_sandbox(self, on: bool) -> None:
         self.state.sandbox = bool(on)
 

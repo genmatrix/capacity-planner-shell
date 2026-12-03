@@ -81,6 +81,11 @@ from engine import (  # noqa: F401 — the planning engine, shared with the desk
     BUDGET_DRIFT_COLS, budget_baseline, BUDGET_DRIVER_COLS, _num,
     _serialize_plan_scalar, _member_variant_payload, _scenario_candidates,
     _scenario_frames, _budget_headline, CHANGELOG_MAX_VERSIONS,
+    BUDGET_GRAINS, BUDGET_METRICS, BUDGET_PAGE_CAPTION, budget_rollup,
+    budget_lock_view, lock_budget, clear_budget_lock, budget_drift_view,
+    budget_assumption_view, SCENARIO_MAX, SCENARIO_CAPTION, SCENARIO_NEED_TWO,
+    member_variant_seed, MEMBER_VARIANT_NEEDS, save_member_variants,
+    scenario_compare,
 )
 
 # Tab title follows the local wordmark. brand.identity() reads a plain file and
@@ -2033,7 +2038,7 @@ def _md_b(text: str) -> str:
 
 
 _SPARK = {"demand": brand.DEMAND, "supply": brand.SUPPLY,
-          "covered": brand.COVERED, "short": brand.SHORT}
+          "covered": brand.COVERED, "short": brand.SHORT, "tight": brand.TIGHT}
 
 
 def _ev_tiles(tiles: list[dict]) -> list[dict]:
@@ -2652,51 +2657,37 @@ def weekly_checklist(plans: dict | None = None):
 
 
 def render_scenario_compare(grain: str, metric: str):
-    """Scenario compare — budget backlog item 1c. Recomputes each picked
-    scenario through the same engine and rollup as the page above; the 
-    builder saves member-growth variants as personal what-ifs (never touches
-    the shared pointer, so it works in any mode)."""
+    """Scenario compare — budget backlog item 1c. The recomputation, the Δs
+    and the wording are the engine's (`scenario_compare`), shared with the
+    desktop app; this draws them. The builder saves member-growth variants as
+    personal what-ifs (never the shared pointer, so it works in any mode)."""
     import altair as alt
     st.divider()
     st.subheader("Scenario compare")
-    st.caption("Base / conservative / optimistic — or any saved what-if or published "
-               "version — side by side, recomputed through the same engine as the "
-               "table above. Δ columns compare against the chosen base scenario. "
-               "Uses the Grain and Metric pickers at the top of the page.")
+    st.caption(SCENARIO_CAPTION)
     msg = st.session_state.pop("_cmp_saved_msg", None)
     if msg:
         st.success(msg)
 
     # ---- builder: member-growth variants without three sandbox round-trips
-    ms = float(st.session_state.get("members_start", 0.0) or 0.0)
-    me = float(st.session_state.get("members_end", 0.0) or 0.0)
     with st.expander("Create member-growth variants from the working plan"):
-        if ms <= 0 or not st.session_state.get("lobs"):
-            st.info("Set **Members** in the sidebar first — variants re-spread the "
-                    "org-wide member base toward a different year-end target.")
+        seed = member_variant_seed()
+        if seed is None:
+            st.info(MEMBER_VARIANT_NEEDS)
         else:
-            st.caption(f"Working plan: **{ms:,.0f} → {me:,.0f}** members. Each variant "
-                       "keeps everything else (CPM, seasonality, roster, classes) and "
-                       "changes only the year-end member target. Saved as **personal "
-                       "what-ifs** — nothing shared moves.")
-            _seed = me if me > 0 else ms
+            st.caption(seed["caption"])
+            (d1, v1), (d2, v2) = seed["variants"]
             c1, c2 = st.columns(2)
-            n1 = c1.text_input("Variant 1 name", "conservative", key="as_cmp_nm1")
+            n1 = c1.text_input("Variant 1 name", d1, key="as_cmp_nm1")
             m1 = c1.number_input("Variant 1 — year-end members", 0.0, 50_000_000.0,
-                                 float(round(_seed * 0.98)), 1000.0, key="as_cmp_me1")
-            n2 = c2.text_input("Variant 2 name", "optimistic", key="as_cmp_nm2")
+                                 v1, 1000.0, key="as_cmp_me1")
+            n2 = c2.text_input("Variant 2 name", d2, key="as_cmp_nm2")
             m2 = c2.number_input("Variant 2 — year-end members", 0.0, 50_000_000.0,
-                                 float(round(_seed * 1.02)), 1000.0, key="as_cmp_me2")
+                                 v2, 1000.0, key="as_cmp_me2")
             if st.button("Save as personal what-ifs", key="cmp_save"):
-                saved = []
-                for nm, mv in ((n1, m1), (n2, m2)):
-                    if nm.strip() and mv > 0:
-                        collab.save_personal(SCENARIO_DIR, _member_variant_payload(mv),
-                                             nm.strip(), st.session_state.user)
-                        saved.append(f"{nm.strip()} ({mv:,.0f})")
+                saved = save_member_variants(((n1, m1), (n2, m2)))
                 if saved:
-                    st.session_state["_cmp_saved_msg"] = ("Saved: " + " · ".join(saved)
-                                                          + " — pick them below.")
+                    st.session_state["_cmp_saved_msg"] = saved
                 st.rerun()
 
     # ---- scenario picker. Sanitize stored selections BEFORE the widgets
@@ -2710,190 +2701,88 @@ def render_scenario_compare(grain: str, metric: str):
     else:
         st.session_state["cmp_picks"] = [x for x in st.session_state["cmp_picks"]
                                          if x in cands]
-    picks = st.multiselect("Scenarios (2–4)", list(cands),
-                           key="cmp_picks", max_selections=4)
+    picks = st.multiselect(f"Scenarios (2–{SCENARIO_MAX})", list(cands),
+                           key="cmp_picks", max_selections=SCENARIO_MAX)
     if len(picks) < 2:
-        st.info("Pick at least two scenarios — the builder above can create "
-                "member-growth variants from the working plan.")
+        st.info(SCENARIO_NEED_TWO)
         return
     if "cmp_base" in st.session_state and st.session_state["cmp_base"] not in picks:
         del st.session_state["cmp_base"]
     base_label = st.selectbox("Base scenario (Δ reference)", picks, key="cmp_base")
 
-    # ---- recompute every scenario; refuse silent misalignment
-    base_lobs, base_meta = _scenario_frames(cands[base_label])
-    results, skipped = {}, []
-    for lbl in picks:
-        lobs, meta = ((base_lobs, base_meta) if lbl == base_label
-                      else _scenario_frames(cands[lbl]))
-        if (meta["plan_year"], meta["n_weeks"]) != (base_meta["plan_year"],
-                                                    base_meta["n_weeks"]):
-            skipped.append(f"{lbl} ({meta['plan_year']}, {meta['n_weeks']} wks)")
-            continue
-        long, order = budget_table(grain, lobs=lobs)
-        results[lbl] = (long, order, meta)
-    if skipped:
-        st.warning("Skipped — different plan year or horizon than the base, so "
-                   "periods wouldn't align: " + "; ".join(skipped))
-    if len(results) < 2:
+    sc = scenario_compare(picks, base_label, grain, metric)
+    if sc["skipped"]:
+        st.warning(sc["skipped"])
+    if not sc["ok"]:
         return
-
-    # ---- headline compare, Δ vs base
-    base_long, base_order, _ = results[base_label]
-    bh = _budget_headline(base_long, base_order)
-    rows = []
-    for lbl, (long, order, meta) in results.items():
-        h = _budget_headline(long, order)
-        growth = ((meta["members_end"] / meta["members_start"] - 1) * 100
-                  if meta["members_start"] > 0 else np.nan)
-        rows.append({
-            "Scenario": lbl,
-            "Members (year-end)": meta["members_end"],
-            "Member growth %": growth,
-            "Contacts": h["Contacts"],
-            "Δ Contacts %": ((h["Contacts"] / bh["Contacts"] - 1) * 100
-                             if bh["Contacts"] else np.nan),
-            "Avg Required FTE": h["Avg Required FTE"],
-            "Δ Avg FTE": h["Avg Required FTE"] - bh["Avg Required FTE"],
-            "Peak Required FTE": h["Peak Required FTE"],
-            "Δ Peak FTE": h["Peak Required FTE"] - bh["Peak Required FTE"],
-            "Worst Net FTE": h["Worst Net FTE"],
-        })
-    cmp_df = pd.DataFrame(rows).set_index("Scenario")
-    st.dataframe(cmp_df.style.format({
-        "Members (year-end)": "{:,.0f}", "Member growth %": "{:+.1f}%",
-        "Contacts": "{:,.0f}", "Δ Contacts %": "{:+.1f}%",
-        "Avg Required FTE": "{:,.1f}", "Δ Avg FTE": "{:+.1f}",
-        "Peak Required FTE": "{:,.1f}", "Δ Peak FTE": "{:+.1f}",
-        "Worst Net FTE": "{:,.1f}"}, na_rep="—"), width="stretch")
-
-    # ---- period × scenario for the page's chosen metric
-    per = pd.DataFrame({lbl: long.groupby("Period", sort=False)[metric].sum()
-                        .reindex(base_order)
-                        for lbl, (long, order, meta) in results.items()})
-    fmt = "{:,.0f}" if metric in ("Contacts", "Avg Overall HC") else "{:,.1f}"
-    st.dataframe(per.style.format(fmt, na_rep="—"), width="stretch")
-    if metric == "Worst Net FTE":
-        st.caption("⚠️ Summed across LOBs — a consolidated figure hides which line "
-                   "is short. Use the per-LOB table above for that.")
-
-    cdf = (per.rename_axis("Period").reset_index()
-           .melt("Period", var_name="Scenario", value_name=metric))
-    palette = brand.CATEGORICAL
+    st.dataframe(sc["headline"].style.format(sc["formats"], na_rep="—"),
+                 width="stretch")
+    st.dataframe(sc["per"].style.format(sc["format"], na_rep="—"), width="stretch")
+    if sc["note"]:
+        st.caption(sc["note"])
+    labels = sc["labels"]
     brand.chart(
-        alt.Chart(cdf).mark_bar(cornerRadius=2, opacity=.9).encode(
+        alt.Chart(sc["chart"]).mark_bar(cornerRadius=2, opacity=.9).encode(
             x=alt.X("Period:O", sort=None, axis=alt.Axis(labelAngle=-45, title=None)),
-            xOffset=alt.XOffset("Scenario:N", sort=list(results)),
+            xOffset=alt.XOffset("Scenario:N", sort=labels),
             y=alt.Y(f"{metric}:Q", title=metric),
-            color=alt.Color("Scenario:N", sort=list(results),
-                            scale=alt.Scale(range=palette[:len(results)]),
+            color=alt.Color("Scenario:N", sort=labels,
+                            scale=alt.Scale(range=brand.CATEGORICAL[:len(labels)]),
                             legend=alt.Legend(orient="bottom", title=None)),
             tooltip=["Period", "Scenario",
                      alt.Tooltip(f"{metric}:Q", format=",.1f")]),
         height=260)
-
-    st.download_button(
-        f"Download the scenario compare ({grain.lower()}, all metrics) as CSV",
-        pd.concat([long.assign(Scenario=lbl)
-                   for lbl, (long, order, meta) in results.items()]).to_csv(index=False),
-        file_name=f"budget_scenarios_{plan_year()}_{grain.lower()}.csv",
-        mime="text/csv", key="cmp_csv")
+    fname, flat = sc["export"]
+    st.download_button(sc["export_label"], flat.to_csv(index=False),
+                       file_name=fname, mime="text/csv", key="cmp_csv")
 
 
 def render_budget_page():
+    """The figures, tiles and wording are the engine's (`budget_rollup`),
+    shared with the desktop app; this page draws them."""
     import altair as alt
     yr = plan_year()
     st.header(f"Budget — {yr} volume & FTE")
-    st.caption(
-        f"The plan as leadership consumes it: **how many contacts** we expect in "
-        f"{yr} and **how many people** it takes to serve them, by month or quarter. "
-        "Contacts are summed across the period; FTE is averaged (headcount is a "
-        "level, not a flow) with the peak week shown alongside. A week belongs to "
-        "the period its Wednesday falls in.")
+    st.caption(BUDGET_PAGE_CAPTION.format(yr=yr))
     page_help("Budget")
 
     c1, c2 = st.columns([1, 2])
-    grain = c1.radio("Grain", ["Monthly", "Quarterly"], horizontal=True,
-                     key="budget_grain")
-    metric = c2.selectbox(
-        "Metric", ["Contacts", "Avg Required FTE", "Peak Required FTE",
-                   "Avg Staffed FTE", "Worst Net FTE", "Avg Overall HC"],
-        key="budget_metric")
+    grain = c1.radio("Grain", BUDGET_GRAINS, horizontal=True, key="budget_grain")
+    metric = c2.selectbox("Metric", BUDGET_METRICS, key="budget_metric")
 
-    long, order = budget_table(grain)
-    if long.empty:
+    roll = budget_rollup(grain, metric)
+    if roll is None:
         st.info("No LOBs in the plan yet.")
         return
-    if float(long["Contacts"].sum()) <= 0:
-        st.warning("No demand in the plan yet — set **Members** (sidebar) and **CPM** "
-                   "per LOB on Capacity Plan, then come back. The budget is derived "
-                   "from those drivers; it is never entered separately.")
+    if roll["no_demand"]:
+        st.warning(roll["no_demand"])
 
     # ---- the drivers, stated up front: every number below traces to these ----
-    ms = float(st.session_state.get("members_start", 0.0) or 0.0)
-    me = float(st.session_state.get("members_end", 0.0) or 0.0)
-    cpm_bits = []
-    for lob, d in st.session_state.lobs.items():
-        c = pd.to_numeric(d["demand"]["CPM"], errors="coerce")
-        if float(c.mean() or 0) <= 0:
-            continue
-        trend = ("→" if abs(float(c.iloc[-1]) - float(c.iloc[0])) < 0.005
-                 else ("↓" if float(c.iloc[-1]) < float(c.iloc[0]) else "↑"))
-        cpm_bits.append(f"{lob} <b>{float(c.mean()):.2f}</b>{trend}")
-    growth = f"({(me / ms - 1) * 100:+.1f}%)" if ms > 0 else "(no member base entered)"
-    brand.band(
-        f"<b>Drivers</b> — Members <b>{ms:,.0f} → {me:,.0f}</b> {growth} · "
-        "CPM (avg, direction): "
-        + " · ".join(cpm_bits or ["<i>none entered</i>"])
-        + f" · contacts = Members × CPM ÷ {WEEKS_PER_YEAR} × seasonality")
-
-    # ---- headline totals ----------------------------------------------------
-    tot_contacts = float(long["Contacts"].sum())
-    peak = long.groupby("Period", sort=False)["Peak Required FTE"].sum()
-    avg_req = (long.groupby("Period", sort=False)["Avg Required FTE"].sum()
-               .reindex(order))
-    worst_p = peak.reindex(order).idxmax() if len(peak) else "—"
-    brand.stat_row([
-        {"label": f"{yr} contacts", "value": f"{tot_contacts:,.0f}",
-         "spark": long.groupby("Period", sort=False)["Contacts"].sum()
-                      .reindex(order).tolist(), "spark_color": brand.CYAN},
-        {"label": "Avg required FTE", "value": f"{avg_req.mean():.1f}",
-         "spark": avg_req.tolist(), "spark_color": brand.VIOLET},
-        {"label": "Peak required FTE", "value": f"{peak.max():.1f}",
-         "spark": peak.reindex(order).tolist(), "spark_color": brand.AMBER},
-        {"label": "Peak period", "value": str(worst_p).split(" ")[-1]},
-    ])
+    brand.band(_md_b(roll["drivers"]))
+    brand.stat_row([{**t, **({"spark_color": _SPARK[t["spark_role"]]}
+                             if t.get("spark_role") else {})}
+                    for t in roll["tiles"]])
 
     # ---- LOB × period pivot for the chosen metric ---------------------------
-    piv = long.pivot_table(index="LOB", columns="Period", values=metric,
-                           aggfunc="sum").reindex(columns=order)
-    total = piv.sum(axis=0).to_frame().T
-    total.index = ["— TOTAL —"]
-    grid = pd.concat([piv, total])
-    fmt = "{:,.0f}" if metric in ("Contacts", "Avg Overall HC") else "{:,.1f}"
-    st.dataframe(grid.style.format(fmt, na_rep="—"), width="stretch")
-    if metric == "Worst Net FTE":
-        st.caption("⚠️ The TOTAL row sums each LOB's worst week — a consolidated "
-                   "figure hides which line is short. Read the per-LOB rows.")
+    st.dataframe(roll["grid"].style.format(roll["format"], na_rep="—"),
+                 width="stretch")
+    if roll["note"]:
+        st.caption(roll["note"])
 
     # ---- one chart, one axis ------------------------------------------------
-    chart_df = long.groupby("Period", sort=False)[metric].sum().reindex(order) \
-        .rename_axis("Period").reset_index()
     brand.chart(
-        alt.Chart(chart_df).mark_bar(cornerRadius=3, opacity=.9).encode(
+        alt.Chart(roll["chart"]).mark_bar(cornerRadius=3, opacity=.9).encode(
             x=alt.X("Period:O", sort=None, axis=alt.Axis(labelAngle=-45, title=None)),
             y=alt.Y(f"{metric}:Q", title=metric),
-            color=alt.value(brand.CYAN if metric == "Contacts" else brand.VIOLET),
+            color=alt.value(_SPARK[roll["chart_role"]]),
             tooltip=["Period", alt.Tooltip(f"{metric}:Q", format=",.1f")]),
         height=240)
 
     # ---- the export ---------------------------------------------------------
-    st.download_button(
-        f"Download the {yr} budget ({grain.lower()}, all metrics) as CSV",
-        long.assign(**{"Plan year": yr, "Grain": grain}).to_csv(index=False),
-        file_name=f"budget_{yr}_{grain.lower()}.csv", mime="text/csv")
-    st.caption("Every figure is derived from the published plan's drivers — nothing "
-               "here is entered separately, so the budget cannot drift from the plan.")
+    fname, flat = roll["export"]
+    st.download_button(roll["export_label"], flat.to_csv(index=False),
+                       file_name=fname, mime="text/csv")
+    st.caption(roll["caption"])
     render_headcount_budget(yr)
     render_budget_baseline(grain, yr)
     render_scenario_compare(grain, metric)
@@ -3007,171 +2896,104 @@ def render_headcount_budget(yr: int):
 
 def render_budget_baseline(grain: str, yr: int):
     """Lock a published version as the year's official budget, and show how far
-    the working plan has drifted from it (manager ask 2026-08-02)."""
-    ptr = budget_baseline(yr)
-    RO = not st.session_state.get("editable", False)
-    # The baseline is a SHARED team file, so editing a private Sandbox copy
-    # is not enough to move it — only the edit-control holder can (audit
-    # 2026-10-14 #13).
-    _sandbox = bool(st.session_state.get("sandbox"))
+    the working plan has drifted from it (manager ask 2026-08-02). What is
+    locked, who may change it, the drift and the wording are the engine's
+    (`budget_lock_view`, `lock_budget`, `budget_drift_view`,
+    `budget_assumption_view`), shared with the desktop app."""
+    lk = budget_lock_view()
+    ptr = lk["ptr"]
 
     with brand.section(
             "budget_lock", f"Budget baseline — {yr}",
             "The plan as it was committed to, held still, so the year can be "
             "measured against it."):
         if ptr:
-            st.markdown(
-                f"**Locked: v{ptr.get('version')} · {ptr.get('name', '')}** — "
-                f"locked by {ptr.get('locked_by', '?')} "
-                f"{_when(ptr.get('locked_at', ''))}"
-                + (f" · _{ptr['note']}_" if ptr.get("note") else ""))
-            if ptr.get("history"):
-                with st.expander(f"Re-baselined {len(ptr['history'])} time(s)"):
+            st.markdown(lk["status"])
+            if lk["history"]:
+                with st.expander(f"Re-baselined {len(lk['history'])} time(s)"):
                     # Append-only: the ORIGINAL baseline is always the first
                     # row, so a re-lock can never quietly erase the number the
                     # year was actually committed to.
-                    for h in ptr["history"]:
-                        st.caption(f"was v{h.get('version')} · {h.get('name', '')} "
-                                   f"— {h.get('locked_by', '?')} "
-                                   f"{_when(h.get('locked_at', ''))}"
-                                   + (f" · {h['note']}" if h.get("note") else ""))
+                    for h in lk["history"]:
+                        st.caption(h)
         else:
-            st.info(f"No {yr} budget locked yet. Pick the published version that "
-                    "was approved and lock it — nothing else changes, and the "
-                    "version stays editable as the working plan.")
+            st.info(lk["empty"])
 
         # Only versions of THIS plan year: a 2027 snapshot cannot be 2026's
-        # budget, and letting one be picked would produce a drift table whose
-        # periods do not line up.
-        vers = collab.changelog(SCENARIO_DIR, yr)
-        if not vers:
-            st.caption(f"Nothing published for {yr} yet — publish the approved "
-                       "plan first, then lock it here.")
-        elif RO or _sandbox:
-            st.caption("Sandbox is private — leave it and take control (sidebar) "
-                       "to lock or change the shared baseline." if _sandbox and not RO
-                       else "Take control (sidebar) to lock or change the baseline.")
+        # budget. The baseline is a SHARED team file, so only the edit-control
+        # holder may move it — a private Sandbox cannot (audit 2026-10-14 #13).
+        if not lk["can"]:
+            st.caption(lk["why"])
         else:
-            opts = {f"v{j['version']} · {j.get('name', '')} · "
-                    f"{_when(j.get('published_at', ''))}": j for j in vers}
+            opts = lk["options"]
             c1, c2 = st.columns([2, 1])
             pick = c1.selectbox("Version to lock as the budget", list(opts),
                                 key="bl_pick")
             note = c2.text_input("Note (optional)", key="bl_note",
                                  placeholder="approved by Finance")
             b1, b2 = st.columns(2)
-            _label = "Re-baseline the budget" if ptr else "Lock as the budget"
             _sure = True
             if ptr:
                 # Re-baselining resets what "drift" means, which is the whole
                 # point of having a baseline — so it takes a deliberate tick,
                 # never a single stray click.
-                _sure = st.checkbox(
-                    f"Yes — replace v{ptr.get('version')} as the {yr} baseline",
-                    key="bl_confirm")
-            if b1.button(_label, width="stretch", disabled=not _sure,
+                _sure = st.checkbox(lk["confirm"], key="bl_confirm")
+            if b1.button(lk["lock_label"], width="stretch", disabled=not _sure,
                          key="bl_lock"):
-                j = opts[pick]
-                try:
-                    collab.write_budget(SCENARIO_DIR, yr, {
-                        "file": j["_file"], "version": j["version"],
-                        "name": j.get("name", ""), "locked_by": st.session_state.user,
-                        "locked_at": collab._iso(collab._now()), "note": note})
-                except OSError as exc:
-                    st.error(f"Baseline NOT changed — {exc}. Try again in a moment.")
+                ok, msg = lock_budget(opts[pick], note)
+                if not ok:
+                    st.error(msg)
                 else:
-                    st.success(f"v{j['version']} is now the {yr} budget baseline.")
+                    st.success(msg)
                     st.session_state.pop("bl_confirm", None)  # guard every use
                     st.rerun()
             if ptr and b2.button("Clear the baseline", width="stretch",
                                  disabled=not _sure, key="bl_clear"):
-                collab.clear_budget(SCENARIO_DIR, yr)
-                st.success("Baseline cleared — the published version is untouched.")
-                st.session_state.pop("bl_confirm", None)
-                st.rerun()
+                ok, msg = clear_budget_lock()
+                (st.success if ok else st.error)(msg)
+                if ok:
+                    st.session_state.pop("bl_confirm", None)
+                    st.rerun()
 
     if not ptr:
         return
-    got = budget_drift(grain)
-    if got is None:
-        st.warning("The locked budget snapshot could not be read.")
+    # The checkbox renders inside the section, but the engine needs its value
+    # to build the table — read the keyed state (False before first render).
+    dv = budget_drift_view(grain, bool(st.session_state.get("bl_bylob", False)))
+    if dv is None:
         return
-    frame, meta = got
-    if meta.get("misaligned"):
-        st.warning(
-            f"The {yr} budget was built on a "
-            f"{meta['budget']['n_weeks']}-week horizon and the working plan is "
-            f"{meta['working']['n_weeks']} — the periods do not line up, so a "
-            "drift table would be misleading. Comparison refused.")
+    if dv.get("problem"):
+        st.warning(dv["problem"])
         return
 
-    with brand.section("budget_drift", f"Plan vs budget — {yr} drift",
-                       "Δ = working plan − budget. Positive Required FTE means "
-                       "the year is asking for more people than were budgeted."):
-        head = budget_drift_headline(grain)
-        if head:
-            _c = head["contacts"]
-            _pct = ("" if np.isnan(head["contacts_pct"])
-                    else f" ({head['contacts_pct']:+.1f}%)")
-            brand.stat_row([
-                {"label": "Contacts vs budget", "value": f"{_c:+,.0f}",
-                 "sub": f"for the year{_pct}"},
-                {"label": "Avg Required FTE", "value": f"{head['req']:+.1f}",
-                 "sub": "more people needed" if head["req"] > 0
-                        else "fewer people needed"},
-                {"label": "Avg Staffed FTE", "value": f"{head['stf']:+.1f}",
-                 "sub": "vs the budgeted supply"},
-            ])
-        show_lob = st.checkbox("Break out by line of business", key="bl_bylob")
-        cols = ["Period"] + (["LOB"] if show_lob else [])
-        if show_lob:
-            grid = frame[cols + [f"{c} Δ" for c in BUDGET_DRIFT_COLS]]
-        else:
-            agg = {f"{c} Δ": "sum" for c in BUDGET_DRIFT_COLS}
-            grid = frame.groupby("Period", sort=False).agg(agg).reindex(
-                meta["order"]).reset_index()
-        st.dataframe(grid.round(1), width="stretch", hide_index=True)
-        st.download_button(
-            f"Download the {yr} budget drift ({grain.lower()}) as CSV",
-            frame.round(2).to_csv(index=False),
-            file_name=f"budget_drift_{yr}_{grain.lower()}.csv", mime="text/csv")
-        st.caption(
-            f"Budget = v{meta['ptr'].get('version')}, recomputed through the same "
-            "engine as the working plan — so a difference here is a real change "
-            "in drivers or supply, never two systems disagreeing about arithmetic.")
+    with brand.section("budget_drift", dv["title"], dv["note"]):
+        if dv["tiles"]:
+            brand.stat_row(dv["tiles"])
+        st.checkbox("Break out by line of business", key="bl_bylob")
+        st.dataframe(dv["grid"], width="stretch", hide_index=True)
+        fname, flat = dv["export"]
+        st.download_button(dv["export_label"], flat.to_csv(index=False),
+                           file_name=fname, mime="text/csv")
+        st.caption(dv["caption"])
 
     # The table above says the year moved; this one says WHY it moved.
-    got_a = budget_assumption_drift()
-    if got_a is None:
+    av = budget_assumption_view(bool(st.session_state.get("bl_changed", True)))
+    if av is None:
         return
-    aframe, _ = got_a
-    n_moved = int(aframe["_changed"].sum())
-    with brand.section(
-            "budget_assum", f"Assumptions vs budget — {yr}",
-            "What we planned WITH, then and now: shrinkage, occupancy, AHT, "
-            "attrition, ramp, and the weekly drivers. Locked with the version, "
-            "so this is what was actually committed to."):
-        if n_moved:
-            st.markdown(f"**{n_moved} assumption(s) have moved since the budget "
-                        "was locked.**")
+    with brand.section("budget_assum", av["title"], av["note"]):
+        if av["moved"]:
+            st.markdown(av["headline"])
         else:
-            st.success("Every planning assumption still matches the budget.")
-        only = st.checkbox("Show only what changed", value=True, key="bl_changed")
-        show = aframe[aframe["_changed"]] if only else aframe
-        if show.empty:
-            st.caption("Nothing to show — tick off the filter to see every "
-                       "assumption the budget locked in.")
+            st.success(av["headline"])
+        st.checkbox("Show only what changed", value=True, key="bl_changed")
+        if av["grid"].empty:
+            st.caption(av["empty"])
         else:
-            st.dataframe(show.drop(columns=["_changed"]), width="stretch",
-                         hide_index=True)
-        st.download_button(
-            f"Download the {yr} assumption drift as CSV",
-            aframe.drop(columns=["_changed"]).to_csv(index=False),
-            file_name=f"budget_assumptions_{yr}.csv", mime="text/csv")
-        st.caption(
-            "**Weeks changed** counts how many of the horizon's weeks a weekly "
-            "driver actually moved in — an average alone cannot tell a one-week "
-            "correction from a re-plan of the whole year.")
+            st.dataframe(av["grid"], width="stretch", hide_index=True)
+        fname, flat = av["export"]
+        st.download_button(av["export_label"], flat.to_csv(index=False),
+                           file_name=fname, mime="text/csv")
+        st.caption(av["caption"])
 
 
 def render_guide_page():

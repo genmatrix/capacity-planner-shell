@@ -24,7 +24,7 @@ import engine
 import palette
 from . import startup, theme
 from .assumptions import AssumptionsPanel
-from .budgetview import BudgetView
+from .budgetpage import BudgetPage
 from .charts import AttritionTrendChart, DemandSupplyChart, MonthBarsChart, basis_note
 from .execview import ExecView
 from .frames import FrameModel
@@ -348,8 +348,10 @@ class MainWindow(QMainWindow):
         self.pages = QTabWidget()
         self.pages.addTab(self.exec_view, "Executive View")
         self.pages.addTab(cap_page, "Capacity Plan")
-        self.budget_view = BudgetView(self.session, say=self.say, export=self._export)
-        self.pages.addTab(self.budget_view, "Budget")
+        self.budget_page = BudgetPage(self.session, say=self.say, export=self._export,
+                                      on_change=self._budget_changed)
+        self.budget_view = self.budget_page.hc          # the typed headcount budget
+        self.pages.addTab(self.budget_page, "Budget")
         self.pages.currentChanged.connect(self._page_changed)
         self._lob_chosen = False
         split = QSplitter(Qt.Horizontal)
@@ -770,13 +772,20 @@ class MainWindow(QMainWindow):
         self.meta.setText(f"Plan year {self.session.year} · {engine._today():%b %d, %Y}")
         self._exec_stale = True
         self.refresh_exec()
-        self.budget_view.mark_stale()
+        self.budget_page.mark_stale()
         self.refresh_budget()
 
     def refresh_budget(self) -> None:
         """The Budget page, only while it is the page on screen."""
-        if self.pages.currentWidget() is self.budget_view:
-            self.budget_view.refresh()
+        if self.pages.currentWidget() is self.budget_page:
+            self.budget_page.refresh()
+
+    def _budget_changed(self, lists: bool = False) -> None:
+        """The Budget page locked/cleared the baseline or saved what-ifs: the
+        Executive View's budget pill and the what-if list show those."""
+        self._exec_stale = True
+        if lists:
+            self.team.reload()
 
     def refresh_exec(self) -> None:
         """Redraw the Executive View — only while it is the page on screen.
@@ -825,11 +834,15 @@ class MainWindow(QMainWindow):
         # by THOSE, not by the status text: it counts idle minutes, and a
         # redraw every minute would drop whatever the planner was hovering.
         lock, act0 = t["lock"] or {}, t["active"] or {}
-        key = (t["year"], act0.get("version"), lock.get("user"), t["lock_stale"], t["i_edit"])
+        # The locked budget is in the key too: a colleague locking or clearing
+        # it must redraw an open Budget page and the Executive View's line.
+        bud = engine.budget_baseline(t["year"]) or {}
+        key = (t["year"], act0.get("version"), lock.get("user"), t["lock_stale"], t["i_edit"],
+               bud.get("version"), bud.get("locked_at"), len(bud.get("history") or []))
         if key != getattr(self, "_exec_key", None):
             self._exec_key = key
             self._exec_stale = True
-            self.budget_view.mark_stale()
+            self.budget_page.mark_stale()
         self.status.setText(self.status_text())
         self.refresh_exec()
         self.refresh_budget()
