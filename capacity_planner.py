@@ -72,7 +72,10 @@ from engine import (  # noqa: F401 — the planning engine, shared with the desk
     _PLAN_ROW_FORMULAS, attrition_trend_frame, _line_arrays,
     _attrition_weekly, _monthly_rows, attrition_by_month,
     attrition_by_month_consolidated, _safe_name, plan_export,
-    reconciliation_export, csv_bytes, _model_members, _planned_cpm,
+    reconciliation_export, csv_bytes, hc_budget_frame, hc_budget_leads,
+    hc_budget_saved, hc_budget_compare, hc_budget_export, save_hc_budget,
+    HC_BUDGET_DEFINITION, HC_BUDGET_LIMITS, HC_BUDGET_VIEWS, HC_BUDGET_DELTA,
+    hc_budget_view, _model_members, _planned_cpm,
     plan_with_demand_benchmarks, build_reconciliation, _org_actual_aht,
     _org_measured_attrition, _compact, period_key, budget_table,
     BUDGET_DRIFT_COLS, budget_baseline, BUDGET_DRIVER_COLS, _num,
@@ -2891,8 +2894,115 @@ def render_budget_page():
         file_name=f"budget_{yr}_{grain.lower()}.csv", mime="text/csv")
     st.caption("Every figure is derived from the published plan's drivers — nothing "
                "here is entered separately, so the budget cannot drift from the plan.")
+    render_headcount_budget(yr)
     render_budget_baseline(grain, yr)
     render_scenario_compare(grain, metric)
+
+
+def render_headcount_budget(yr: int):
+    """Typed monthly headcount budget (months down, lines across) and how the
+    working plan's monthly average compares (user 2026-12-03). The figures and
+    the gate are the engine's; this draws and collects."""
+    with brand.section("hcbudget", f"Headcount budget — {yr}",
+                       "The approved monthly average headcount, typed by month "
+                       "and line, beside what the working plan carries."):
+        saved = hc_budget_saved(yr) or {}
+        names = list(st.session_state.lobs.keys())
+        stamp = (saved.get("saved_at"), saved.get("saved_by"),
+                 len(saved.get("history") or []), tuple(names))
+        fkey, lkey, skey, bkey = (f"hcb_frame_{yr}", f"hcb_leads_{yr}",
+                                  f"_hcb_seen_{yr}", f"_hcb_base_{yr}")
+        # The ticks are ALSO kept in a plain key: Streamlit drops a widget's
+        # own state when it skips a run (another page, another year), and the
+        # multiselect would come back empty — leads silently out of the
+        # comparison, and out of the file on the next save.
+        vkey = f"_hcb_leads_val_{yr}"
+        cur = st.session_state.get(fkey)
+        on_file_leads = hc_budget_leads(yr)
+        dirty = (cur is not None and bkey in st.session_state
+                 and list(cur.columns) == names
+                 and (not cur.equals(st.session_state[bkey])
+                      or list(st.session_state.get(vkey, on_file_leads)) != on_file_leads))
+        moved = st.session_state.get(skey) != stamp
+        if cur is None or (moved and not dirty):
+            on_file = hc_budget_frame(yr)
+            st.session_state[fkey] = cur = on_file.copy()
+            st.session_state[bkey] = on_file.copy()
+            st.session_state[vkey] = list(on_file_leads)
+            st.session_state[lkey] = list(on_file_leads)
+            st.session_state[skey] = stamp
+        elif moved:
+            st.warning("The saved budget changed while you were editing "
+                       f"(saved {saved.get('saved_at')} by {saved.get('saved_by')}). "
+                       "Saving now replaces it with what is on your screen.")
+        if lkey not in st.session_state:          # the widget was wiped: put it back
+            st.session_state[lkey] = [n for n in st.session_state.get(vkey, on_file_leads)
+                                      if n in names]
+        can = bool(st.session_state.get("editable")) and not st.session_state.get("sandbox")
+        st.caption(HC_BUDGET_DEFINITION)
+        if not can:
+            st.caption(f"Read-only — take edit control of {yr} to change the budget. "
+                       "It is one shared file for the team, so a Sandbox cannot save it.")
+        edited = stable_editor(
+            cur.reset_index(), state_key=f"hcb_{yr}", width="stretch", num_rows="fixed",
+            height=35 * 13 + 3,
+            hide_index=True, disabled=True if not can else ["Month"],
+            column_config={n: st.column_config.NumberColumn(
+                min_value=HC_BUDGET_LIMITS[0], max_value=HC_BUDGET_LIMITS[1],
+                format="%.1f") for n in names})
+        cur = edited.set_index("Month").astype(float)
+        st.session_state[fkey] = cur
+        leads = st.multiselect(
+            "Lines whose budget includes leads", names, key=lkey, disabled=not can,
+            help="For these lines the plan side adds the Leads/Project count "
+                 "to its headcount before comparing.")
+        st.session_state[vkey] = list(leads)
+        unsaved = ((not cur.equals(st.session_state[bkey]))
+                   or list(leads) != on_file_leads)
+        c1, c2 = st.columns([1, 4])
+        if c1.button("Save budget", key=f"hcb_save_{yr}", type="primary",
+                     disabled=not (can and unsaved)):
+            rec, why = save_hc_budget(cur, leads)
+            if why:
+                st.error(why)
+            else:
+                st.session_state[bkey] = cur.copy()
+                st.session_state[skey] = (rec.get("saved_at"), rec.get("saved_by"),
+                                          len(rec.get("history") or []), tuple(names))
+                st.rerun()
+        if saved.get("saved_at"):
+            c2.caption(f"Last saved {saved['saved_at']} by {saved.get('saved_by', '?')}"
+                       f" · {len(saved.get('history') or [])} earlier save(s) kept in the file"
+                       + (" · **unsaved changes on screen**" if unsaved else ""))
+        elif unsaved:
+            c2.caption("**Unsaved changes on screen.**")
+        else:
+            c2.caption("Nothing saved for this year yet.")
+
+        cmp = hc_budget_compare(cur, leads, yr)
+        show = st.radio("Show", HC_BUDGET_VIEWS, horizontal=True, key=f"hcb_show_{yr}")
+        view, signed = hc_budget_view(cmp, show)
+
+        def _tone(v):
+            if pd.isna(v) or v < 0.05:
+                return ""
+            return f"color: {brand.TIGHT}; font-weight: 600"
+        d_cols = [c for c in view.columns
+                  if signed or (isinstance(c, tuple) and c[-1] == HC_BUDGET_DELTA)]
+        sty = view.style.format("{:,.1f}", na_rep="—")
+        if d_cols:
+            sty = sty.format("{:+,.1f}", na_rep="—", subset=d_cols).map(_tone, subset=d_cols)
+            st.caption("Difference = plan − budget. Positive (amber) = the plan carries "
+                       "more people than the budget; negative = room under the budget. "
+                       "None = no budget typed.")
+        # tall enough for all twelve months and the year row — no inner scroll
+        st.dataframe(sty, width="stretch", key=f"hcb_tbl_{yr}",
+                     height=35 * (len(view) + view.columns.nlevels) + 3)
+        if cmp["note"]:
+            st.caption(cmp["note"])
+        fname, flat = hc_budget_export(cmp, yr)
+        st.download_button("Download budget vs. plan as CSV", csv_bytes(flat),
+                           file_name=fname, mime="text/csv", key=f"hcb_csv_{yr}")
 
 
 def render_budget_baseline(grain: str, yr: int):

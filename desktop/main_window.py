@@ -24,6 +24,7 @@ import engine
 import palette
 from . import startup, theme
 from .assumptions import AssumptionsPanel
+from .budgetview import BudgetView
 from .charts import AttritionTrendChart, DemandSupplyChart, MonthBarsChart, basis_note
 from .execview import ExecView
 from .frames import FrameModel
@@ -347,6 +348,8 @@ class MainWindow(QMainWindow):
         self.pages = QTabWidget()
         self.pages.addTab(self.exec_view, "Executive View")
         self.pages.addTab(cap_page, "Capacity Plan")
+        self.budget_view = BudgetView(self.session, say=self.say, export=self._export)
+        self.pages.addTab(self.budget_view, "Budget")
         self.pages.currentChanged.connect(self._page_changed)
         self._lob_chosen = False
         split = QSplitter(Qt.Horizontal)
@@ -443,11 +446,12 @@ class MainWindow(QMainWindow):
         Capacity Plan page is for editing ONE line, so the first visit there
         moves the picker to the first line — unless the planner has picked
         something themselves (Consolidated totals are a legitimate view)."""
-        if (self.pages.currentWidget() is not self.exec_view and not self._lob_chosen
+        if (self.pages.currentIndex() == 1 and not self._lob_chosen
                 and self.current_lob() == CONSOLIDATED and self.session.lob_names()):
             self.lob_box.setCurrentIndex(0)
             self.refresh_all()
         self.refresh_exec()
+        self.refresh_budget()
 
     def _year_picked(self, _i: int) -> None:
         year = self.year_box.currentData()
@@ -766,6 +770,13 @@ class MainWindow(QMainWindow):
         self.meta.setText(f"Plan year {self.session.year} · {engine._today():%b %d, %Y}")
         self._exec_stale = True
         self.refresh_exec()
+        self.budget_view.mark_stale()
+        self.refresh_budget()
+
+    def refresh_budget(self) -> None:
+        """The Budget page, only while it is the page on screen."""
+        if self.pages.currentWidget() is self.budget_view:
+            self.budget_view.refresh()
 
     def refresh_exec(self) -> None:
         """Redraw the Executive View — only while it is the page on screen.
@@ -818,8 +829,10 @@ class MainWindow(QMainWindow):
         if key != getattr(self, "_exec_key", None):
             self._exec_key = key
             self._exec_stale = True
+            self.budget_view.mark_stale()
         self.status.setText(self.status_text())
         self.refresh_exec()
+        self.refresh_budget()
         act = t["active"]
         if t["advanced"]:
             self.banner.setText(f"The {t['year']} plan advanced to v{act['version']} "

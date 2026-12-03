@@ -364,6 +364,27 @@ class Session:
         holding edit control of the year — the same two cases as Streamlit."""
         return bool(self.state.get("sandbox")) or self.team_status()["i_edit"]
 
+    # ---- headcount budget (typed monthly figures; the engine's file and rules) ----
+    def can_edit_budget(self) -> bool:
+        """The budget is one shared file: it needs edit control of the year,
+        and a Sandbox (private) may not write it."""
+        return (not self.state.get("sandbox")) and bool(self.team_status()["i_edit"])
+
+    def hc_budget_saved(self):
+        return engine.hc_budget_saved(self.year)
+
+    def hc_budget_frame(self):
+        return engine.hc_budget_frame(self.year)
+
+    def hc_budget_leads(self) -> list:
+        return engine.hc_budget_leads(self.year)
+
+    def hc_budget_compare(self, frame=None, leads=None) -> dict:
+        return engine.hc_budget_compare(frame, leads, self.year)
+
+    def save_hc_budget(self, frame, leads):
+        return engine.save_hc_budget(frame, leads)
+
     def set_sandbox(self, on: bool) -> None:
         self.state.sandbox = bool(on)
 

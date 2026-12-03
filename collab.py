@@ -538,6 +538,44 @@ def write_budget(d, year, meta: dict):
                   json.dumps({**meta, "plan_year": int(year), "history": hist}))
 
 
+# ---- headcount budget: the monthly figures Finance approved, typed in ------
+# A SECOND kind of budget, and deliberately not part of any plan: it is a
+# number someone hands the team, so restoring an older version or opening a
+# what-if must not move it. One file per plan year, re-saved whole; the
+# previous save goes onto `history` (append-only, like the lock above).
+def hc_budget_path(d, year) -> Path:
+    return Path(d) / f"hc-budget-{int(year)}.json"
+
+
+def read_hc_budget(d, year):
+    return _memo(("hc_budget", str(d), int(year)),
+                 lambda: _read_json_pointer(hc_budget_path(d, year)))
+
+
+def write_hc_budget(d, year, values: dict, include_leads, user: str) -> dict:
+    """Save `year`'s typed headcount budget. `values` = {LOB: [12 monthly
+    figures, None where blank]}. Only a MISSING file means "no history"; any
+    other read failure raises rather than erase what was saved before."""
+    p = hc_budget_path(_dir(d), int(year))
+    try:
+        prev = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        prev = None
+    except (OSError, ValueError) as exc:
+        raise OSError(f"the saved {int(year)} headcount budget could not be read "
+                      f"({exc.__class__.__name__}) — not overwriting it") from exc
+    hist = list(prev.get("history", [])) if prev else []
+    if prev:
+        hist.append({k: v for k, v in prev.items() if k != "history"})
+    rec = {"plan_year": int(year), "values": values,
+           "include_leads": sorted(str(x) for x in (include_leads or [])),
+           "saved_by": user,
+           "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+           "history": hist}
+    _atomic_write(p, json.dumps(rec))
+    return rec
+
+
 def clear_budget(d, year) -> bool:
     """Remove the designation. The SNAPSHOT is untouched — this unpicks a
     pointer, it never deletes a published version."""

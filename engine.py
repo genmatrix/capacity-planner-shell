@@ -3812,6 +3812,239 @@ def budget_table(grain: str, lobs: dict | None = None) -> tuple[pd.DataFrame, pd
     return long, order
 
 
+# ---- headcount budget: typed monthly figures vs. the plan's monthly average --
+# User 2026-12-03: "input by month the budget monthly average headcount by LOB
+# across the top and the month on the rows … compare to the current monthly
+# average based on the inputs in the plan". The budget is TYPED (Finance's
+# number) and kept in its own file per year (`collab.write_hc_budget`), never
+# in a plan. The plan side counts people the way that budget does:
+#   Production HC + new hires from the day they start (+ Leads/Project for the
+#   lines whose budget includes leads — the smaller specialty lines).
+# NH Lab HC is NOT added: those are the same new hires, already counted here.
+HC_BUDGET_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+HC_BUDGET_TOTAL = "Total"
+HC_BUDGET_LIMITS = (0.0, 100000.0)
+
+
+def nh_pipeline_hc(weeks: list[str], nh: pd.DataFrame) -> np.ndarray:
+    """New hires on the payroll but not yet in Production HC, per week: the
+    class size through training, then what the training-stage attrition
+    leaves through coaching. From graduation on they are in Production HC
+    (`nh_production_adds`), so the two never count the same person. Same
+    skip rules as that function — a half-typed row counts for nothing."""
+    out = np.zeros(len(weeks))
+    if nh is None or len(nh) == 0 or "Class Start Week" not in nh.columns:
+        return out
+    idx = {w: i for i, w in enumerate(weeks)}
+
+    def num(v):
+        x = pd.to_numeric(v, errors="coerce")
+        return 0.0 if pd.isna(x) else float(x)
+
+    for _, r in nh.dropna(subset=["Class Start Week"]).iterrows():
+        if r["Class Start Week"] not in idx:
+            continue
+        size = num(r.get("Class Size"))
+        tr_raw = pd.to_numeric(r.get("Training Wks"), errors="coerce")
+        co_raw = pd.to_numeric(r.get("Coaching Wks"), errors="coerce")
+        if size <= 0 or (pd.isna(tr_raw) and pd.isna(co_raw)):
+            continue
+        start = idx[r["Class Start Week"]]
+        tr, co = int(num(tr_raw)), int(num(co_raw))
+        out[start:start + tr] += size
+        out[start + tr:start + tr + co] += size * (1 - num(r.get("Training Attr %")) / 100)
+    return out
+
+
+def hc_budget_weekly(lob_data: dict, plan: pd.DataFrame, leads: bool = False) -> np.ndarray:
+    """One line's weekly headcount on the budget's own definition."""
+    hc = pd.to_numeric(plan["Production HC"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    hc = hc + nh_pipeline_hc(plan["Week"].tolist(), lob_data.get("nh"))
+    if leads and "Leads/Project" in plan.columns:
+        hc = hc + pd.to_numeric(plan["Leads/Project"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    return hc
+
+
+def hc_budget_saved(year: int | None = None) -> dict | None:
+    """The saved budget record for `year` (None when nothing is saved)."""
+    return collab.read_hc_budget(_scen(), plan_year() if year is None else year)
+
+
+def hc_budget_frame(year: int | None = None, lobs: dict | None = None) -> pd.DataFrame:
+    """The typed budget as the input grid: months down, one column per line of
+    the plan, blank where nothing was typed. A saved line that is no longer in
+    the plan is left out here and kept in the file."""
+    names = list((_S().lobs if lobs is None else lobs).keys())
+    saved = (hc_budget_saved(year) or {}).get("values") or {}
+    cols = {}
+    for n in names:
+        v = list(saved.get(n) or [])[:12]
+        v = v + [None] * (12 - len(v))
+        cols[n] = pd.to_numeric(pd.Series(v, dtype="object"), errors="coerce").to_numpy(dtype=float)
+    return pd.DataFrame(cols, index=pd.Index(HC_BUDGET_MONTHS, name="Month"),
+                        columns=names, dtype=float)
+
+
+def hc_budget_leads(year: int | None = None, lobs: dict | None = None) -> list[str]:
+    """Lines whose budget figure includes leads, in plan order."""
+    names = list((_S().lobs if lobs is None else lobs).keys())
+    inc = set((hc_budget_saved(year) or {}).get("include_leads") or [])
+    return [n for n in names if n in inc]
+
+
+def hc_plan_monthly(leads=None, lobs: dict | None = None) -> pd.DataFrame:
+    """The plan's monthly average headcount, months down × lines across. A
+    week belongs to the month its Wednesday is in (`period_key`); a month with
+    no plan week is blank."""
+    src = _S().lobs if lobs is None else lobs
+    leads = set(leads or [])
+    out = pd.DataFrame(index=pd.Index(HC_BUDGET_MONTHS, name="Month"),
+                       columns=list(src.keys()), dtype=float)
+    for name, d in src.items():
+        plan = compute_plan(d)
+        month = [week_owner_date(w).month for w in plan["Week"]]
+        ser = pd.Series(hc_budget_weekly(d, plan, name in leads)).groupby(month).mean()
+        for m, v in ser.items():
+            out.loc[HC_BUDGET_MONTHS[int(m) - 1], name] = float(v)
+    return out
+
+
+def hc_budget_compare(budget: pd.DataFrame | None = None, leads=None,
+                      year: int | None = None, lobs: dict | None = None) -> dict:
+    """Budget vs. the working plan, month by month. `budget`/`leads` default
+    to what is saved; a front end passes its unsaved grid to preview it.
+
+    Returns {"budget", "plan", "delta"} (months down, lines across, a Total
+    column and a "Year avg" row), "long" (one row per month and line, for the
+    export), "missing" (lines with no budget typed) and "note".
+    Δ = plan − budget: positive means the plan carries more people than the
+    budget allows. A blank budget cell gives a blank Δ, never a 0, and the
+    Total Δ adds up only the lines that HAVE a budget that month."""
+    src = _S().lobs if lobs is None else lobs
+    names = list(src.keys())
+    if budget is None:
+        budget = hc_budget_frame(year, src)
+    if leads is None:
+        leads = hc_budget_leads(year, src)
+    budget = budget.reindex(index=HC_BUDGET_MONTHS, columns=names).astype(float)
+    plan = hc_plan_monthly(leads, src)
+    delta = plan - budget
+    b, p, dl = budget.copy(), plan.copy(), delta.copy()
+    b[HC_BUDGET_TOTAL] = budget.sum(axis=1, min_count=1)
+    p[HC_BUDGET_TOTAL] = plan.sum(axis=1, min_count=1)
+    dl[HC_BUDGET_TOTAL] = delta.sum(axis=1, min_count=1)
+    for f in (b, p, dl):
+        f.loc["Year avg"] = f.mean(axis=0, skipna=True)
+    # the year's Δ compares like with like: only months that have a budget
+    both = budget.notna()
+    for n in names:
+        dl.loc["Year avg", n] = (float(delta[n][both[n]].mean())
+                                 if both[n].any() else np.nan)
+    tot = delta.sum(axis=1, min_count=1)
+    dl.loc["Year avg", HC_BUDGET_TOTAL] = float(tot.mean()) if tot.notna().any() else np.nan
+    rows = []
+    for n in names:
+        for m in HC_BUDGET_MONTHS:
+            rows.append({"Month": m, "Line of business": n,
+                         "Budget HC": budget.at[m, n], "Plan HC": plan.at[m, n],
+                         "Plan minus budget": delta.at[m, n],
+                         "Counts leads": "yes" if n in set(leads) else "no"})
+    missing = [n for n in names if not budget[n].notna().any()]
+    partial = [n for n in names if budget[n].notna().any() and not budget[n].notna().all()]
+    bits = []
+    if missing:
+        bits.append("No budget typed for " + ", ".join(missing) + ".")
+    if partial:
+        bits.append("Some months are blank for " + ", ".join(partial) + ".")
+    if missing or partial:
+        bits.append("The Total difference adds up only the lines that have a budget in that "
+                    "month, and the Year avg difference covers only the months that have one.")
+    return {"budget": b, "plan": p, "delta": dl, "long": pd.DataFrame(rows).round(3),
+            "missing": missing, "leads": list(leads), "note": " ".join(bits)}
+
+
+HC_BUDGET_DEFINITION = (
+    "Plan headcount here = **Production HC + new hires from the week they "
+    "start** (a class counts before it graduates), averaged over the month's "
+    "weeks. Lines ticked below also add **Leads/Project**. A week belongs to "
+    "the month its Wednesday is in. Difference = plan − budget: positive "
+    "means the plan carries more people than budgeted.")
+
+
+HC_BUDGET_VIEWS = ["Plan minus budget", "Budget and plan side by side",
+                   "Budget", "Plan monthly average"]
+HC_BUDGET_DELTA = "Δ"
+
+
+def hc_budget_view(cmp: dict, view: str) -> tuple[pd.DataFrame, bool]:
+    """(table, signed) for one of HC_BUDGET_VIEWS — the same table in both
+    apps. Side by side has two-level columns (line, Budget / Plan / Δ);
+    `signed` says the whole table is a difference (show the sign)."""
+    if view == "Budget and plan side by side":
+        parts = {}
+        for n in list(cmp["budget"].columns):
+            parts[(n, "Budget")] = cmp["budget"][n]
+            parts[(n, "Plan")] = cmp["plan"][n]
+            parts[(n, HC_BUDGET_DELTA)] = cmp["delta"][n]
+        return pd.DataFrame(parts), False
+    if view == "Budget":
+        return cmp["budget"], False
+    if view == "Plan monthly average":
+        return cmp["plan"], False
+    return cmp["delta"], True
+
+
+def hc_budget_export(cmp: dict, year) -> tuple[str, pd.DataFrame]:
+    """(file name, frame) for the comparison's CSV — one row per month and line."""
+    return f"headcount_budget_{int(year)}.csv", cmp["long"]
+
+
+def parse_hc_budget_value(text) -> tuple[bool, float | None]:
+    """A typed or pasted budget cell → (ok, value). Blank clears; thousands
+    separators accepted; negatives and non-numbers refused."""
+    t = str("" if text is None else text).strip().replace(",", "")
+    if t in ("", "—", "-", "nan", "None"):
+        return True, None
+    try:
+        v = float(t)
+    except ValueError:
+        return False, None
+    if not np.isfinite(v) or not (HC_BUDGET_LIMITS[0] <= v <= HC_BUDGET_LIMITS[1]):
+        return False, None
+    return True, v
+
+
+def save_hc_budget(frame: pd.DataFrame, leads=None) -> tuple[dict | None, str | None]:
+    """Save the typed budget for the plan year. Returns (record, None) or
+    (None, why it was refused). The file is shared by the team, so it needs
+    edit control of the year — a Sandbox is private and may not write it.
+    Lines saved earlier that are not in this plan are kept."""
+    year, user = _plan_year(), _S().user
+    if not collab.holds_lock(_scen(), year, user, _S().get(f"lock_token_{year}")):
+        return None, (f"Take edit control of {year} to save its headcount "
+                      "budget — it is shared by the whole team.")
+    names = list(_S().lobs.keys())
+    # Read past the few-second liveness cache: what is kept below (lines not
+    # in this plan) must come from the file as it is NOW, not a recent copy.
+    collab._invalidate(collab.hc_budget_path(_scen(), year))
+    prev = (collab.read_hc_budget(_scen(), year) or {})
+    values = {k: v for k, v in (prev.get("values") or {}).items() if k not in names}
+    f = frame.reindex(index=HC_BUDGET_MONTHS, columns=names)
+    for n in names:
+        col = pd.to_numeric(f[n], errors="coerce")
+        if ((col < HC_BUDGET_LIMITS[0]) | (col > HC_BUDGET_LIMITS[1])).any():
+            return None, f"{n}: a budget figure must be between 0 and {HC_BUDGET_LIMITS[1]:,.0f}."
+        values[n] = [None if pd.isna(x) else float(x) for x in col]
+    keep = [x for x in (prev.get("include_leads") or []) if x not in names]
+    inc = keep + [n for n in names if n in set(leads or [])]
+    try:
+        rec = collab.write_hc_budget(_scen(), year, values, inc, user)
+    except OSError as exc:
+        return None, f"Not saved: {exc}"
+    return rec, None
+
+
 # ---- budget baseline: the locked-in plan, and how far we have drifted -------
 # `active` is the latest published truth; `budget` is what was committed to
 # before the year started. Both point at immutable snapshots, so "drift" is a

@@ -91,6 +91,10 @@ QTabBar::tab {{ background: {P.BG}; color: {P.BODY}; border: 1px solid {P.BORDER
 QTabBar::tab:selected {{ background: {P.SURFACE}; color: {P.TEAL_DK}; font-weight: 600; }}
 QScrollArea, QWidget#panel {{ background: {P.SURFACE}; border: 0; }}
 QWidget#execPage {{ background: {P.SURFACE}; }}
+QWidget#budgetPage {{ background: {P.SURFACE}; }}
+QWidget#budgetPage QLabel {{ color: {P.TEXT}; }}
+QWidget#budgetPage QLabel#h2 {{ color: {P.TEXT}; font-size: 15px; font-weight: 600; }}
+QWidget#budgetPage QLabel#muted {{ color: {P.MUTED}; font-size: 11px; }}
 QScrollArea {{ border: 1px solid {P.BORDER}; border-radius: 8px; }}
 QSpinBox, QDoubleSpinBox, QLineEdit {{ background: {P.SURFACE}; color: {P.TEXT};
                                        border: 1px solid {P.BORDER}; border-radius: 5px;
