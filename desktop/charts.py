@@ -13,7 +13,7 @@ from datetime import date
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
@@ -90,7 +90,7 @@ class _Legend(QWidget):
 
 class _WeekChart(QWidget):
     """A plot over the plan's weeks with a legend, a 'today' marker and a
-    crosshair readout of every series at the hovered week."""
+    crosshair with a pop-up of every series at the hovered week."""
 
     def __init__(self, y_title: str, parent=None):
         super().__init__(parent)
@@ -109,10 +109,17 @@ class _WeekChart(QWidget):
         self.plot.setMinimumHeight(200)
         self.axis.setHeight(30)          # room for the month names
         lay.addWidget(self.plot, 1)
-        self.readout = QLabel("", objectName="caption")
-        lay.addWidget(self.readout)
+        # The pop-up: every series at the hovered week, beside the pointer —
+        # the browser chart's tooltip. A child of the plot, so it can never
+        # leave the chart or steal the mouse.
+        self.tip = QLabel(self.plot, objectName="chartTip")
+        self.tip.setTextFormat(Qt.RichText)
+        self.tip.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.tip.hide()
+        self.plot.installEventFilter(self)
         self.weeks: list[str] = []
         self.series: dict[str, np.ndarray] = {}
+        self._colours: dict[str, str] = {}
         self._cross = pg.InfiniteLine(angle=90, pen=_pen(P.MUTED, 1), movable=False)
         self._cross.setVisible(False)
         self.plot.scene().sigMouseMoved.connect(self._moved)
@@ -122,6 +129,8 @@ class _WeekChart(QWidget):
         self.weeks = [str(w) for w in weeks]
         self.axis.set_weeks(self.weeks)
         self.series = {}
+        self._colours = {}
+        self.tip.hide()
         self.plot.addItem(self._cross, ignoreBounds=True)
         tw = engine.today_week(self.weeks)
         if tw is not None:
@@ -142,27 +151,77 @@ class _WeekChart(QWidget):
                 parts.append(f"{name} {v:,.1f}")
         return "   ·   ".join(parts)
 
+    def hover_rows(self, i: int) -> list[tuple[str, str, str]]:
+        """(series, colour, value as printed) for the week — blanks left out."""
+        rows = []
+        if 0 <= i < len(self.weeks):
+            for name, vals in self.series.items():
+                v = vals[i] if i < len(vals) else np.nan
+                if np.isfinite(v):
+                    rows.append((name, self._colours.get(name, P.MUTED), f"{v:,.1f}"))
+        return rows
+
+    def hover_html(self, i: int) -> str:
+        if not (0 <= i < len(self.weeks)):
+            return ""
+        body = "".join(
+            f"<tr><td style='color:{c};'>&#9632;&nbsp;</td>"
+            f"<td style='color:{P.TEXT}; padding-right:14px;'>{n}</td>"
+            f"<td align='right' style='color:{P.TEXT};'><b>{v}</b></td></tr>"
+            for n, c, v in self.hover_rows(i))
+        return (f"<div style='color:{P.MUTED};'>Week of {self.weeks[i]}</div>"
+                f"<table cellspacing='0' cellpadding='1'>{body}</table>")
+
+    def _hide_tip(self) -> None:
+        self._cross.setVisible(False)
+        self.tip.hide()
+
+    def eventFilter(self, obj, ev):
+        if obj is self.plot and ev.type() == QEvent.Leave:
+            self._hide_tip()
+        return super().eventFilter(obj, ev)
+
+    def show_tip(self, i: int, at: QPoint) -> None:
+        """Put the pop-up for week `i` beside `at` (plot coordinates), flipped
+        to the other side of the pointer where it would leave the chart."""
+        if not self.hover_rows(i):
+            self._hide_tip()
+            return
+        self._cross.setPos(i)
+        self._cross.setVisible(True)
+        self.tip.setText(self.hover_html(i))
+        self.tip.adjustSize()
+        w, h = self.tip.width(), self.tip.height()
+        x = at.x() + 14
+        if x + w > self.plot.width() - 2:
+            x = at.x() - 14 - w
+        y = at.y() - h - 10
+        if y < 2:
+            y = at.y() + 14
+        self.tip.move(max(2, x), max(2, min(y, self.plot.height() - h - 2)))
+        self.tip.show()
+        self.tip.raise_()
+
     def _moved(self, pos) -> None:
         vb = self.plot.getPlotItem().vb
-        if not self.weeks or not self.plot.sceneBoundingRect().contains(pos):
-            self._cross.setVisible(False)
-            self.readout.setText("")
+        if not self.weeks or not vb.sceneBoundingRect().contains(pos):
+            self._hide_tip()
             return
         i = int(round(vb.mapSceneToView(pos).x()))
         i = max(0, min(len(self.weeks) - 1, i))
-        self._cross.setPos(i)
-        self._cross.setVisible(True)
-        self.readout.setText(self.hover_text(i))
+        self.show_tip(i, self.plot.mapFromScene(pos))
 
     def _line(self, name, vals, colour, width=2.0, dash=False):
         vals = np.asarray(vals, dtype=float)
         self.series[name] = vals
+        self._colours[name] = colour
         x = np.arange(len(vals))
         return self.plot.plot(x, vals, pen=_pen(colour, width, dash), connect="finite")
 
     def _area(self, name, vals, colour, alpha):
         vals = np.asarray(vals, dtype=float)
         self.series[name] = vals
+        self._colours[name] = colour
         ok = np.isfinite(vals)
         if not ok.any():
             return

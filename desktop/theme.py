@@ -38,6 +38,8 @@ QSS = f"""
 QMainWindow, QWidget#root {{ background: {P.BG}; }}
 QLabel {{ color: {P.TEXT}; background: transparent; }}
 QToolTip {{ background: {P.SURFACE}; color: {P.TEXT}; border: 1px solid {P.BORDER}; }}
+QLabel#chartTip {{ background: {P.SURFACE}; color: {P.TEXT}; border: 1px solid {P.BORDER};
+                   border-radius: 6px; padding: 6px 8px; }}
 QFrame#masthead {{ background: {P.SURFACE}; border-top: 4px solid {P.RED};
                    border-bottom: 1px solid {P.BORDER}; }}
 QLabel#mark {{ background: {P.RED}; color: white; font-weight: 700;
