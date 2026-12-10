@@ -26,6 +26,7 @@ import palette
 from . import startup, theme
 from .assumptions import AssumptionsPanel
 from .budgetpage import BudgetPage, FmtModel
+from .changelogpage import ChangeLogPage
 from .charts import AttritionTrendChart, DemandSupplyChart, MonthBarsChart, basis_note
 from .execview import ExecView
 from .frames import FrameModel
@@ -454,6 +455,8 @@ class MainWindow(QMainWindow):
                                       on_change=self._budget_changed)
         self.budget_view = self.budget_page.hc          # the typed headcount budget
         self.pages.addTab(self.budget_page, "Budget")
+        self.changelog_page = ChangeLogPage(self.session, say=self.say, export=self._export)
+        self.pages.addTab(self.changelog_page, "Change log")
         self.pages.currentChanged.connect(self._page_changed)
         self.side_btn.toggled.connect(self._side_toggled)
         self.edit_team_btn.clicked.connect(self.take_control)
@@ -580,7 +583,9 @@ class MainWindow(QMainWindow):
         self.refresh_budget()
 
     def _side_default(self, page: int) -> bool:
-        return page != 0                     # hidden on the Executive View only
+        # Hidden on the two pages that are read, not edited: the Executive View
+        # and the Change log (its tables need the width).
+        return self.pages.widget(page) not in (self.exec_view, self.changelog_page)
 
     def _apply_side(self) -> None:
         page = self.pages.currentIndex()
@@ -1043,12 +1048,15 @@ class MainWindow(QMainWindow):
         self._exec_stale = True
         self.refresh_exec()
         self.budget_page.mark_stale()
+        self.changelog_page.mark_stale()
         self.refresh_budget()
 
     def refresh_budget(self) -> None:
         """The Budget page, only while it is the page on screen."""
         if self.pages.currentWidget() is self.budget_page:
             self.budget_page.refresh()
+        if self.pages.currentWidget() is self.changelog_page:
+            self.changelog_page.refresh()
 
     def _budget_changed(self, lists: bool = False) -> None:
         """The Budget page locked/cleared the baseline or saved what-ifs: the
@@ -1113,6 +1121,7 @@ class MainWindow(QMainWindow):
             self._exec_key = key
             self._exec_stale = True
             self.budget_page.mark_stale()
+            self.changelog_page.mark_stale()
         self.status.setText(self.status_text())
         self.refresh_exec()
         self.refresh_budget()

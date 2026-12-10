@@ -3346,7 +3346,9 @@ _PLAN_ROW_FORMULAS = {
     "Workload Req FTE": "Workload (hrs) ÷ Available Hrs/FTE",
     "Erlang Req FTE": "Fewest agents hitting the SL target (Erlang C, "
                       "occupancy as a cap) over open hours; on-roll = agents "
-                      "× open hrs ÷ (paid hrs × (1 − shrinkage))",
+                      "× open hrs ÷ (paid hrs × (1 − shrinkage)). Weekly "
+                      "estimate using average open-hour demand — peaks "
+                      "within a day or week are not modelled.",
     "Required FTE": "Workload Req FTE or Erlang Req FTE, per this LOB's "
                     "Requirement basis",
     "Production HC (start)": "Previous week's Production HC "
@@ -5590,6 +5592,267 @@ def _changelog_rows(log: list[dict], limit: int) -> tuple[pd.DataFrame, int]:
             rows.append({**head, **d})
     cols = ["Version", "When", "Who", "Why"] + DIFF_COLS
     return pd.DataFrame(rows, columns=cols), len(walk)
+
+
+# ----------------------------------------------------------------------
+# Revision impact — what a change did to the STAFFING POSITION.
+# The change log says a planner raised AHT from 400 to 420. In a weekly review
+# the next question is whether that moved the first short week, deepened a gap
+# or added short weeks (external review 2026-12-10). Both sides are recomputed
+# by the one engine, so a difference is a change in the plan and nothing else.
+# Deliberately NOT an attribution of FTE to drivers: with several inputs
+# changed at once that split is arbitrary.
+# ----------------------------------------------------------------------
+# What the Erlang figure IS, said wherever a planner reads it (external review
+# 2026-12-10): the week's volume is spread evenly over the open hours, so two
+# queues with the same weekly volume get the same answer even if one has a
+# Monday-morning peak. Fine for long-range planning; not an interval answer
+# to "can we hit the SL target on Monday at 9".
+ERLANG_ESTIMATE_NOTE = ("A weekly Erlang estimate using average open-hour demand: the week's "
+                        "contacts are spread evenly over the open hours, so peaks within a "
+                        "day or week are not modelled.")
+
+IMPACT_EPS = 0.05                 # FTE: a smaller weekly difference is rounding
+ALL_LINES = "All LOBs combined"
+IMPACT_COLS = ["Line of business", "First short week — was", "First short week — now",
+               "Worst Net FTE — was", "Worst Net FTE — now",
+               "Weeks short — was", "Weeks short — now", "What moved"]
+IMPACT_FORMATS = {"Worst Net FTE — was": "{:+.1f}", "Worst Net FTE — now": "{:+.1f}",
+                  "Weeks short — was": "{:.0f}", "Weeks short — now": "{:.0f}"}
+IMPACT_NONE = "none"              # no short week in the year
+IMPACT_CAPTION = ("For each line whose Net FTE moved: the first week it runs short, its worst "
+                  "week and how many weeks are short — before and after. Both sides are "
+                  "recomputed by the same engine with today's closures and calendar.")
+
+
+def lobs_position(lobs: dict) -> dict:
+    """{line: {"weeks": [...], "net": array}} for parsed LOBs, plus ALL_LINES
+    (the weekly sum) when there is more than one line on one calendar."""
+    out = {}
+    for name, d in lobs.items():
+        pl = compute_plan(d)
+        out[name] = {"weeks": pl["Week"].astype(str).tolist(),
+                     "net": pl["Net FTE"].to_numpy(dtype=float).copy()}
+    if len(out) > 1 and len({tuple(v["weeks"]) for v in out.values()}) == 1:
+        first = next(iter(out.values()))
+        out[ALL_LINES] = {"weeks": list(first["weeks"]),
+                          "net": np.sum([v["net"] for v in out.values()], axis=0)}
+    return out
+
+
+def _closures_key() -> str:
+    if not _live():
+        return ""
+    return json.dumps(_S().get("closures"), sort_keys=True, default=str)
+
+
+@_cache("data", max_entries=128)
+def _cached_position(scen_dir: str, fname: str, day: str, closures: str):
+    """A published version's position. The file is immutable, but the plan
+    computed from it is not: closures are team config and an elapsed week with
+    no recorded attrition counts 0 — so the day and the closures are in the key."""
+    snap = _cached_snapshot(scen_dir, fname)
+    if snap is None:
+        raise _SnapshotUnreadable(fname)
+    return lobs_position(_payload_lobs(snap))
+
+
+def version_position(fname: str):
+    try:
+        return _cached_position(str(_scen()), fname, _today().isoformat(), _closures_key())
+    except _SnapshotUnreadable:
+        return None
+
+
+def _position_facts(p: dict | None) -> dict | None:
+    if p is None or not len(p["net"]):
+        return None
+    net, weeks = p["net"], p["weeks"]
+    short = np.flatnonzero(net < 0)
+    wi = int(np.argmin(net))
+    return {"first_i": int(short[0]) if len(short) else None,
+            "first": weeks[int(short[0])] if len(short) else None,
+            "worst": float(net[wi]), "worst_week": weeks[wi], "short": int(len(short))}
+
+
+def _impact_words(a: dict | None, b: dict | None, same_weeks: bool, moved: float) -> str:
+    if a is None:
+        return "new line in this plan"
+    if b is None:
+        return "line removed from the plan"
+    bits = []
+    if a["first"] != b["first"]:
+        if a["first"] is None:
+            bits.append(f"now runs short, from the week of {week_words(b['first'])}")
+        elif b["first"] is None:
+            bits.append(f"no longer runs short (was short from {week_words(a['first'])})")
+        else:
+            n = b["first_i"] - a["first_i"]
+            how = (f"moved up {-n} week(s)" if n < 0 else f"moved back {n} week(s)") \
+                if same_weeks and n else "moved"
+            bits.append(f"first short week {how} ({week_words(a['first'])} → "
+                        f"{week_words(b['first'])})")
+    if abs(a["worst"] - b["worst"]) >= IMPACT_EPS:
+        name = "worst week" if min(a["worst"], b["worst"]) < 0 else "thinnest week"
+        bits.append(f"{name} {a['worst']:+.1f} → {b['worst']:+.1f} FTE "
+                    f"(week of {week_words(b['worst_week'])})")
+    if a["short"] != b["short"]:
+        bits.append(f"weeks short {a['short']} → {b['short']}")
+    if not bits:
+        return (f"Net FTE moved by up to {moved:.1f} in a week; first short week, worst "
+                "week and weeks short unchanged")
+    return "; ".join(bits)
+
+
+def revision_impact(before: dict | None, after: dict | None) -> dict:
+    """Compare two positions (`lobs_position`). Returns
+    {"frame", "formats", "headline", "affected": [lines], "caption"}; the frame
+    holds only lines whose Net FTE moved. A side that could not be read gives
+    an empty frame and says so — never a fabricated "no change"."""
+    empty = pd.DataFrame(columns=IMPACT_COLS)
+    if before is None or after is None:
+        return {"frame": empty, "formats": IMPACT_FORMATS, "affected": [],
+                "caption": IMPACT_CAPTION,
+                "headline": "Staffing impact not available — a version could not be read."}
+    rows, scored = [], []
+    for line in list(after) + [l for l in before if l not in after]:
+        pa, pb = before.get(line), after.get(line)
+        same = pa is not None and pb is not None and pa["weeks"] == pb["weeks"]
+        moved = float(np.max(np.abs(pb["net"] - pa["net"]))) if same and len(pa["net"]) else 0.0
+        if same and moved < IMPACT_EPS:
+            continue
+        a, b = _position_facts(pa), _position_facts(pb)
+        words = _impact_words(a, b, same, moved)
+        rows.append({
+            "Line of business": line,
+            "First short week — was": "" if a is None else (week_words(a["first"]) if a["first"] else IMPACT_NONE),
+            "First short week — now": "" if b is None else (week_words(b["first"]) if b["first"] else IMPACT_NONE),
+            "Worst Net FTE — was": np.nan if a is None else a["worst"],
+            "Worst Net FTE — now": np.nan if b is None else b["worst"],
+            "Weeks short — was": np.nan if a is None else float(a["short"]),
+            "Weeks short — now": np.nan if b is None else float(b["short"]),
+            "What moved": words})
+        # Which line leads the headline: a changed first short week outranks a
+        # deeper worst week, which outranks a week-count change.
+        if a is not None and b is not None:
+            fa = a["first_i"] if a["first_i"] is not None else len(pb["net"])
+            fb = b["first_i"] if b["first_i"] is not None else len(pb["net"])
+            scored.append((abs(fa - fb), abs(a["worst"] - b["worst"]), moved, line, words))
+        else:
+            scored.append((0, 0.0, 0.0, line, words))
+    frame = pd.DataFrame(rows, columns=IMPACT_COLS)
+    lines = [r["Line of business"] for r in rows if r["Line of business"] != ALL_LINES]
+    if not rows:
+        headline = "No change to the staffing position."
+    else:
+        own = [x for x in scored if x[3] != ALL_LINES] or scored
+        top = max(own, key=lambda x: x[:3])
+        rest = len(lines) - 1
+        headline = (f"**{top[3]}**: {top[4]}"
+                    + (f" · {rest} other line(s) affected" if rest > 0 else ""))
+    return {"frame": frame, "formats": IMPACT_FORMATS, "affected": lines,
+            "headline": headline, "caption": IMPACT_CAPTION}
+
+
+CHANGELOG_INTRO = ("**Who** and **when** are stamped on each version. **What** is a "
+                   "field-by-field diff of consecutive versions. **Why** is the note the "
+                   "planner wrote at publish — the one part no system can work out for itself.")
+
+
+def working_impact() -> dict | None:
+    """This session's plan against the year's published version: what the
+    UNPUBLISHED changes do to the staffing position. None when nothing is
+    published; `changes` = 0 when the session matches it."""
+    act = collab.read_active(_scen(), _plan_year())
+    if not act:
+        return None
+    snap = _cached_snapshot(str(_scen()), act["file"])
+    if snap is None:
+        return None
+    try:
+        changes = len(diff_payloads(snap, _serialize_lobs()))
+    except Exception:
+        return None
+    out = {"against": f"v{act['version']}", "changes": changes}
+    if not changes:
+        return {**out, **revision_impact({}, {}),
+                "headline": f"This plan matches published v{act['version']}."}
+    imp = revision_impact(version_position(act["file"]), lobs_position(_S().lobs))
+    return {**out, **imp,
+            "headline": (f"Unpublished — {changes:,} field(s) differ from published "
+                         f"v{act['version']}. {imp['headline']}")}
+
+
+def changelog_view(lobs=None, areas=None, limit: int = CHANGELOG_MAX_VERSIONS) -> dict:
+    """The Change log page as data — both apps draw this dict.
+
+    status "none" / "one": nothing to compare yet (`message` says why).
+    Otherwise: `frame` (every field change, newest version first, filtered by
+    `lobs` / `areas`), `revisions` (one entry per published version that has a
+    predecessor in the walk: who, when, why, how many fields, and its staffing
+    impact), `working` (unpublished changes), the filter options and the CSV."""
+    yr = _plan_year()
+    log = collab.changelog(_scen(), yr)
+    out = {"year": yr, "title": f"Change log — {yr}", "log": log, "status": "ok",
+           "message": "", "intro": CHANGELOG_INTRO, "working": working_impact()}
+    if not log:
+        return {**out, "status": "none",
+                "message": f"No {yr} versions published yet — the log starts at the first publish."}
+    if len(log) < 2:
+        return {**out, "status": "one",
+                "message": (f"Only one {yr} version so far (v{log[0]['version']} by "
+                            f"{log[0].get('author', '')}). A comparison needs two — the log "
+                            "fills in from the next publish.")}
+    frame, walked = _changelog_rows(log, limit)
+    real = frame[frame["Field"] != "(no field changes)"]
+    counts = real.groupby("Version").size().to_dict()
+    walk, revisions = log[:limit], []
+    for newer, older in zip(walk, walk[1:]):
+        imp = revision_impact(version_position(older["_file"]), version_position(newer["_file"]))
+        v = f"v{newer['version']}"
+        revisions.append({
+            "version": v, "from": f"v{older['version']}", "file": newer["_file"],
+            "when": _when(newer.get("published_at", "")), "who": newer.get("author", ""),
+            "why": newer.get("note", "") or "(no note)", "name": newer.get("name", ""),
+            "changes": int(counts.get(v, 0)), **imp})
+    shown = frame
+    if lobs:
+        shown = shown[shown["LOB"].isin(list(lobs))]
+    if areas:
+        shown = shown[shown["Area"].isin(list(areas))]
+    return {**out, "frame": shown.reset_index(drop=True), "walked": walked,
+            "cap_note": (f"Showing the newest {walked} of {len(log)} published {yr} versions. "
+                         "Older ones are still on disk and still loadable from Version history."
+                         if len(log) > walked else ""),
+            "table_note": f"{len(shown):,} row(s) across {walked} version(s).",
+            "lob_options": sorted(x for x in frame["LOB"].unique() if x),
+            "area_options": sorted(x for x in frame["Area"].unique() if x),
+            "revisions": revisions,
+            "version_labels": {f"v{j['version']} · {j.get('name', '')} · {j.get('author', '')}":
+                               j["_file"] for j in log},
+            "export": (f"change-log-{yr}.csv", shown.reset_index(drop=True))}
+
+
+def version_compare(file_a: str, file_b: str) -> dict:
+    """Any two published versions of the year (order does not matter): the
+    field changes and the staffing impact from the older to the newer."""
+    log = {j["_file"]: j for j in collab.changelog(_scen(), _plan_year())}
+    ja, jb = log.get(file_a), log.get(file_b)
+    empty = pd.DataFrame(columns=DIFF_COLS)
+    if ja is None or jb is None or file_a == file_b:
+        return {"ok": False, "caption": "Pick two different versions.", "frame": empty,
+                "impact": None}
+    lo, hi = sorted((ja, jb), key=lambda j: j["version"])
+    pair = _cached_version_diff(str(_scen()), lo["_file"], hi["_file"])
+    if not pair and _cached_snapshot(str(_scen()), lo["_file"]) is None:
+        return {"ok": False, "caption": "One of those snapshots could not be read.",
+                "frame": empty, "impact": None}
+    d = pd.DataFrame(pair, columns=DIFF_COLS)
+    return {"ok": True, "frame": d,
+            "caption": (f"v{lo['version']} → v{hi['version']} · {len(d):,} field change(s)"
+                        + ("" if len(d) else " — no field-level differences between those two.")),
+            "impact": revision_impact(version_position(lo["_file"]),
+                                      version_position(hi["_file"]))}
 
 
 def _switch_year_plan(year: int) -> None:

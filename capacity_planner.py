@@ -85,6 +85,7 @@ from engine import (  # noqa: F401 — the planning engine, shared with the desk
     BUDGET_DRIFT_COLS, budget_baseline, BUDGET_DRIVER_COLS, _num,
     _serialize_plan_scalar, _member_variant_payload, _scenario_candidates,
     _scenario_frames, _budget_headline, CHANGELOG_MAX_VERSIONS,
+    changelog_view, version_compare, IMPACT_CAPTION, ERLANG_ESTIMATE_NOTE,
     BUDGET_GRAINS, BUDGET_METRICS, BUDGET_PAGE_CAPTION, budget_rollup,
     budget_lock_view, lock_budget, clear_budget_lock, budget_drift_view,
     budget_assumption_view, SCENARIO_MAX, SCENARIO_CAPTION, SCENARIO_NEED_TWO,
@@ -1684,7 +1685,8 @@ with st.sidebar:
                 help="Workload = FTE to handle the volume at target occupancy. Erlang C = "
                      "FTE to hit the SL target within the threshold — adds the queueing "
                      "buffer thin queues need; converges to workload at scale. Occupancy "
-                     "acts as a cap on Erlang staffing, not a divisor.")
+                     "acts as a cap on Erlang staffing, not a divisor. "
+                     + ERLANG_ESTIMATE_NOTE)
             a["req_basis"] = "erlang" if basis.startswith("Erlang") else "workload"
             if a["req_basis"] == "erlang":
                 a["sl_target_pct"] = st.number_input(
@@ -3186,91 +3188,80 @@ def render_advisor_page(ro: bool):
         st.caption(f"{donor} stays green for the rest of the horizon — no classes needed.")
 
 
+def _impact_table(imp: dict, key: str) -> None:
+    """A staffing-impact frame, printed with the engine's formats."""
+    f = imp["frame"]
+    if f.empty:
+        return
+    st.dataframe(f.style.format(imp["formats"], na_rep="—"), width="stretch",
+                 hide_index=True, key=key)
+
+
 def render_changelog_page():
-    """Who changed what, when, and why — computed from the published versions.
-
-    Nothing here is collected from planners: the snapshots already contain the
-    complete plan, and the single-writer lock already attributes every edit
-    between two versions to whoever published the later one."""
-    _yr = _plan_year()
-    log = collab.changelog(SCENARIO_DIR, _yr)
-
-    with brand.section("cl_head", f"Change log — {_yr}",
-                       "Every published version, and exactly which fields moved "
-                       "between them. Computed from the snapshots, so it is "
-                       "complete for versions published before this page existed."):
-        if not log:
-            st.info(f"No {_yr} versions published yet — the log starts at the "
-                    "first publish.")
-            return
-        if len(log) < 2:
-            st.info(f"Only one {_yr} version so far (v{log[0]['version']} by "
-                    f"{log[0].get('author', '')}). A comparison needs two — the "
-                    "log fills in from the next publish.")
-            return
-        st.caption("**Who** and **when** are stamped on each version. **What** "
-                   "is a field-by-field diff of consecutive versions. **Why** is "
-                   "the note the planner wrote at publish — the one part no "
-                   "system can work out for itself.")
-
-    # First visit of a session pays the parse (~2 s for 25 versions x 6 LOBs);
-    # after that the pair cache makes it instant, and a NEW publish invalidates
-    # exactly ONE pair — the other 24 stay warm.
+    """Who changed what, when, and why — and what it did to the staffing
+    position. Computed from the published versions by `engine.changelog_view`;
+    this function only draws (the desktop app draws the same dict)."""
+    # The filters are read from session state BEFORE their widgets render,
+    # because the engine builds the table.
     with st.spinner("Building the change log…"):
-        frame, walked = _changelog_rows(log, CHANGELOG_MAX_VERSIONS)
-    if len(log) > walked:
-        st.caption(f"Showing the newest {walked} of {len(log)} published "
-                   f"{_yr} versions. Older ones are still on disk and still "
-                   "loadable from Version history.")
+        cv = changelog_view(st.session_state.get("cl_lob") or None,
+                            st.session_state.get("cl_area") or None)
+
+    with brand.section("cl_head", cv["title"],
+                       "Every published version, exactly which fields moved "
+                       "between them, and what that did to the staffing "
+                       "position. Computed from the snapshots, so it is "
+                       "complete for versions published before this page existed."):
+        w = cv["working"]
+        if w is not None and w["changes"]:
+            st.markdown(w["headline"])
+            _impact_table(w, "cl_imp_working")
+        if cv["status"] != "ok":
+            st.info(cv["message"])
+            return
+        st.caption(cv["intro"])
+    if cv["cap_note"]:
+        st.caption(cv["cap_note"])
+
+    with brand.section("cl_impact", "Staffing impact by revision", IMPACT_CAPTION):
+        for n, r in enumerate(cv["revisions"]):
+            st.markdown(f"**{r['version']}** · {r['when']} · {r['who']} — {r['why']}  \n"
+                        f"{r['headline']}")
+            st.caption(f"{r['changes']:,} field change(s) since {r['from']}.")
+            if not r["frame"].empty:
+                with st.expander(f"{r['version']}: before and after, by line",
+                                 expanded=(n == 0)):
+                    _impact_table(r, f"cl_imp_{r['file']}")
 
     with brand.section("cl_filter", "Filter"):
         c1, c2 = st.columns(2)
-        lobs = sorted(x for x in frame["LOB"].unique() if x)
-        areas = sorted(x for x in frame["Area"].unique() if x)
-        pick_lob = c1.multiselect("Line of business", lobs, key="cl_lob")
-        pick_area = c2.multiselect("Area", areas, key="cl_area")
-    shown = frame
-    if pick_lob:
-        shown = shown[shown["LOB"].isin(pick_lob)]
-    if pick_area:
-        shown = shown[shown["Area"].isin(pick_area)]
+        c1.multiselect("Line of business", cv["lob_options"], key="cl_lob")
+        c2.multiselect("Area", cv["area_options"], key="cl_area")
 
-    with brand.section("cl_table", "Every change",
-                       f"{len(shown):,} row(s) across {walked} version(s)."):
-        st.dataframe(shown, width="stretch", hide_index=True)
+    with brand.section("cl_table", "Every change", cv["table_note"]):
+        st.dataframe(cv["frame"], width="stretch", hide_index=True)
+        fname, frame = cv["export"]
         st.download_button(
-            "Download as CSV", shown.to_csv(index=False).encode("utf-8"),
-            file_name=f"change-log-{_yr}.csv", mime="text/csv",
+            "Download as CSV", csv_bytes(frame), file_name=fname, mime="text/csv",
             help="The whole table as filtered, for anyone who needs it outside "
                  "the app.")
 
     with brand.section("cl_compare", "Compare any two versions",
                        "For a specific question — what moved between the "
                        "version we budgeted from and today's."):
-        opts = {f"v{j['version']} · {j.get('name', '')} · {j.get('author', '')}": j
-                for j in log}
-        keys = list(opts)
+        keys = list(cv["version_labels"])
         c1, c2 = st.columns(2)
         a = c1.selectbox("From", keys, index=min(1, len(keys) - 1), key="cl_from")
         b = c2.selectbox("To", keys, index=0, key="cl_to")
-        ja, jb = opts[a], opts[b]
-        if ja["version"] == jb["version"]:
-            st.caption("Pick two different versions.")
+        vc = version_compare(cv["version_labels"][a], cv["version_labels"][b])
+        if not vc["ok"]:
+            (st.caption if "Pick" in vc["caption"] else st.warning)(vc["caption"])
         else:
-            lo, hi = sorted((ja, jb), key=lambda j: j["version"])
-            # Through the same cache — an arbitrary pair is as immutable as a
-            # consecutive one, and picking the same two twice is the norm here.
-            pair = _cached_version_diff(str(SCENARIO_DIR), lo["_file"], hi["_file"])
-            if not pair and _cached_snapshot(str(SCENARIO_DIR), lo["_file"]) is None:
-                st.warning("One of those snapshots could not be read.")
-            else:
-                d = pd.DataFrame(pair, columns=DIFF_COLS)
-                st.caption(f"v{lo['version']} → v{hi['version']} · "
-                           f"{len(d):,} field change(s)")
-                if d.empty:
-                    st.caption("No field-level differences between those two.")
-                else:
-                    st.dataframe(d, width="stretch", hide_index=True)
+            st.caption(vc["caption"])
+            st.markdown(vc["impact"]["headline"])
+            _impact_table(vc["impact"], "cl_imp_compare")
+            if not vc["frame"].empty:
+                st.dataframe(vc["frame"], width="stretch", hide_index=True)
 
 
 # Push the org-wide member spread into every LOB (sidebar edits, loaded

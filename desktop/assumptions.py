@@ -60,6 +60,8 @@ class AssumptionsPanel(QScrollArea):
             w.toggled.connect(lambda v, k=key, p=plan_level: self._set(k, v, p))
         elif kind == "choice":
             w = QComboBox()
+            if field["key"] == "req_basis":
+                w.setToolTip(engine.ERLANG_ESTIMATE_NOTE)
             for value, text in field["choices"]:
                 w.addItem(text, value)
             w.activated.connect(lambda _i, k=key, b=w, p=plan_level: self._set(k, b.currentData(), p))
