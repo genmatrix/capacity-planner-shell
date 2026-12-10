@@ -49,6 +49,10 @@ from engine import (  # noqa: F401 — the planning engine, shared with the desk
     _incomplete_classes, nh_production_adds, _lob_owns_members,
     apply_global_members, capture_members_actual, forward_fill_step,
     week_of_month, wom_seasonality, derive_seasonality_from_history,
+    WOM_POSITIONS, WOM_LIMITS, WOM_TITLE, WOM_CAPTION, WOM_BUTTON, WOM_ALL_LABEL,
+    SEASONALITY_DERIVE_CAPTION, SEASONALITY_DERIVE_BUTTON,
+    seasonality_readout, apply_wom_seasonality, derive_seasonality,
+    build_status, SEAS_GEN_COL, seasonality_compare, set_seasonality_source, SL_TARGET_MAX,
     erlang_c_agents, _weekly_assumption, compute_plan, consolidated_plan,
     measured_nh_washout, HOLIDAYS_FILE_NAME, _holidays_path,
     DEFAULT_WEEKDAY_HOURS, DEFAULT_SATURDAY_HOURS, _parse_holidays_file,
@@ -918,6 +922,11 @@ def render_team_status() -> tuple[bool, str]:
     mode is 'editor' | 'sandbox' | 'viewer'."""
     user = st.session_state.user
     st.caption(f"{user}")
+    # A plan published by a NEWER version of the app than this session runs:
+    # the one case where two planners see different figures from one plan.
+    _bw = build_status()["warning"]
+    if _bw:
+        st.warning(_bw)
 
     # --- which plan year am I working in? -----------------------------
     # Only a control when there is a choice; a one-year team gets a caption
@@ -1679,7 +1688,8 @@ with st.sidebar:
             a["req_basis"] = "erlang" if basis.startswith("Erlang") else "workload"
             if a["req_basis"] == "erlang":
                 a["sl_target_pct"] = st.number_input(
-                    "SL target %", 50.0, 100.0, float(a.get("sl_target_pct", 80.0)), 1.0,
+                    "SL target %", 50.0, SL_TARGET_MAX,
+                    min(float(a.get("sl_target_pct", 80.0)), SL_TARGET_MAX), 1.0,
                     disabled=RO, key=f"as_slt_{view}")
                 a["sl_threshold_sec"] = st.number_input(
                     "SL threshold (sec)", 5.0, 600.0, float(a.get("sl_threshold_sec", 40.0)),
@@ -3346,11 +3356,18 @@ else:
             prev_demand = lob["demand"]
             edited_demand = stable_editor(
                 prev_demand, state_key=f"demand_{view}", width="stretch", num_rows="fixed",
-                disabled=True if RO else ["Week", "Members"], hide_index=True,
+                disabled=True if RO else ["Week", "Members", SEAS_GEN_COL], hide_index=True,
                 column_config={
                     "Seasonality": st.column_config.NumberColumn(
                         format="%.2f", min_value=0.0,
-                        help="1.0 = average week. Reshapes the year; annual total is preserved."),
+                        help="1.0 = average week. Reshapes the year; annual total is "
+                             "preserved. This is the column you TYPE; the seasonality "
+                             "profile below says whether the plan uses it or the "
+                             "generated one."),
+                    SEAS_GEN_COL: st.column_config.NumberColumn(
+                        format="%.2f",
+                        help="Filled by the week-of-month profile or Derive from ACD "
+                             "actuals. Read-only. Blank until one of them is used."),
                     "Members": st.column_config.NumberColumn(
                         format="localized",
                         help="Org-wide FORECAST membership (sidebar start → year-end). "
@@ -3402,56 +3419,58 @@ else:
                     st.rerun()
 
             # Live readout so the planner sees the reshape is total-preserving.
-            _seas = pd.to_numeric(edited_demand["Seasonality"], errors="coerce").fillna(1.0)
-            if float(_seas.min()) != 1.0 or float(_seas.max()) != 1.0:
-                _p = compute_plan(lob)["Model Forecast"]
-                st.caption(
-                    f"Seasonality active — peak week **{int(_p.max()):,}**, "
-                    f"trough **{int(_p.min()):,}**, annual model total "
-                    f"**{int(_p.sum()):,}** (unchanged by the index; only its shape moves).")
+            _seas_txt = seasonality_readout(lob)      # engine: one wording, both apps
+            if _seas_txt:
+                st.caption(_seas_txt)
 
-            with st.expander("Week-of-month seasonality profile"):
-                st.caption(
-                    "First week of the month runs hot? Set a relative uplift per "
-                    "week-of-month position — this **generates the Seasonality column** "
-                    "for you. Annual total is preserved (the index is normalized), so "
-                    "these are relative lifts. Hand-tweak individual holiday weeks in the "
-                    "grid afterward — regenerating overwrites the whole column.")
-                wcols = st.columns(5)
+            with st.expander(WOM_TITLE):
+                # Typed vs generated: which one the plan uses, how far apart
+                # they are, and a button to switch (a BUTTON, not a radio: the
+                # source is also written by the generate tools, and a widget
+                # written from two directions is the two-clicks trap).
+                # A message from the click that caused this rerun (st.success
+                # followed by st.rerun() is never seen).
+                _said = st.session_state.pop(f"_seas_said_{view}", None)
+                if _said:
+                    st.success(_said)
+                _cmp = seasonality_compare(lob)
+                st.caption(_cmp["text"])
+                if _cmp["frame"] is not None:
+                    if st.button(_cmp["switch_label"], disabled=RO,
+                                 key=f"seas_switch_{view}"):
+                        _ok, _msg = set_seasonality_source(view, _cmp["switch_to"])
+                        if _ok:
+                            st.session_state[f"_seas_said_{view}"] = _msg
+                            st.rerun()
+                    with st.popover("Typed vs. generated, week by week"):
+                        st.dataframe(_cmp["frame"].style.format(_cmp["formats"]),
+                                     hide_index=True, width="stretch",
+                                     key=f"seas_cmp_{view}")
+                st.divider()
+                st.caption(WOM_CAPTION)
+                wcols = st.columns(len(WOM_POSITIONS))
                 uplift = {}
-                for i, c in enumerate(wcols, start=1):
+                for i, c in zip(WOM_POSITIONS, wcols):
                     uplift[i] = c.number_input(
-                        f"WoM {i} %", -50.0, 100.0, 0.0, 1.0,
+                        f"WoM {i} %", WOM_LIMITS[0], WOM_LIMITS[1], 0.0, WOM_LIMITS[2],
                         key=f"wom_{view}_{i}", disabled=RO)
-                all_lobs = st.checkbox("Apply to all LOBs", value=False,
+                all_lobs = st.checkbox(WOM_ALL_LABEL, value=False,
                                        key=f"wom_all_{view}", disabled=RO)
-                if st.button("Generate Seasonality column", disabled=RO,
-                             key=f"wom_apply_{view}"):
-                    targets = st.session_state.lobs.values() if all_lobs else [lob]
-                    for d in targets:
-                        d["demand"]["Seasonality"] = wom_seasonality(
-                            d["demand"]["Week"].tolist(), uplift)
-                    st.success("Seasonality column generated"
-                               + (" for all LOBs." if all_lobs else f" for {view}."))
+                if st.button(WOM_BUTTON, disabled=RO, key=f"wom_apply_{view}"):
+                    st.session_state[f"_seas_said_{view}"] = apply_wom_seasonality(
+                        view, uplift, all_lobs)
                     st.rerun()
 
                 st.divider()
-                st.caption(
-                    "**Or derive it from history:** each week's ACD actual volume ÷ "
-                    "the average week = its index, averaged by week-of-year across the "
-                    "loaded history. Self-maintaining once you export full-year actuals — "
-                    "partial weeks are ignored.")
-                if st.button("Derive from ACD actuals", disabled=RO,
+                st.caption(SEASONALITY_DERIVE_CAPTION)
+                if st.button(SEASONALITY_DERIVE_BUTTON, disabled=RO,
                              key=f"seas_hist_{view}"):
-                    idx, msg = derive_seasonality_from_history(
-                        st.session_state.get("acd_weekly"), view,
-                        lob["demand"]["Week"].tolist())
-                    if idx is None:
-                        st.warning(msg)
-                    else:
-                        lob["demand"]["Seasonality"] = idx
-                        st.success(msg)
+                    _ok, _msg = derive_seasonality(view)
+                    if _ok:
+                        st.session_state[f"_seas_said_{view}"] = _msg
                         st.rerun()
+                    else:
+                        st.warning(_msg)
 
         with brand.section("roster", "Roster — LOA, mentors, transfers, attrition, support"):
             st.caption(
@@ -3580,9 +3599,7 @@ else:
                 "one, the forecast spread otherwise) — compare it against **CPM (plan)** "
                 "directly above. It only reads true against **full-week** exports: a week "
                 "holding a single day of contacts divides a day's calls into a year, so it "
-                "lands near a sixth of the real figure. "
-                "In production this table is written to the shared database "
-                "by the scheduled engine.")
+                "lands near a sixth of the real figure.")
 
         render_attrition_trend(plan, lob["roster"], view)
 
@@ -3630,6 +3647,8 @@ def _render_perf_line():
         bits.append("⚠ draft write FAILED" if err
                     else f"last draft write {secs:.2f}s (background)")
     st.sidebar.caption("⏱ " + " · ".join(bits))
+    _b = build_status()
+    st.sidebar.caption(_b["label"] + (" · " + _b["plan"] if _b["plan"] else ""))
 
 
 _render_perf_line()

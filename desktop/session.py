@@ -8,6 +8,7 @@ from `collab`. Nothing here may compute a plan figure itself.
 from __future__ import annotations
 
 import copy
+import json
 
 import collab
 import engine
@@ -97,16 +98,37 @@ class Session:
     def lob_names(self) -> list[str]:
         return list(self.state.lobs)
 
-    def switch_year(self, year: int) -> None:
-        """Move to another plan year. Nothing is at risk: drafts are per year,
-        so the year being left keeps its own (flushed here first)."""
+    def save_draft(self, timeout: float = 10.0) -> str | None:
+        """Get unpublished work onto disk and CONFIRM it landed. None = safe
+        (saved, or nothing unpublished to save); otherwise why the draft for
+        this user and year could not be written. Called where the plan in
+        memory is about to go away — closing, switching years — so ordinary
+        typing stays asynchronous."""
+        if not self.dirty():
+            return None
         self.autosave()
-        collab.async_flush()
+        try:
+            blob = json.dumps(engine._serialize_lobs(), sort_keys=True)
+        except Exception as e:              # noqa: BLE001
+            return str(e)
+        if self.state.get("_draft_blob") != blob:
+            return "the drafts folder could not be reached"   # never queued
+        return collab.async_result(engine._draft_path(), timeout)
+
+    def switch_year(self, year: int, force: bool = False) -> str | None:
+        """Move to another plan year. Drafts are per year, so the year being
+        left keeps its own — but only if that draft really was written: when
+        it was not, nothing is switched and the reason comes back, unless
+        `force` (the planner chose to leave anyway)."""
+        err = self.save_draft()
+        if err and not force:
+            return err
         self.begin_tick()
         engine._switch_year_plan(int(year))
         self.clear_history()
         self.recompute()
         self.autosave()
+        return None
 
     def reload_active(self) -> bool:
         """Load the published plan WITHOUT rescuing anything — for a session
@@ -311,6 +333,41 @@ class Session:
         self._did(before, "adopt measured CPM")
         return True
 
+    def seasonality_readout(self, lob: str) -> str:
+        return engine.seasonality_readout(self.state.lobs[lob])
+
+    def apply_wom(self, lob: str, uplift: dict, all_lobs: bool = False) -> str | None:
+        """Generate the Seasonality column from a week-of-month profile.
+        Returns the engine's message, or None when the session may not edit."""
+        if not self.editable():
+            return None
+        before = self._snapshot(lob, list(self.state.lobs) if all_lobs else ())
+        msg = engine.apply_wom_seasonality(lob, uplift, all_lobs)
+        self._did(before, "week-of-month seasonality")
+        return msg
+
+    def seasonality_compare(self, lob: str) -> dict:
+        return engine.seasonality_compare(self.state.lobs[lob])
+
+    def set_seasonality_source(self, lob: str, source: str) -> tuple[bool, str]:
+        if not self.editable():
+            return False, ""
+        before = self._snapshot(lob)
+        ok, msg = engine.set_seasonality_source(lob, source)
+        if ok:
+            self._did(before, "seasonality in use")
+        return ok, msg
+
+    def derive_seasonality(self, lob: str) -> tuple[bool, str]:
+        """Seasonality from ACD history. (applied?, the engine's message)."""
+        if not self.editable():
+            return False, ""
+        before = self._snapshot(lob)
+        ok, msg = engine.derive_seasonality(lob)
+        if ok:
+            self._did(before, "derive seasonality")
+        return ok, msg
+
     def adopt_attrition(self, lob: str, line: str = "ft") -> bool:
         r = self.attrition_readout(lob, line)
         if not (self.editable() and r["can_adopt"]):
@@ -328,6 +385,9 @@ class Session:
                 "avg_staffed": float(p["Staffed FTE"].mean()),
                 "worst_net": float(net.min()),
                 "weeks_short": int((net < 0).sum())}
+
+    def build_status(self) -> dict:
+        return engine.build_status()
 
     def team_status(self) -> dict:
         """Who holds edit control of this year and which version is live —
@@ -419,10 +479,15 @@ class Session:
     def set_sandbox(self, on: bool) -> None:
         self.state.sandbox = bool(on)
 
-    def _snapshot(self, lob: str | None) -> dict:
+    def _snapshot(self, lob: str | None, others=()) -> dict:
+        """`others`: further LOBs whose demand grid and seasonality source the
+        action also changes (a week-of-month profile applied to every line)."""
         s = self.state
         ma = s.get("members_actual")
         snap = {"lob": lob,
+                "others": {o: (s.lobs[o]["demand"].copy(),
+                               s.lobs[o]["assumptions"].get(engine.SEAS_SOURCE_KEY, "manual"))
+                           for o in others if o != lob and o in s.lobs},
                 "members_start": s.get("members_start"),
                 "members_end": s.get("members_end"),
                 "members_actual": None if ma is None else ma.copy()}
@@ -443,6 +508,10 @@ class Session:
             # In place: the engine and the widgets hold this dict.
             d["assumptions"].clear()
             d["assumptions"].update(copy.deepcopy(snap["assumptions"]))
+        for o, (frame, source) in snap.get("others", {}).items():
+            if o in s.lobs:
+                s.lobs[o]["demand"] = frame.copy()
+                s.lobs[o]["assumptions"][engine.SEAS_SOURCE_KEY] = source
 
     def _did(self, before: dict, label: str) -> None:
         before["label"] = label
@@ -507,7 +576,7 @@ class Session:
         if not src or not self.editable():
             return None
         snap = src.pop()
-        now = self._snapshot(snap["lob"])
+        now = self._snapshot(snap["lob"], snap.get("others", ()))
         now["label"] = snap["label"]
         dst.append(now)
         self._restore(snap)

@@ -16,7 +16,8 @@ import os
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
+                               QHBoxLayout, QLabel,
                                QMainWindow, QMessageBox, QPushButton, QSplitter,
                                QTableView, QTabWidget, QVBoxLayout, QWidget)
 
@@ -24,7 +25,7 @@ import engine
 import palette
 from . import startup, theme
 from .assumptions import AssumptionsPanel
-from .budgetpage import BudgetPage
+from .budgetpage import BudgetPage, FmtModel
 from .charts import AttritionTrendChart, DemandSupplyChart, MonthBarsChart, basis_note
 from .execview import ExecView
 from .frames import FrameModel
@@ -153,8 +154,14 @@ class MainWindow(QMainWindow):
         banner_row.addWidget(self.reload_btn)
         self.banner_row = QWidget()
         self.banner_row.setLayout(banner_row)
+        # The plan was published by a newer version of the app than this one.
+        self.build_warn = QLabel("", objectName="warn")
+        self.build_warn.setWordWrap(True)
+        self.build_warn.setTextFormat(Qt.RichText)
+        self.build_warn.setVisible(False)
         banner_row.setContentsMargins(0, 0, 0, 0)
         body.addWidget(self.banner_row)
+        body.addWidget(self.build_warn)
 
         draft_row = QHBoxLayout()
         draft_row.setContentsMargins(0, 0, 0, 0)
@@ -210,6 +217,74 @@ class MainWindow(QMainWindow):
                 crow.addWidget(self.cpm_note, 1)
                 crow.addWidget(self.adopt_cpm_btn)
                 lay.addLayout(crow)
+                # Seasonality: the total-preserving readout, and the two tools
+                # that write the whole column (wording and rules: the engine's).
+                srow = QHBoxLayout()
+                self.seas_note = QLabel("", objectName="caption")
+                self.seas_note.setWordWrap(True)
+                self.seas_note.setTextFormat(Qt.RichText)
+                self.seas_toggle = QPushButton("Seasonality tools ▸")
+                self.seas_toggle.setCheckable(True)
+                srow.addWidget(self.seas_note, 1)
+                srow.addWidget(self.seas_toggle)
+                lay.addLayout(srow)
+                self.seas_box = QFrame(objectName="seasTools")
+                sl = QVBoxLayout(self.seas_box)
+                sl.setContentsMargins(0, 2, 0, 2)
+                # Typed vs generated: which the plan uses, the gap, a switch.
+                crow2 = QHBoxLayout()
+                self.seas_cmp = QLabel("", objectName="caption")
+                self.seas_cmp.setWordWrap(True)
+                self.seas_cmp.setTextFormat(Qt.RichText)
+                self.seas_switch = QPushButton("")
+                self.seas_detail = QPushButton("Week by week ▸")
+                self.seas_detail.setCheckable(True)
+                crow2.addWidget(self.seas_cmp, 1)
+                crow2.addWidget(self.seas_detail)
+                crow2.addWidget(self.seas_switch)
+                sl.addLayout(crow2)
+                self.seas_table = QTableView()
+                self.seas_model = FmtModel()
+                self.seas_table.setModel(self.seas_model)
+                self.seas_table.verticalHeader().setVisible(False)
+                self.seas_table.setMaximumHeight(150)
+                self.seas_table.setVisible(False)
+                sl.addWidget(self.seas_table)
+                cap = QLabel(rich(engine.WOM_CAPTION), objectName="caption")
+                cap.setWordWrap(True)
+                cap.setTextFormat(Qt.RichText)
+                sl.addWidget(cap)
+                wrow = QHBoxLayout()
+                self.wom_spins = {}
+                lo, hi, step = engine.WOM_LIMITS
+                for i in engine.WOM_POSITIONS:
+                    wrow.addWidget(QLabel(f"WoM {i} %", objectName="caption"))
+                    sp = QDoubleSpinBox()
+                    sp.setRange(lo, hi)
+                    sp.setSingleStep(step)
+                    sp.setDecimals(1)
+                    self.wom_spins[i] = sp
+                    wrow.addWidget(sp)
+                self.wom_all = QCheckBox(engine.WOM_ALL_LABEL)
+                self.wom_btn = QPushButton(engine.WOM_BUTTON)
+                wrow.addWidget(self.wom_all)
+                wrow.addWidget(self.wom_btn)
+                wrow.addStretch(1)
+                sl.addLayout(wrow)
+                drow = QHBoxLayout()
+                dcap = QLabel(rich(engine.SEASONALITY_DERIVE_CAPTION), objectName="caption")
+                dcap.setWordWrap(True)
+                dcap.setTextFormat(Qt.RichText)
+                self.derive_btn = QPushButton(engine.SEASONALITY_DERIVE_BUTTON)
+                drow.addWidget(dcap, 1)
+                drow.addWidget(self.derive_btn)
+                sl.addLayout(drow)
+                self.seas_msg = QLabel("", objectName="caption")
+                self.seas_msg.setWordWrap(True)
+                self.seas_msg.setTextFormat(Qt.RichText)
+                sl.addWidget(self.seas_msg)
+                self.seas_box.setVisible(False)
+                lay.addWidget(self.seas_box)
             inputs.addWidget(box)
 
         # ---- plan tab: the demand vs. supply chart above the table --------------------
@@ -369,6 +444,11 @@ class MainWindow(QMainWindow):
             "How long the window took to open, and on what. The plan and the lists "
             "come from the shared folder; the app itself loads from this PC's Python.")
         foot.addWidget(self.feed_note, 1)
+        self.build_note = QLabel("", objectName="caption")
+        self.build_note.setToolTip(
+            "Which version of the app this window is running, and which one published "
+            "the plan. Two planners on different builds can see different figures.")
+        foot.addWidget(self.build_note)
         foot.addWidget(self.startup_note)
         body.addLayout(foot)
 
@@ -382,6 +462,11 @@ class MainWindow(QMainWindow):
         self.across_box.toggled.connect(self.set_across)
         self.del_class_btn.clicked.connect(self.delete_selected_classes)
         self.adopt_cpm_btn.clicked.connect(self.adopt_cpm)
+        self.seas_toggle.toggled.connect(self._seas_toggled)
+        self.wom_btn.clicked.connect(self.apply_wom)
+        self.derive_btn.clicked.connect(self.derive_seasonality)
+        self.seas_switch.clicked.connect(self.switch_seasonality)
+        self.seas_detail.toggled.connect(lambda _on: self.refresh_view())
         self.panel.changed.connect(self.after_edit)
         self.resume_btn.clicked.connect(self.resume_draft)
         self.discard_btn.clicked.connect(self.discard_draft)
@@ -459,7 +544,19 @@ class MainWindow(QMainWindow):
         year = self.year_box.currentData()
         if year is None or int(year) == self.session.year:
             return
-        self.session.switch_year(int(year))      # drafts are per year: nothing is lost
+        err = self.session.switch_year(int(year))
+        if err:
+            # The draft of the year being left could not be written: leaving
+            # would throw the unpublished edits away. Stay unless told to go.
+            if self.ask(f"Your unpublished changes to {self.session.year} could not be "
+                        f"saved ({err}).\n\nSwitch to {year} anyway and lose them? "
+                        "Choose No to stay and try again."):
+                self.session.switch_year(int(year), force=True)
+            else:
+                self._fill_pickers()
+                self.say(f"Still on {self.session.year}: the draft could not be saved "
+                         f"({err}). Your changes are in this window.")
+                return
         self._fill_pickers()
         self.refresh_all()
 
@@ -666,6 +763,44 @@ class MainWindow(QMainWindow):
             self.say("Every week's CPM set to the measured rate.")
             self.after_edit()
 
+    def _seas_toggled(self, on: bool) -> None:
+        self.seas_toggle.setText("Seasonality tools ▾" if on else "Seasonality tools ▸")
+        self.seas_box.setVisible(on)
+
+    def switch_seasonality(self) -> None:
+        lob = self.edit_lob()
+        if not lob:
+            return
+        ok, msg = self.session.set_seasonality_source(
+            lob, self.session.seasonality_compare(lob)["switch_to"])
+        if ok:
+            self.after_edit()
+            self.seas_msg.setText(rich(msg))
+            self.say(msg)
+
+    def apply_wom(self) -> None:
+        lob = self.edit_lob()
+        if not lob:
+            return
+        msg = self.session.apply_wom(lob, {i: sp.value() for i, sp in self.wom_spins.items()},
+                                     self.wom_all.isChecked())
+        if msg:
+            self.after_edit()
+            self.seas_msg.setText(rich(msg))
+            self.say(msg)
+
+    def derive_seasonality(self) -> None:
+        lob = self.edit_lob()
+        if not lob:
+            return
+        ok, msg = self.session.derive_seasonality(lob)
+        if ok:
+            self.after_edit()
+        # A refusal (history too thin) is the engine's own explanation.
+        self.seas_msg.setText(rich(msg))
+        if ok:
+            self.say(msg.replace("**", ""))
+
     def adopt_attrition(self, line: str) -> None:
         lob = self.edit_lob()
         if lob and self.session.adopt_attrition(lob, line):
@@ -744,6 +879,9 @@ class MainWindow(QMainWindow):
         if lob is None:
             self.cpm_note.setText("")
             self.adopt_cpm_btn.setVisible(False)
+            self.seas_note.setText("")
+            self.seas_toggle.setVisible(False)
+            self.seas_box.setVisible(False)
             for holder, _n, _b in self.attr_readouts.values():
                 holder.setVisible(False)
             return
@@ -751,6 +889,24 @@ class MainWindow(QMainWindow):
         self.cpm_note.setText(rich(r["text"]))
         self.adopt_cpm_btn.setVisible(r["value"] is not None)
         self.adopt_cpm_btn.setEnabled(can and r["can_adopt"])
+        self.seas_note.setText(rich(s.seasonality_readout(lob)))
+        self.seas_toggle.setVisible(True)
+        self.seas_box.setVisible(self.seas_toggle.isChecked())
+        for w in (*self.wom_spins.values(), self.wom_all, self.wom_btn, self.derive_btn):
+            w.setEnabled(can)
+        cmp = s.seasonality_compare(lob)
+        self.seas_cmp.setText(rich(cmp["text"]))
+        has = cmp["frame"] is not None
+        self.seas_switch.setVisible(has)
+        self.seas_switch.setText(cmp["switch_label"])
+        self.seas_switch.setEnabled(can)
+        self.seas_detail.setVisible(has)
+        show = has and self.seas_detail.isChecked()
+        self.seas_detail.setText("Week by week ▾" if show else "Week by week ▸")
+        self.seas_table.setVisible(show)
+        if show:
+            self.seas_model.set_table(cmp["frame"], cmp["formats"])
+            self.seas_table.resizeColumnsToContents()
         for line, (holder, note, btn) in self.attr_readouts.items():
             ar = s.attrition_readout(lob, line)
             holder.setVisible(bool(ar["text"]))
@@ -851,6 +1007,10 @@ class MainWindow(QMainWindow):
             self.banner.setText(f"The {t['year']} plan advanced to v{act['version']} "
                                 f"(you're on v{t['loaded_version']}).")
         self.banner_row.setVisible(bool(t["advanced"]))
+        b = self.session.build_status()
+        self.build_warn.setText(rich(b["warning"]))
+        self.build_warn.setVisible(bool(b["warning"]))
+        self.build_note.setText(b["label"] + (" · " + b["plan"] if b["plan"] else ""))
 
     def check_updates(self) -> None:
         """The timer's tick: keep our lock alive, notice a takeover, notice a
@@ -884,8 +1044,18 @@ class MainWindow(QMainWindow):
         self.session.shutdown()
 
     def closeEvent(self, event) -> None:
-        # No "discard?" question: unpublished work is in the draft and is
-        # offered the next time either app opens.
+        # No "discard?" question when the draft is safely written: it is
+        # offered the next time either app opens. But a draft that could NOT
+        # be written (share unreachable) is the only copy of the work, so the
+        # window stays open unless the planner says to close anyway.
+        err = self.session.save_draft()
+        if err and not self.ask(
+                f"Your unpublished changes could not be saved ({err}).\n\n"
+                "Close anyway and lose them? Choose No to keep the window open "
+                "and try again."):
+            self.say(f"Not closed: the draft could not be saved ({err}).")
+            event.ignore()
+            return
         event.accept()
 
     def _feeds_loaded(self) -> None:

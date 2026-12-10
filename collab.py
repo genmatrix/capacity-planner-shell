@@ -438,6 +438,19 @@ def async_flush(timeout: float = 5.0) -> bool:
     return True
 
 
+def async_result(path: Path, timeout: float = 10.0) -> str | None:
+    """Did the LATEST queued write of `path` reach the disk? None = yes;
+    otherwise why not, in words. `async_flush` alone cannot say: it reports
+    that the queue drained, which a FAILED write also does."""
+    if not async_flush(timeout):
+        return f"the save had not finished after {timeout:.0f} seconds"
+    with _ASYNC_CV:
+        last = _ASYNC_LAST.get(str(path))
+    if last is None:
+        return "nothing was written"
+    return last[1] or None
+
+
 def async_last_write(path: Path) -> tuple[float, str | None] | None:
     """(seconds, error) of the last completed background write, for the
     timing line. None while nothing has completed yet."""
@@ -791,7 +804,7 @@ def _safe(name: str) -> str:
 # glob, carry no "lobs", and were being re-read and discarded every rerun.
 _SNAP_META_KEYS = ("version", "name", "author", "published_at", "saved_at",
                    "parent_version", "note", "kind", "plan_year", "n_weeks",
-                   "members_start", "members_end")
+                   "members_start", "members_end", "build", "model_rev")
 _SNAP_CACHE: dict[tuple, dict | None] = {}
 
 
@@ -980,6 +993,58 @@ def load_snapshot(d, fname: str):
     return _read_json(Path(d) / fname)
 
 
+# Which build of the app wrote a file (2026-12-09). The engine sets this to a
+# function returning {"build", "model_rev", "model_notes"}; collab only copies
+# it onto what it writes. Left None (a bare collab caller), nothing is stamped.
+BUILD_STAMP = None
+
+
+def _stamp() -> dict:
+    try:
+        return dict(BUILD_STAMP() or {}) if BUILD_STAMP else {}
+    except Exception:                       # noqa: BLE001 — never block a save
+        return {}
+
+
+def _version_taken(d, ver: int) -> bool:
+    try:
+        return any(n.startswith(f"v{ver:04d} ") for n in os.listdir(d))
+    except OSError:
+        return False
+
+
+def _claim_version(d) -> tuple[int, Path]:
+    """Reserve the next version number for ONE publisher (2026-12-09 audit).
+
+    The edit lock is per plan year but version numbers are global, so two
+    planners publishing DIFFERENT years are not serialized by the lock. Both
+    read "next = N"; with the same plan name in the same second both wrote the
+    SAME file name, the second replaced the first, and one year's pointer
+    opened the other year's plan. The number is now claimed with an exclusive
+    create (`vNNNN.claim` — the arbiter the edit lock already relies on), and
+    re-checked against a fresh listing afterwards: a publisher that finished
+    and removed its claim between our listing and our claim is caught there.
+    The claim is not `.json`, so no listing treats it as a snapshot."""
+    _dir(d)
+    ver = next_version(d)
+    for _ in range(10_000):
+        claim = Path(d) / f"v{ver:04d}.claim"
+        try:
+            os.close(os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            ver += 1
+            continue
+        _invalidate(claim)
+        if not _version_taken(d, ver):
+            return ver, claim
+        try:
+            claim.unlink()
+        except OSError:
+            pass
+        ver += 1
+    raise RuntimeError("could not reserve a version number")
+
+
 def publish(d, payload: dict, name: str, author: str,
             parent_version, note: str = "", year=None):
     """Write a new immutable version snapshot and advance THIS YEAR's pointer.
@@ -990,17 +1055,31 @@ def publish(d, payload: dict, name: str, author: str,
     payload must never move 2026's pointer."""
     if year is None:
         year = payload.get("plan_year", LEGACY_YEAR)
-    ver = next_version(d)
-    stamp = _now().strftime("%Y%m%d-%H%M%S")
-    meta = {**payload, "name": name, "author": author,
-            "published_at": _iso(_now()), "saved_at": stamp,
-            "version": ver, "parent_version": parent_version,
-            "note": note, "kind": "active"}
-    fname = f"v{ver:04d} {stamp} {_safe(name)}.json"
-    _atomic_write(_dir(d) / fname, json.dumps(meta))
+    ver, claim = _claim_version(d)
+    try:
+        stamp = _now().strftime("%Y%m%d-%H%M%S")
+        built = _stamp()
+        meta = {**payload, "name": name, "author": author,
+                "published_at": _iso(_now()), "saved_at": stamp,
+                "version": ver, "parent_version": parent_version,
+                "note": note, "kind": "active", **built}
+        fname = f"v{ver:04d} {stamp} {_safe(name)}.json"
+        target = _dir(d) / fname
+        if target.exists():            # a published version is never replaced
+            raise FileExistsError(f"{fname} already exists — nothing was published")
+        _atomic_write(target, json.dumps(meta))
+    finally:
+        # The snapshot (if written) now holds the number; the claim has done
+        # its job. A claim left by a crash only makes that number unused.
+        try:
+            claim.unlink()
+            _invalidate(claim)
+        except OSError:
+            pass
     write_active(d, year, {"file": fname, "version": ver, "name": name,
                            "author": author, "plan_year": int(year),
-                           "published_at": meta["published_at"], "note": note})
+                           "published_at": meta["published_at"], "note": note,
+                           **built})
     return meta, fname
 
 
@@ -1009,7 +1088,7 @@ def save_personal(d, payload: dict, name: str, author: str):
     stamp = _now().strftime("%Y%m%d-%H%M%S")
     meta = {**payload, "name": name, "author": author,
             "published_at": _iso(_now()), "saved_at": stamp,
-            "version": None, "kind": "personal"}
+            "version": None, "kind": "personal", **_stamp()}
     fname = f"personal {stamp} {_safe(author)} {_safe(name)}.json"
     _atomic_write(_dir(d) / fname, json.dumps(meta))
     return meta, fname

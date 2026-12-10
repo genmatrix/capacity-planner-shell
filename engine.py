@@ -201,7 +201,108 @@ def _float_cols(df: pd.DataFrame, keep_text) -> pd.DataFrame:
 # The sidebar's fallback for every assumption it writes — kept identical to
 # the defaults in make_lob / make_blank_lob and to each widget's
 # `a.get(k, default)`. `replace_rescue_check` holds them in step.
+# ----------------------------------------------------------------------
+# Build identity (2026-12-09). Two different questions, two different answers:
+#  * BUILD — "are we running the same code?" A short hash of the shared
+#    modules' own text, so it needs no release step, cannot be forgotten, and
+#    is the same on every PC running the same files (line endings normalized:
+#    a ZIP or git checkout may rewrite them). Both apps hash the same files.
+#  * MODEL_REV — "does this code READ a stored plan the same way?" A hash has
+#    no order; this integer does. BUMP IT, and add a note, whenever a change
+#    makes an older build compute a different figure from the same saved plan
+#    (a new stored input the old code ignores, a changed rule). Never for a
+#    change old plans are inert to and old code cannot be handed.
+# Both are stamped on every published version and what-if (collab.BUILD_STAMP)
+# so "two people see different FTE" has an answer: `build_status()`.
+MODEL_REV = 2
+MODEL_REV_NOTES = {
+    2: "a line can plan on a generated seasonality curve instead of the typed "
+       "column, and the Erlang service-level target stops at 99.9%",
+}
+_BUILD_FILES = ("engine.py", "collab.py", "sources.py", "palette.py")
+_BUILD_ID: list = []
+
+
+def build_id() -> str:
+    """Seven hex characters identifying the code this process runs."""
+    if not _BUILD_ID:
+        import hashlib
+        h = hashlib.sha1()
+        here = Path(__file__).resolve().parent
+        for name in _BUILD_FILES:
+            try:
+                h.update((here / name).read_bytes().replace(b"\r\n", b"\n"))
+            except OSError:
+                h.update(b"?" + name.encode())
+        _BUILD_ID.append(h.hexdigest()[:7])
+    return _BUILD_ID[0]
+
+
+def build_stamp() -> dict:
+    return {"build": build_id(), "model_rev": MODEL_REV,
+            "model_notes": {str(k): v for k, v in MODEL_REV_NOTES.items()}}
+
+
+collab.BUILD_STAMP = build_stamp
+
+
+def build_status() -> dict:
+    """{"build", "model_rev", "label", "plan", "warning"} — this session's
+    build, a quiet line on which build published the year's plan, and a
+    warning ("" when none) when that build reads plans in a way this one does
+    not. Reads the year's pointer only (already cached per run)."""
+    mine = build_id()
+    out = {"build": mine, "model_rev": MODEL_REV,
+           "label": f"Build {mine} · model {MODEL_REV}", "plan": "", "warning": ""}
+    try:
+        act = collab.read_active(_scen(), plan_year()) or {}
+    except Exception:                       # noqa: BLE001
+        return out
+    pb, pr, ver = act.get("build"), act.get("model_rev"), act.get("version")
+    if not pb:
+        if ver is not None:
+            out["plan"] = f"v{ver} was published before builds were recorded."
+        return out
+    out["plan"] = (f"v{ver} was published with this build." if pb == mine else
+                   f"v{ver} was published with build {pb} (model {pr}).")
+    if isinstance(pr, (int, float)) and pr > MODEL_REV:
+        notes = act.get("model_notes") or {}
+        new = [str(notes[k]) for k in sorted(notes, key=lambda x: int(x))
+               if int(k) > MODEL_REV]
+        out["warning"] = (
+            f"⚠️ v{ver} of the {plan_year()} plan was published with a **newer "
+            f"version of this app** (build {pb}, model {int(pr)}) than this "
+            f"window is running (build {mine}, model {MODEL_REV}). Figures here "
+            "can differ from what the publisher sees"
+            + (": since this version, " + "; ".join(new) + "." if new else ".")
+            + " **Close the app and start it again** to update; do not publish "
+              "from this window.")
+    return out
+
+
+# Seasonality has TWO curves since 2026-12-09: the `Seasonality` column the
+# planner types, and SEAS_GEN_COL written by the generate tools (week-of-month
+# profile, derive from history). The per-LOB assumption SEAS_SOURCE_KEY says
+# which one the plan USES; every reader goes through `effective_seasonality`.
+SEAS_GEN_COL = "Seasonality (generated)"
+SEAS_SOURCE_KEY = "seasonality_source"
+SEAS_SOURCES = ("manual", "generated")
+
+
+def effective_seasonality(dem: pd.DataFrame, a: dict | None) -> pd.Series:
+    """The index the plan uses, week by week (blank -> 1.0). On "generated" a
+    week the generated curve leaves blank falls back to the typed value."""
+    n = len(dem)
+    man = (pd.to_numeric(dem["Seasonality"], errors="coerce")
+           if "Seasonality" in dem.columns else pd.Series(np.nan, index=dem.index))
+    if (a or {}).get(SEAS_SOURCE_KEY) == "generated" and SEAS_GEN_COL in dem.columns:
+        man = pd.to_numeric(dem[SEAS_GEN_COL], errors="coerce").fillna(man)
+    assert len(man) == n
+    return man.fillna(1.0)
+
+
 ASSUMPTION_DEFAULTS = {
+    SEAS_SOURCE_KEY: "manual",
     "starting_hc_pt": 0.0, "annual_attrition_pct_pt": 0.0,
     "members_own": False, "members_start_own": 0.0, "members_end_own": 0.0,
     "lab_productivity_pct": 50.0, "workload_margin_pct": 5.0,
@@ -248,7 +349,8 @@ _BLANK_MEANS_MODEL = ("Members (actual)", "Fcst Override", "Attrition (actual)",
 # Columns the added week takes from the week before it. The step-change
 # columns by their own rule; Members is re-spread on load anyway; Seasonality
 # because a neutral 1.0 beside a low late-December week would draw a spike.
-_CARRY_INTO_ADDED_WEEK = ("Members", "CPM", "Seasonality", "AHT (sec)",
+_CARRY_INTO_ADDED_WEEK = ("Members", "CPM", "Seasonality", "Seasonality (generated)",
+                          "AHT (sec)",
                           "Shrinkage %", "LOA", "Supervisors", "Leads/Project")
 
 
@@ -374,6 +476,8 @@ def _parse_lobs(p: dict) -> dict:
         if "Members (actual)" not in dem.columns:   # pre-actual-members plans
             dem.insert(dem.columns.get_loc("Members") + 1, "Members (actual)", np.nan)
         _as = d["assumptions"]
+        if float(_as.get("sl_target_pct") or 0) > SL_TARGET_MAX:
+            _as["sl_target_pct"] = SL_TARGET_MAX      # 100% has no Erlang answer
         if "pt_hours_per_week" not in _as:
             # Seed EQUAL to full-time hours: a plan saved before this existed
             # counted part-timers as whole FTE, so that is what it must keep
@@ -405,6 +509,10 @@ def _parse_lobs(p: dict) -> dict:
             # migrated plan computes IDENTICALLY to before — the column is new,
             # the numbers are not.
             dem["Shrinkage %"] = float(d["assumptions"].get("shrinkage_pct", 32.0) or 0.0)
+        if SEAS_GEN_COL not in dem.columns:    # pre-2026-12-09: nothing generated
+            # LAST in the grid, deliberately: between Seasonality and Fcst
+            # Override it would split a block planners paste from Excel.
+            dem[SEAS_GEN_COL] = np.nan
         ros = pd.read_json(StringIO(d["roster"]), orient="split")
         for _col, _legacy in (("Supervisors", "supervisors"), ("Leads/Project", "leads")):
             if _col not in ros.columns:   # plan saved before support columns existed
@@ -454,6 +562,7 @@ def _parse_lobs(p: dict) -> dict:
 
 
 ASSUMPTION_LABELS = {
+    SEAS_SOURCE_KEY: "Seasonality in use",
     "starting_hc": "Starting HC — full-time",
     "starting_hc_pt": "Starting HC — part-time",
     "members_own": "Own membership base (on/off)",
@@ -869,6 +978,7 @@ def _autosave_draft(write: bool = True):
         # _read_draft flushes first; the discard/cleanup paths cancel first.
         collab.async_write(_draft_path(), json.dumps({
             "user": _S().user,
+            "build": build_id(),
             # Which front end wrote it — information for a person reading the
             # file, never a condition: either app may resume either's draft.
             "app": _S().get("_app_name", "streamlit"),
@@ -1065,6 +1175,7 @@ def make_lob(n_weeks: int, seed: int, members0: float, cpm: float,
             "Fcst Override": [np.nan] * n_weeks,
             "AHT (sec)": np.round(rng.normal(aht, 6, n_weeks), 0),
             "Shrinkage %": [32.0] * n_weeks,
+            SEAS_GEN_COL: [np.nan] * n_weeks,         # blank until a tool writes it
         }
     )
     roster = pd.DataFrame(
@@ -1101,6 +1212,7 @@ def make_lob(n_weeks: int, seed: int, members0: float, cpm: float,
         "pt_hours_per_week": 40.0,
         "lab_productivity_pct": 50.0,
         "workload_margin_pct": 5.0,
+        SEAS_SOURCE_KEY: "manual",
         "req_basis": "workload", "sl_target_pct": 80.0,
         "sl_threshold_sec": 40.0, "open_hrs_week": 60.0,
         "ramp_weeks": 0, "ramp_start_pct": 60.0,
@@ -1124,6 +1236,7 @@ def make_blank_lob(n_weeks: int, aht: float = 400.0) -> dict:
         "Seasonality": [1.0] * n_weeks,
         "Fcst Override": [np.nan] * n_weeks, "AHT (sec)": [float(aht)] * n_weeks,
         "Shrinkage %": [32.0] * n_weeks,
+        SEAS_GEN_COL: [np.nan] * n_weeks,
     })
     roster = pd.DataFrame(
         {"Week": weeks, "LOA": [0.0] * n_weeks, "Mentors": [0.0] * n_weeks,
@@ -1146,6 +1259,7 @@ def make_blank_lob(n_weeks: int, aht: float = 400.0) -> dict:
         "occupancy_pct": 85.0, "paid_hours_per_week": 40.0,
         "pt_hours_per_week": 40.0, "lab_productivity_pct": 50.0,
         "workload_margin_pct": 5.0,
+        SEAS_SOURCE_KEY: "manual",
         "req_basis": "workload", "sl_target_pct": 80.0,
         "sl_threshold_sec": 40.0, "open_hrs_week": 60.0,
         "ramp_weeks": 0, "ramp_start_pct": 60.0,
@@ -1158,7 +1272,7 @@ def make_blank_lob(n_weeks: int, aht: float = 400.0) -> dict:
 
 
 # ----------------------------------------------------------------------
-# The calculation engine (this is what the scheduled job would run)
+# The calculation engine
 # ----------------------------------------------------------------------
 def _lab_overlap_weeks(roster: pd.DataFrame, nh: pd.DataFrame,
                        weeks: list[str]) -> list[str]:
@@ -1408,6 +1522,13 @@ def derive_seasonality_from_history(bench: pd.DataFrame | None, lob: str,
                  "(unmatched weeks stay 1.0).")
 
 
+# Erlang C always leaves SOME chance of waiting past the threshold, so 100%
+# has no finite answer; floating point rounded the service level to 1.0 and
+# returned one anyway (32 agents for 60 calls/h at 300 s — audit 2026-12-09).
+# The supported ceiling, enforced in the solver, the plan and both inputs.
+SL_TARGET_MAX = 99.9
+
+
 @functools.lru_cache(maxsize=8192)
 def erlang_c_agents(calls_per_hr: float, aht_sec: float, sl_target_pct: float,
                     threshold_sec: float, max_occ_pct: float | None = None) -> int:
@@ -1426,6 +1547,7 @@ def erlang_c_agents(calls_per_hr: float, aht_sec: float, sl_target_pct: float,
     a = calls_per_hr * aht_sec / 3600.0          # offered load in erlangs
     if a <= 0 or aht_sec <= 0:
         return 0
+    sl_target_pct = min(float(sl_target_pct), SL_TARGET_MAX)
     s = max(1, int(np.ceil(a)))
     b = 1.0                                       # Erlang B, recursively
     for k in range(1, s + 1):
@@ -1482,11 +1604,17 @@ def compute_plan(lob_data: dict, closures=None) -> pd.DataFrame:
     # total: scale the indices by k so Σ(base × index) == Σ(base). A peak week
     # thus pulls volume from the rest of the year rather than inflating it.
     # (All-1.0 → k=1 → no change; missing column → treated as 1.0 for old plans.)
-    if "Seasonality" in d.columns:
-        seas = pd.to_numeric(d["Seasonality"], errors="coerce").fillna(1.0).clip(lower=0)
-    else:
-        seas = pd.Series(1.0, index=d.index)
+    seas = effective_seasonality(d, a).clip(lower=0)
     weighted = float((base * seas).sum())
+    if weighted <= 0 < float(base.sum()):
+        # A curve with NO usable weight (every demand week 0) cannot be
+        # normalized: base × 0 erased the whole year's modelled demand while
+        # the page said the annual total was unchanged (audit 2026-12-09). A
+        # zero in individual weeks stays valid; a curve that is zero wherever
+        # there is demand falls back to the neutral 1.0, and
+        # `seasonality_unusable` makes both apps say so.
+        seas = pd.Series(1.0, index=d.index)
+        weighted = float(base.sum())
     k = float(base.sum()) / weighted if weighted > 0 else 1.0
     model_fcst = base * seas * k
     forecast = d["Fcst Override"].fillna(model_fcst)
@@ -1526,7 +1654,7 @@ def compute_plan(lob_data: dict, closures=None) -> pd.DataFrame:
     # is untouched: the demand side already dips in a holiday week.
     closed_hrs = closure_hours_lost(weeks, open_hrs, _cl, _pat)
     open_wk = np.maximum(open_hrs - closed_hrs, 0.0)
-    sl_t = float(a.get("sl_target_pct", 80.0))
+    sl_t = min(float(a.get("sl_target_pct", 80.0)), SL_TARGET_MAX)
     sl_sec = float(a.get("sl_threshold_sec", 40.0))
     seat_hrs_arr = a["paid_hours_per_week"] * (1 - shr_arr / 100)
     aht_arr = pd.to_numeric(d["AHT (sec)"], errors="coerce").fillna(0).to_numpy()
@@ -2366,9 +2494,8 @@ def cpm_weekly_actuals(lob: str) -> pd.DataFrame | None:
     else:
         return None
     c = pd.to_numeric(pd.Series(contacts.values), errors="coerce").to_numpy(dtype=float)
-    seas = (pd.to_numeric(dem["Seasonality"], errors="coerce").fillna(1.0)
-            .replace(0, np.nan).to_numpy(dtype=float)
-            if "Seasonality" in dem.columns else np.ones(len(weeks)))
+    seas = (effective_seasonality(dem, lobs[lob].get("assumptions"))
+            .replace(0, np.nan).to_numpy(dtype=float))
     ok = (~np.isnan(m)) & (~np.isnan(c)) & (m > 0) & (c > 0)
     if not ok.any():
         return None
@@ -2597,6 +2724,7 @@ def roll_over_plan(cpm_seed: dict | None = None) -> None:
             # (the scalar fallback in `_weekly_assumption`), never 0%.
             "Shrinkage %": [last("Shrinkage %", blank=float(
                 d["assumptions"].get("shrinkage_pct", 32.0)))] * n,
+            SEAS_GEN_COL: [np.nan] * n,       # last year's curve does not carry
         })
         new_ros = pd.DataFrame({
             "Week": new_weeks,
@@ -2619,6 +2747,7 @@ def roll_over_plan(cpm_seed: dict | None = None) -> None:
         })
         nh_rows = straddling_class_rows(nh, dem["Week"].tolist(), new_weeks[0])
         a = dict(d["assumptions"])
+        a[SEAS_SOURCE_KEY] = "manual"         # the generated curve was cleared
         # The rows carried in, remembered so a later sync can tell an
         # untouched carried class (replace) from one the planner edited (keep).
         a["carried_classes"] = _stored_rows(nh_rows)
@@ -5381,8 +5510,11 @@ def budget_assumption_drift(lobs: dict | None = None
             bf, wf = b_lobs[lob][frame], w_lobs[lob][frame]
             if col not in bf.columns or col not in wf.columns:
                 continue
-            bs = pd.to_numeric(bf[col], errors="coerce")
-            ws = pd.to_numeric(wf[col], errors="coerce")
+            if col == "Seasonality":          # the curve each plan USES
+                bs, ws = effective_seasonality(bf, ba), effective_seasonality(wf, wa)
+            else:
+                bs = pd.to_numeric(bf[col], errors="coerce")
+                ws = pd.to_numeric(wf[col], errors="coerce")
             moved = ("" if len(bs) != len(ws)
                      else int((~np.isclose(bs.to_numpy(dtype=float),
                                            ws.to_numpy(dtype=float),
@@ -5540,7 +5672,7 @@ GRID_FILL_COLS = {"demand": DEMAND_FILL_COLS, "roster": ROSTER_FILL_COLS, "nh": 
 
 # Never typed into: Week is the row's identity; Members is the org-wide (or
 # own-base) spread written by apply_global_members.
-GRID_READONLY_COLS = {"demand": ("Week", "Members"), "roster": ("Week",), "nh": ()}
+GRID_READONLY_COLS = {"demand": ("Week", "Members", SEAS_GEN_COL), "roster": ("Week",), "nh": ()}
 
 # (min, max) a cell may hold; None = unbounded. Same bounds the Streamlit
 # column configs enforce.
@@ -5684,7 +5816,7 @@ ASSUMPTION_FIELDS = (
     dict(key="annual_attrition_pct", label="Annual attrition %", kind="float", min=0.0, max=100.0, step=0.5, default=0.0),
     dict(key="annual_attrition_pct_pt", label="Annual attrition % — part-time", kind="float", min=0.0, max=100.0, step=0.5, default=0.0),
     dict(key="req_basis", label="Required FTE basis", kind="choice", choices=_REQ_BASIS_CHOICES, default="workload"),
-    dict(key="sl_target_pct", label="SL target %", kind="float", min=50.0, max=100.0, step=1.0, default=80.0, when=("req_basis", "==", "erlang")),
+    dict(key="sl_target_pct", label="SL target %", kind="float", min=50.0, max=SL_TARGET_MAX, step=1.0, default=80.0, when=("req_basis", "==", "erlang")),
     dict(key="sl_threshold_sec", label="SL threshold (sec)", kind="float", min=5.0, max=600.0, step=5.0, default=40.0, when=("req_basis", "==", "erlang")),
     dict(key="open_hrs_week", label="Open hours / week", kind="float", min=1.0, max=168.0, step=1.0, default=60.0),
     dict(key="occupancy_pct", label="Target occupancy %", kind="float", min=50.0, max=100.0, step=0.5, default=85.0),
@@ -5891,6 +6023,12 @@ def publish_working_plan(name: str, note: str, release: bool = False
                       f"the year (or reload it) and try again.")
     if not collab.holds_lock(_scen(), year, user, _S().get(f"lock_token_{year}")):
         return None, "You no longer hold edit control — can't publish."
+    if build_status()["warning"]:
+        # An older build republishing a newer build's plan would save it back
+        # without the inputs it does not know how to read.
+        return None, ("Refusing to publish: the current version of this plan was "
+                      "published with a newer version of the app than this window "
+                      "is running. Close the app and start it again, then publish.")
     meta, _ = collab.publish(_scen(), pl, name, user, _S().get("loaded_version"), note)
     _S().loaded_version = meta["version"]
     _set_safe(pl)                   # what was published, exactly
@@ -6003,6 +6141,183 @@ def measured_cpm_readout(lob: str) -> dict:
 def adopt_measured_cpm(lob_data: dict, value: float) -> None:
     """Set every week's CPM to the measured rate (what the Adopt button does)."""
     lob_data["demand"]["CPM"] = round(float(value), 2)
+
+
+# ---- Seasonality tools: the week-of-month profile and the derive-from-
+# history button, worded and applied once for both front ends (2026-12-09).
+WOM_POSITIONS = (1, 2, 3, 4, 5)
+WOM_LIMITS = (-50.0, 100.0, 1.0)          # min, max, step of one uplift %
+WOM_TITLE = "Week-of-month seasonality profile"
+WOM_CAPTION = (
+    "First week of the month runs hot? Set a relative uplift per "
+    "week-of-month position — this fills the **Seasonality (generated)** "
+    "column and switches the plan to it. Annual total is preserved (the index "
+    "is normalized), so these are relative lifts. Your typed **Seasonality** "
+    "column is kept; switch back to it at any time.")
+WOM_BUTTON = "Generate Seasonality column"
+WOM_ALL_LABEL = "Apply to all LOBs"
+SEASONALITY_DERIVE_CAPTION = (
+    "**Or derive it from history:** each week's ACD actual volume ÷ "
+    "the average week = its index, averaged by week-of-year across the "
+    "loaded history. Self-maintaining once you export full-year actuals — "
+    "partial weeks are ignored.")
+SEASONALITY_DERIVE_BUTTON = "Derive from ACD actuals"
+SEAS_USE_LABEL = {"manual": "Use the typed column instead",
+                  "generated": "Use the generated curve instead"}
+_SEAS_KEPT = " The plan now uses the generated curve; the typed column is kept."
+
+
+def seasonality_unusable(lob_data: dict, source: str | None = None) -> bool:
+    """True when the curve in use (or `source`'s) is zero in every week that
+    has demand — `compute_plan` then plans on the neutral 1.0 instead."""
+    d, a = lob_data["demand"], dict(lob_data.get("assumptions") or {})
+    if source is not None:
+        a[SEAS_SOURCE_KEY] = source
+    members = pd.to_numeric(d["Members"], errors="coerce")
+    if "Members (actual)" in d.columns:
+        m_act = pd.to_numeric(d["Members (actual)"], errors="coerce")
+        members = m_act.where(m_act.notna(), members)
+    cpm = pd.to_numeric(d["CPM"], errors="coerce")
+    base = pd.Series(np.where(cpm > 0, members * cpm / WEEKS_PER_YEAR, 0.0), index=d.index)
+    seas = effective_seasonality(d, a).clip(lower=0)
+    return bool(float(base.sum()) > 0 and float((base * seas).sum()) <= 0)
+
+
+SEAS_UNUSABLE = ("⚠️ The {which} is **0 in every week that has demand**, so it cannot "
+                 "shape the year. The plan is using a flat 1.0 instead — enter at "
+                 "least one week above 0, or switch curves.")
+
+
+def seasonality_readout(lob_data: dict) -> str:
+    """The line under the demand grid that shows the reshape preserves the
+    total — "" while the curve in use is 1.0 every week (nothing to say)."""
+    a = lob_data.get("assumptions") or {}
+    seas = effective_seasonality(lob_data["demand"], a)
+    # Typing into a column the plan is not reading must never be silent.
+    using = (" The plan is using the **generated** curve — edits to the typed "
+             "Seasonality column do not change the plan until you switch back "
+             "(Seasonality tools)." if a.get(SEAS_SOURCE_KEY) == "generated" else "")
+    if seasonality_unusable(lob_data):
+        return SEAS_UNUSABLE.format(
+            which="generated seasonality curve" if using else "Seasonality column") + using
+    if float(seas.min()) == 1.0 and float(seas.max()) == 1.0:
+        return using.strip()
+    p = compute_plan(lob_data)["Model Forecast"]
+    return (f"Seasonality active — peak week **{int(p.max()):,}**, "
+            f"trough **{int(p.min()):,}**, annual model total "
+            f"**{int(p.sum()):,}** (unchanged by the index; only its shape moves)."
+            + using)
+
+
+def _set_generated(d: dict, idx) -> None:
+    d["demand"][SEAS_GEN_COL] = np.asarray(idx, dtype=float)
+    d["assumptions"][SEAS_SOURCE_KEY] = "generated"
+
+
+def apply_wom_seasonality(lob: str, uplift: dict, all_lobs: bool = False) -> str:
+    """Write the GENERATED curve of `lob` (or of every LOB) from a
+    week-of-month profile {position 1–5: uplift %} and switch to it. The typed
+    column is not touched. Returns what to say."""
+    lobs = _S()["lobs"]
+    up = {int(k): float(v or 0.0) for k, v in uplift.items()}
+    for d in (lobs.values() if all_lobs else [lobs[lob]]):
+        _set_generated(d, wom_seasonality(d["demand"]["Week"].tolist(), up))
+    return ("Seasonality generated" + (" for all LOBs." if all_lobs else f" for {lob}.")
+            + _SEAS_KEPT)
+
+
+def derive_seasonality(lob: str) -> tuple[bool, str]:
+    """The "Derive from ACD actuals" button: (applied?, what to say). Nothing
+    is changed when the history is too thin."""
+    d = _S()["lobs"][lob]
+    idx, msg = derive_seasonality_from_history(
+        _S().get("acd_weekly"), lob, d["demand"]["Week"].tolist())
+    if idx is None:
+        return False, msg
+    _set_generated(d, idx)
+    return True, msg + _SEAS_KEPT
+
+
+def seasonality_compare(lob_data: dict) -> dict:
+    """Typed vs generated, for the panel beside the tools.
+    {"source", "has_generated", "text", "switch_to", "switch_label", "frame",
+    "formats"} — `frame` (Week, Typed, Generated, Δ, and the model forecast
+    under each) is None until something has been generated."""
+    dem, a = lob_data["demand"], lob_data.get("assumptions") or {}
+    src = a.get(SEAS_SOURCE_KEY, "manual")
+    src = src if src in SEAS_SOURCES else "manual"
+    gen = (pd.to_numeric(dem[SEAS_GEN_COL], errors="coerce")
+           if SEAS_GEN_COL in dem.columns else pd.Series(np.nan, index=dem.index))
+    has = bool(gen.notna().any())
+    out = {"source": src, "has_generated": has, "frame": None, "formats": {},
+           "switch_to": None, "switch_label": ""}
+    if not has:
+        out["text"] = ("The plan uses the **typed** Seasonality column. Nothing has "
+                       "been generated yet — the tools below fill a second column "
+                       "you can compare and switch to.")
+        return out
+    fc = {}
+    for which in SEAS_SOURCES:
+        fc[which] = compute_plan({**lob_data, "assumptions": {**a, SEAS_SOURCE_KEY: which}}
+                                 )["Model Forecast"].to_numpy(dtype=float)
+    typed = effective_seasonality(dem, {SEAS_SOURCE_KEY: "manual"})
+    used_gen = effective_seasonality(dem, {SEAS_SOURCE_KEY: "generated"})
+    frame = pd.DataFrame({
+        "Week": dem["Week"].tolist(), "Typed": typed.to_numpy(dtype=float),
+        "Generated": used_gen.to_numpy(dtype=float),
+        "Δ index": (used_gen - typed).to_numpy(dtype=float),
+        "Forecast — typed": fc["manual"], "Forecast — generated": fc["generated"],
+        "Δ contacts": fc["generated"] - fc["manual"]})
+    differ = int((~np.isclose(frame["Typed"], frame["Generated"])).sum())
+    dead = [w for w in SEAS_SOURCES if seasonality_unusable(lob_data, w)]
+    if dead:
+        # Never "the annual total is the same either way" beside a curve the
+        # plan cannot use: say which one, and that 1.0 stands in for it.
+        names = {"manual": "typed Seasonality column", "generated": "generated curve"}
+        other = "manual" if src == "generated" else "generated"
+        out.update(frame=frame, switch_to=other, switch_label=SEAS_USE_LABEL[other],
+                   formats={"Typed": "{:.3f}", "Generated": "{:.3f}", "Δ index": "{:+.3f}",
+                            "Forecast — typed": "{:,.0f}", "Forecast — generated": "{:,.0f}",
+                            "Δ contacts": "{:+,.0f}"})
+        out["text"] = (f"The plan uses the **{names[src]}**. "
+                       + " ".join(SEAS_UNUSABLE.format(which=names[w]) for w in dead))
+        return out
+    other = "manual" if src == "generated" else "generated"
+    out.update(frame=frame, switch_to=other, switch_label=SEAS_USE_LABEL[other],
+               formats={"Typed": "{:.3f}", "Generated": "{:.3f}", "Δ index": "{:+.3f}",
+                        "Forecast — typed": "{:,.0f}", "Forecast — generated": "{:,.0f}",
+                        "Δ contacts": "{:+,.0f}"})
+    using = "generated curve" if src == "generated" else "typed column"
+    if differ == 0:
+        out["text"] = (f"The plan uses the **{using}**. Typed and generated are the "
+                       "same in every week.")
+        return out
+    if not float(np.abs(frame["Δ contacts"]).max()) > 0:      # no demand on this line yet
+        out["text"] = (f"The plan uses the **{using}**. Typed and generated differ in "
+                       f"**{differ}** of {len(frame)} weeks.")
+        return out
+    i = int(frame["Δ contacts"].abs().to_numpy().argmax())
+    out["text"] = (
+        f"The plan uses the **{using}**. Typed and generated differ in "
+        f"**{differ}** of {len(frame)} weeks; the largest gap is the week of "
+        f"**{frame['Week'].iloc[i]}** — **{frame['Forecast — generated'].iloc[i]:,.0f}** "
+        f"contacts generated vs **{frame['Forecast — typed'].iloc[i]:,.0f}** typed "
+        f"({frame['Δ contacts'].iloc[i]:+,.0f}). The annual total is the same either way.")
+    return out
+
+
+def set_seasonality_source(lob: str, source: str) -> tuple[bool, str]:
+    """Pick which curve the plan uses. Neither column is changed."""
+    d = _S()["lobs"][lob]
+    if source not in SEAS_SOURCES:
+        return False, "Unknown seasonality source."
+    if source == "generated" and not seasonality_compare(d)["has_generated"]:
+        return False, "Nothing has been generated yet — use one of the tools first."
+    if d["assumptions"].get(SEAS_SOURCE_KEY, "manual") == source:
+        return False, ""
+    d["assumptions"][SEAS_SOURCE_KEY] = source
+    return True, ("The plan now uses the generated curve." if source == "generated"
+                  else "The plan now uses the typed Seasonality column.")
 
 
 def measured_attrition_readout(lob_data: dict, line: str = "ft") -> dict:
