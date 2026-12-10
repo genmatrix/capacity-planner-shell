@@ -14,7 +14,7 @@ import re
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg
-from PySide6.QtCore import QPoint, QRect, QSize, Qt
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import (QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
@@ -199,6 +199,7 @@ class HeatMap(QWidget):
     a small team's shortfall reads as deep as it is for them; the NUMBER in
     the cell is absolute Net FTE."""
     LEFT, TOP, ROW, BOTTOM = 150, 4, 30, 22
+    cellClicked = Signal(str, str)       # (line of business, week)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -238,14 +239,23 @@ class HeatMap(QWidget):
 
     def cell_text(self, r: int, c: int) -> str:
         return (f"{self.lobs[r]} · week of {self.weeks[c]}\n"
-                f"Net FTE {self.net[r, c]:+.1f} · {self.pct[r, c]:+.0f}% of required")
+                f"Net FTE {self.net[r, c]:+.1f} · {self.pct[r, c]:+.0f}% of required\n"
+                "Click to open this week in the Capacity Plan")
 
     def mouseMoveEvent(self, e) -> None:
         hit = self.cell_at(e.position().toPoint())
         if hit and np.isfinite(self.net[hit]):
+            self.setCursor(Qt.PointingHandCursor)
             QToolTip.showText(e.globalPosition().toPoint(), self.cell_text(*hit), self)
         else:
+            self.unsetCursor()
             QToolTip.hideText()
+
+    def mouseReleaseEvent(self, e) -> None:
+        # From "we're short" to the line and the week in one click.
+        hit = self.cell_at(e.position().toPoint())
+        if hit and e.button() == Qt.LeftButton:
+            self.cellClicked.emit(self.lobs[hit[0]], self.weeks[hit[1]])
 
     def paintEvent(self, _e) -> None:
         p = QPainter(self)
@@ -472,6 +482,8 @@ class ExecView(QScrollArea):
     """The page. `set_data(ev, series)` redraws everything from one engine
     dict; `ev=None` means the picked line is not in the plan."""
 
+    openWeek = Signal(str, str)          # a heat cell was clicked: (line, week)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWidgetResizable(True)
@@ -520,6 +532,7 @@ class ExecView(QScrollArea):
         head.addWidget(self.numbers_box)
         lay.addLayout(head)
         self.heat = HeatMap()
+        self.heat.cellClicked.connect(self.openWeek)
         lay.addWidget(self.heat)
         self.heat_legend = QLabel("", objectName="caption")
         self.heat_legend.setTextFormat(Qt.RichText)

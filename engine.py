@@ -223,6 +223,23 @@ _BUILD_FILES = ("engine.py", "collab.py", "sources.py", "palette.py")
 _BUILD_ID: list = []
 
 
+def _real_data(page: bool = True) -> str:
+    """How to name the Real Data page to the planner. The desktop app has no
+    such page yet, so there it is "Real Data in the browser app"."""
+    if _S().get("_app_name") == "desktop":
+        return "Real Data in the browser app"
+    return "the Real Data page" if page else "Real Data"
+
+
+def week_words(iso_week) -> str:
+    """"Feb 9" for a plan week's Monday (no %-d: Windows has none)."""
+    try:
+        d = date.fromisoformat(str(iso_week)[:10])
+    except ValueError:
+        return str(iso_week)
+    return f"{d:%b} {d.day}"
+
+
 def build_id() -> str:
     """Seven hex characters identifying the code this process runs."""
     if not _BUILD_ID:
@@ -1490,8 +1507,8 @@ def derive_seasonality_from_history(bench: pd.DataFrame | None, lob: str,
     entire real history as partial (found in production, 2026-07-13). Truncated
     boundary weeks (below the queue's norm) are still excluded."""
     if bench is None or bench.empty or "Actual Contacts" not in bench.columns:
-        return None, ("No ACD history with volume loaded — open the Real Data "
-                      "page first so actuals are available.")
+        return None, (f"No ACD history with volume loaded — open {_real_data()} "
+                      "first so actuals are available.")
     b = bench[bench["LOB"] == lob]
     full = 7
     if "Days Covered" in b.columns and not b.empty:
@@ -3236,7 +3253,7 @@ def refresh_acd_rollup():
         _S()["_feed_errors"] = (
             list(_S().get("_feed_errors") or [])
             + [f"ACD rollup could not be refreshed ({type(e).__name__}) — "
-               "showing the last good one. Open Real Data to check."])
+               f"showing the last good one. Open {_real_data(False)} to check."])
 
 
 def _rollups_from_raw(sraw):
@@ -5294,7 +5311,7 @@ def autoload_feeds():
         _S()["acd_weekly"] = None
         _S()["_feed_errors"] = [
             f"Feed auto-load failed ({type(e).__name__}: {str(e)[:200]}). "
-            "The app opened without actuals — open Real Data to check the "
+            f"The app opened without actuals — open {_real_data(False)} to check the "
             "file and its column mapping."]
         _S().setdefault("_feed_perf", {})
 
@@ -5792,7 +5809,32 @@ def apply_grid_edits(lob: dict, kind: str, changes, *, explicit: bool = False) -
     if kind == "demand" and not _lob_owns_members(lob.get("assumptions")):
         capture_members_actual(edited)
     lob[kind] = edited
-    return {"changed": True, "applied": applied, "rejected": rejected}
+    return {"changed": True, "applied": applied, "rejected": rejected,
+            "summary": _edit_summary(kind, prev, edited, touched)}
+
+
+def _edit_summary(kind: str, prev: pd.DataFrame, edited: pd.DataFrame, touched: dict) -> str:
+    """What an edit did, in planner terms — above all HOW FAR a carried-
+    forward value went ("AHT (sec) updated from Mar 2 through year-end · 44
+    weeks"). Markdown bold; "" for the class grid, which has no week axis."""
+    if "Week" not in edited.columns or kind == "nh":
+        return ""
+    weeks, n, bits = edited["Week"].tolist(), len(edited), []
+    for col, rows in touched.items():
+        rows = sorted(set(int(r) for r in rows if 0 <= int(r) < n))
+        if not rows:
+            continue
+        first = rows[0]
+        if col in GRID_FILL_COLS.get(kind, ()):
+            bits.append(f"**{col}** updated from {week_words(weeks[first])} through "
+                        f"year-end · {n - first} week(s)"
+                        + (f" ({len(rows)} values entered)" if len(rows) > 1 else ""))
+        elif len(rows) == 1:
+            bits.append(f"**{col}** updated for the week of {week_words(weeks[first])}")
+        else:
+            bits.append(f"**{col}** updated in {len(rows)} week(s), "
+                        f"{week_words(weeks[first])} – {week_words(weeks[rows[-1]])}")
+    return " · ".join(bits)
 
 
 def delete_class_rows(lob: dict, rows) -> bool:
@@ -6121,8 +6163,9 @@ def measured_cpm_readout(lob: str) -> dict:
     d = (_S().get("lobs") or {}).get(lob)
     mc = measured_cpm(lob) if d is not None else None
     if mc is None:
-        text = ("Measured CPM needs actual contacts — load the ACD feed on "
-                "the Real Data page (and enter **Members (actual)**)."
+        text = ("Measured CPM needs actual contacts — load the ACD feed "
+                + ("in " if _S().get("_app_name") == "desktop" else "on ")
+                + f"{_real_data()} (and enter **Members (actual)**)."
                 if _S().get("acd_weekly") is None else
                 "Measured CPM needs **Members (actual)** weeks that overlap "
                 "the loaded actual contacts.")
@@ -6514,7 +6557,7 @@ def _ev_health(scope: str | None) -> list[str]:
         bits.append(_perf_line)
     if _S().get("_feed_errors"):
         bits.append(f"⚠️ feed auto-load hit **{len(_S()['_feed_errors'])}"
-                    "** error(s) — open Real Data for details")
+                    f"** error(s) — open {_real_data(False)} for details")
     ms = float(_S().get("members_start", 0) or 0)
     me = float(_S().get("members_end", 0) or 0)
     bits.append(f"Member base **{ms:,.0f} → {me:,.0f}**")
@@ -6568,10 +6611,16 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
         pills.append((f"Short: {', '.join(short_lobs)}", "pink"))
         box = ("Worst LOB Net", f"{wl_net:+.1f}",
                f"FTE · {worst_lob} · wk {wk_lbl[wl_i]}")
-        verdict = (f"Coverage breaks in {weeks_under} week(s) overall — deepest in "
-                   f"{worst_lob}" if weeks_under
-                   else f"Overall staffing covers, but {len(short_lobs)} of "
-                        f"{len(per_lob)} LOBs run short")
+        # Lead with the line, the size and the week: that is the sentence a
+        # planner says out loud. What the lines add up to comes second, and
+        # is labelled as the combined view it is (UX review 2026-12-10).
+        _others = len(short_lobs) - 1
+        verdict = (f"{worst_lob} is {abs(wl_net):.1f} FTE short the week of "
+                   f"{week_words(weeks[wl_i])}"
+                   + (f" · {_others} other line(s) also run short" if _others else ""))
+        if scope is None and len(lobs) > 1:
+            verdict += (f" · all LOBs combined: short in {weeks_under} week(s)"
+                        if weeks_under else " · all LOBs combined still cover")
     else:
         box = ("Worst-Week Net", f"{worst_net:+.1f}",
                f"FTE · wk of {wk_lbl[worst_i]}")
@@ -6683,6 +6732,13 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
 
     _sv_req, _sub_req, _w_req = _stat(cons_req)
     _sv_stf, _sub_stf, _w_stf = _stat(cons_stf)
+    # These two are judged on the SUM of the lines. A surplus in one line
+    # cannot staff another, so beside "Short: <line>" an unlabelled
+    # "Coverage 100% / Weeks short 0" read as a contradiction.
+    _combined = scope is None and len(lobs) > 1
+    _comb = " · all LOBs combined" if _combined else ""
+    _comb_sub = (f"{len(short_lobs)} line(s) short on their own"
+                 if _combined and short_lobs else "")
     tiles_plan = [
         {"label": "Avg Required", "value": _sv_req,
          "sub": _sub_req, "sub_warn": _w_req,
@@ -6692,10 +6748,12 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
          "sub": _sub_stf, "sub_warn": _w_stf,
          "delta": d2[0], "delta_tone": d2[1],
          "spark": list(cons_stf), "spark_role": "supply"},
-        {"label": "Coverage", "value": f"{coverage:.0f}%",
+        {"label": "Coverage" + _comb, "value": f"{coverage:.0f}%",
+         "sub": _comb_sub, "sub_warn": bool(_comb_sub),
          "delta": d3[0], "delta_tone": d3[1],
          "spark": list(cons_net), "spark_role": "covered"},
-        {"label": "Weeks Short", "value": f"{weeks_under}",
+        {"label": "Weeks Short" + _comb, "value": f"{weeks_under}",
+         "sub": _comb_sub, "sub_warn": bool(_comb_sub),
          "delta": d4[0], "delta_tone": d4[1],
          "spark": list(-cons_net), "spark_role": "short"},
     ]
@@ -6756,6 +6814,10 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
     return {
         "scope": scope, "scope_name": "all lines of business" if scope is None else scope,
         "lobs": lobs, "weeks": weeks, "plans": plans,
+        # Where a planner should look first: the line with the deepest
+        # shortfall and its week (None when every line covers).
+        "worst_lob": worst_lob if short_lobs else None,
+        "worst_week": weeks[wl_i] if short_lobs else None,
         "caption": caption, "pills": pills,
         "tiles_actual": tiles_actual, "tiles_plan": tiles_plan,
         "ref_caption": ref_caption,
@@ -6764,6 +6826,7 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
         "cards": cards, "supply": supply,
         "service": _ev_service(scope, weeks),
         "health": _ev_health(scope),
-        "health_tail": ("A plan reconciled against nothing is a guess — load "
-                        "actuals on the Real Data page."),
+        "health_tail": ("A plan reconciled against nothing is a guess — load actuals "
+                        + ("in " if _S().get("_app_name") == "desktop" else "on ")
+                        + f"{_real_data()}."),
     }

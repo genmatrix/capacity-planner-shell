@@ -80,6 +80,8 @@ QScrollBar {{ background: {P.BG}; }}
 QLabel#section {{ color: {P.TEXT}; font-size: 12px; font-weight: 700; padding-top: 4px; }}
 QWidget#panel QLabel {{ color: {P.BODY}; font-size: 11px; }}
 QWidget#panel QLabel#section {{ color: {P.TEXT}; font-size: 12px; }}
+QLabel#modeChip {{ background: {P.SURFACE}; color: {P.TEXT}; border: 1px solid {P.TEAL};
+    border-radius: 8px; padding: 3px 10px; font-weight: 700; }}
 QLabel#warn {{ background: {P.TIGHT_BG}; color: {P.AMBER_LT}; border: 1px solid {P.TIGHT};
                border-radius: 6px; padding: 6px 10px; }}
 QPushButton:checked {{ background: {P.TEAL}; color: white; }}

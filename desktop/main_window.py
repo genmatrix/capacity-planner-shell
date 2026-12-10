@@ -124,7 +124,16 @@ class MainWindow(QMainWindow):
         self.lob_box.setMinimumWidth(240)
         top.addWidget(self.lob_box)
         top.addStretch(1)
-        self.check_btn = QPushButton("Check for updates")
+        self.check_btn = QPushButton("Check for plan updates")
+        # The side panel (Assumptions / Team plan) earns its width beside the
+        # grids; on the Executive View it is mostly empty and the 52-week
+        # heat needs the room, so it starts hidden there. The choice a planner
+        # makes on a page is remembered for that page.
+        self.side_btn = QPushButton("Show side panel")
+        self.side_btn.setCheckable(True)
+        self.side_btn.setToolTip("Assumptions and the Team plan (control, publish, versions).")
+        self._side_pref: dict[int, bool] = {}
+        top.addWidget(self.side_btn)
         top.addWidget(self.check_btn)
         body.addLayout(top)
 
@@ -134,7 +143,24 @@ class MainWindow(QMainWindow):
 
         # ---- editing bar ------------------------------------------------------------
         bar = QHBoxLayout()
-        self.sandbox_btn = QPushButton("Open a Sandbox")
+        # What this window is doing to the team plan, and the next step, in
+        # ONE place (UX review 2026-12-10): a new planner used to meet the
+        # private Sandbox first while Take control sat in a side tab. These
+        # buttons only START the Team panel's own actions — every warning and
+        # confirm stays where it was.
+        self.mode_label = QLabel("", objectName="modeChip")
+        self.edit_team_btn = QPushButton("Edit team plan")
+        self.edit_team_btn.setToolTip("Take edit control of this year's shared plan. "
+                                      "Anything it would replace is asked about first.")
+        self.publish_bar_btn = QPushButton("Publish…")
+        self.publish_bar_btn.setToolTip("Opens the Team plan panel: a name and a note on "
+                                        "what changed are needed to publish.")
+        self._dirty_hint = False
+        bar.addWidget(self.mode_label)
+        bar.addWidget(self.edit_team_btn)
+        bar.addWidget(self.publish_bar_btn)
+        self.sandbox_btn = QPushButton("Try changes privately")
+        self.sandbox_btn.setToolTip("A Sandbox: edit freely, nothing touches the team plan.")
         self.sandbox_btn.setCheckable(True)
         self.undo_btn = QPushButton("Undo")
         self.redo_btn = QPushButton("Redo")
@@ -419,6 +445,7 @@ class MainWindow(QMainWindow):
         cpl.addLayout(tiles)
         cpl.addWidget(self.tabs, 1)
         self.exec_view = ExecView()
+        self.exec_view.openWeek.connect(self.open_week)
         self._exec_stale = True
         self.pages = QTabWidget()
         self.pages.addTab(self.exec_view, "Executive View")
@@ -428,6 +455,9 @@ class MainWindow(QMainWindow):
         self.budget_view = self.budget_page.hc          # the typed headcount budget
         self.pages.addTab(self.budget_page, "Budget")
         self.pages.currentChanged.connect(self._page_changed)
+        self.side_btn.toggled.connect(self._side_toggled)
+        self.edit_team_btn.clicked.connect(self.take_control)
+        self.publish_bar_btn.clicked.connect(self.show_publish)
         self._lob_chosen = False
         split = QSplitter(Qt.Horizontal)
         split.addWidget(self.pages)
@@ -485,6 +515,7 @@ class MainWindow(QMainWindow):
         startup.mark("building the window")
         self._fill_pickers()
         self.refresh_all()
+        self._apply_side()
         startup.mark("version and what-if lists")
         self.startup_note.setText(startup.summary())
         startup.reset()
@@ -535,10 +566,73 @@ class MainWindow(QMainWindow):
         something themselves (Consolidated totals are a legitimate view)."""
         if (self.pages.currentIndex() == 1 and not self._lob_chosen
                 and self.current_lob() == CONSOLIDATED and self.session.lob_names()):
-            self.lob_box.setCurrentIndex(0)
+            # The line the Executive View was warning about, if there is one —
+            # landing on the first line while the page said another was short
+            # sent the planner to the wrong place (UX review 2026-12-10).
+            worst = (self.exec_view.ev or {}).get("worst_lob")
+            i = self.lob_box.findText(worst) if worst else -1
+            self.lob_box.blockSignals(True)
+            self.lob_box.setCurrentIndex(max(0, i))
+            self.lob_box.blockSignals(False)
             self.refresh_all()
+        self._apply_side()
         self.refresh_exec()
         self.refresh_budget()
+
+    def _side_default(self, page: int) -> bool:
+        return page != 0                     # hidden on the Executive View only
+
+    def _apply_side(self) -> None:
+        page = self.pages.currentIndex()
+        on = self._side_pref.get(page, self._side_default(page))
+        self.side.setVisible(on)
+        self.side_btn.blockSignals(True)
+        self.side_btn.setChecked(on)
+        self.side_btn.setText("Hide side panel" if on else "Show side panel")
+        self.side_btn.blockSignals(False)
+
+    def _side_toggled(self, on: bool) -> None:
+        self._side_pref[self.pages.currentIndex()] = bool(on)
+        self._apply_side()
+
+    def show_publish(self) -> None:
+        """The toolbar's Publish…: open the Team plan panel at the name field.
+        Publishing itself stays there, with its required note."""
+        self._side_pref[self.pages.currentIndex()] = True
+        self._apply_side()
+        self.side.setCurrentWidget(self.team)
+        self.team.pub_name.setFocus()
+
+    def open_week(self, lob: str, week: str) -> None:
+        """A heat cell was clicked: open the Capacity Plan on that line with
+        that week in view and marked, in the plan table and both grids."""
+        if self.lob_box.findText(lob) < 0:
+            return
+        self._lob_chosen = True
+        self.lob_box.blockSignals(True)
+        self.lob_box.setCurrentText(lob)
+        self.lob_box.blockSignals(False)
+        self.pages.setCurrentIndex(1)
+        self.tabs.setCurrentIndex(0)
+        self.refresh_all()
+        weeks = [str(w) for w in self.session.plans[lob]["Week"].tolist()]
+        if week not in weeks:
+            return
+        i = weeks.index(week)
+        col = i                              # the plan table is weeks across
+        self.table.selectColumn(col)
+        self.table.scrollTo(self.model.index(0, col), QTableView.PositionAtCenter)
+        for kind in ("demand", "roster"):
+            m, v = self.grids[kind], self.views[kind]
+            if m.across:
+                v.selectColumn(i)
+                v.scrollTo(m.index(0, i), QTableView.PositionAtCenter)
+            else:
+                v.selectRow(i)
+                v.scrollTo(m.index(i, 0), QTableView.PositionAtCenter)
+        net = float(self.session.plans[lob]["Net FTE"].iloc[i])
+        self.say(f"{lob} · week of {engine.week_words(week)} · Net FTE {net:+.1f}. "
+                 "The week is marked in the plan and in Weekly inputs.")
 
     def _year_picked(self, _i: int) -> None:
         year = self.year_box.currentData()
@@ -680,18 +774,22 @@ class MainWindow(QMainWindow):
 
     def _grid_edited(self, report: dict) -> None:
         if report.get("refused"):
-            self.note.setText("Read-only — take control (Team plan) or open a Sandbox.")
+            self.note.setText("Read-only — choose Edit team plan, or Try changes privately.")
         elif report["rejected"]:
             row, col, value, why = report["rejected"][0]
             more = f" (+{len(report['rejected']) - 1} more)" if len(report["rejected"]) > 1 else ""
             self.note.setText(f"Not entered: “{value}” in {col} — {why}{more}.")
         elif report["changed"]:
-            self.note.setText(f"{report['applied']} cell(s) entered.")
+            # How far the change went, in the engine's words; Undo is beside it.
+            done = (report.get("summary") or "").replace("**", "")
+            self.note.setText((done + " · Undo reverses it.") if done
+                              else f"{report['applied']} cell(s) entered.")
         if report["changed"]:
             self.after_edit()
 
     def after_edit(self) -> None:
         """Something in the plan changed: every surface that shows it redraws."""
+        self._dirty_hint = True
         for m in self.grids.values():
             m.refresh()
         self.panel.reload()
@@ -725,9 +823,24 @@ class MainWindow(QMainWindow):
         sandbox = bool(s.state.get("sandbox"))
         self.sandbox_btn.blockSignals(True)
         self.sandbox_btn.setChecked(sandbox)
-        self.sandbox_btn.setText("Leave Sandbox → team plan" if sandbox else "Open a Sandbox")
-        self.sandbox_btn.setEnabled(sandbox or not self.session.team_status()["i_edit"])
+        self.sandbox_btn.setText("Leave Sandbox → team plan" if sandbox
+                                 else "Try changes privately")
+        t = self.session.team_status()
+        self.sandbox_btn.setEnabled(sandbox or not t["i_edit"])
         self.sandbox_btn.blockSignals(False)
+        unpub = " · unpublished changes" if self._dirty_hint else ""
+        if sandbox:
+            mode = "Sandbox — private changes"
+        elif t["i_edit"]:
+            mode = "Editing the team plan" + unpub
+        else:
+            mode = "Viewing the team plan" + unpub
+        self.mode_label.setText(mode)
+        live = bool(t["lock"]) and not t["lock_stale"]
+        self.edit_team_btn.setVisible(not sandbox and not t["i_edit"])
+        self.edit_team_btn.setText(f"Take over from {t['lock'].get('user', '?')}" if live
+                                   else "Edit team plan")
+        self.publish_bar_btn.setVisible(not sandbox and t["i_edit"])
         self.undo_btn.setEnabled(s.can_undo())
         self.redo_btn.setEnabled(s.can_redo())
         self.del_class_btn.setEnabled(can and lob is not None)
@@ -740,7 +853,7 @@ class MainWindow(QMainWindow):
                 "published.")
         self.nh_warn.setText("\n".join(s.class_warnings(lob)) if lob else "")
         self.nh_warn.setVisible(bool(self.nh_warn.text()))
-        if lob is None:
+        if lob is None and not self.note.text():      # never over a message just shown
             self.note.setText("Consolidated totals — pick a line of business to edit its inputs.")
         elif not can and not self.note.text():
             self.note.setText("")
@@ -754,6 +867,7 @@ class MainWindow(QMainWindow):
         self.note.setText("")
         self.refresh_view()
         self.refresh_status()
+        self._dirty_hint = self.session.dirty()     # the real test; not per keystroke
         self._refresh_edit_state()
 
     # ---- drawing ----------------------------------------------------------------------
@@ -981,7 +1095,7 @@ class MainWindow(QMainWindow):
         if self.session.state.get("sandbox"):
             parts.append("SANDBOX — private edits; nothing here touches the team plan")
         elif not t["i_edit"]:
-            parts.append("Read-only — take control (Team plan) to edit, or open a Sandbox")
+            parts.append("Read-only — choose Edit team plan, or Try changes privately")
         return "   ·   ".join(parts)
 
     def refresh_status(self) -> None:
@@ -1018,6 +1132,7 @@ class MainWindow(QMainWindow):
         taken_by = self.session.heartbeat()
         self.refresh_status()
         self.team.reload()
+        self._refresh_edit_state()          # the toolbar's mode and next step
         if taken_by:
             # We were editing and the lock moved. The grids go read-only; the
             # edits stay in this window (and in the draft).
