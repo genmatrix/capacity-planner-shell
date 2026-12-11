@@ -31,7 +31,7 @@ from engine import (  # noqa: F401 — the planning engine, shared with the desk
     budget_assumption_drift, _cached_version_diff, _changelog_rows,
 )
 from engine import (  # noqa: F401 — the planning engine, shared with the desktop app
-    _cache, _busy, DEMAND_FILL_COLS, ROSTER_FILL_COLS,
+    _cache, _busy, DEMAND_FILL_COLS, ROSTER_FILL_COLS, abs_step,
     replace_plan, take_control_clash, take_control, release_control,
     executive_view, pva_block, EV_ALL, HEAT_INK_SWITCH,
     measured_cpm_readout, adopt_measured_cpm, measured_attrition_readout,
@@ -3502,6 +3502,8 @@ else:
             # understates the line all year. Closer to Transfers than to LOA.
             filled = [forward_fill_step(prev_roster, edited_roster, c)
                       for c in ROSTER_FILL_COLS]
+            # Recorded departures are a count: -2 typed is stored as 2.
+            filled.append(abs_step(edited_roster, "roster"))
             lob["roster"] = edited_roster
             if any(filled):
                 st.rerun()  # redraw so the carried-forward cells show

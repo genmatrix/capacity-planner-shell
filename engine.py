@@ -585,6 +585,10 @@ def _parse_lobs(p: dict) -> dict:
             ros["PT Attrition (actual)"] = np.nan
         if "annual_attrition_pct_pt" not in _as:
             _as["annual_attrition_pct_pt"] = 0.0
+        for _col in ("Attrition (actual)", "PT Attrition (actual)"):
+            # a count of leavers: a negative saved before 2026-12-10 reads as
+            # its size (inline, GRID_ABS_COLS is defined further down)
+            ros[_col] = pd.to_numeric(ros[_col], errors="coerce").abs()
         _nh = pd.read_json(StringIO(d["nh"]), orient="split")
         if "Actual Grads" not in _nh.columns:         # pre-actualized-grads plans
             _nh["Actual Grads"] = np.nan
@@ -1745,6 +1749,7 @@ def compute_plan(lob_data: dict, closures=None) -> pd.DataFrame:
                    .to_numpy(dtype=float)
                    if "Attrition (actual)" in roster.columns
                    else np.full(n, np.nan))
+    attr_actual = np.abs(attr_actual)      # a count of leavers, never negative
     attr_actual = np.where(_weeks_passed(weeks) & np.isnan(attr_actual),
                            0.0, attr_actual)
     # Roster columns are planner-typed: a cell left blank is "none", not
@@ -1799,6 +1804,7 @@ def compute_plan(lob_data: dict, closures=None) -> pd.DataFrame:
     pt_actual = (pd.to_numeric(roster["PT Attrition (actual)"], errors="coerce")
                  .to_numpy(dtype=float)
                  if "PT Attrition (actual)" in roster.columns else np.full(n, np.nan))
+    pt_actual = np.abs(pt_actual)
     pt_actual = np.where(_weeks_passed(weeks) & np.isnan(pt_actual), 0.0, pt_actual)
     pt_hires = (pd.to_numeric(roster["PT Hires +/-"], errors="coerce").fillna(0)
                 .to_numpy(dtype=float)
@@ -6046,6 +6052,28 @@ GRID_LIMITS = {
 
 _BLANK_CELLS = frozenset({"", "—", "-", "nan", "none", "null"})
 
+# Recorded departures are a COUNT of leavers: a figure typed with a minus
+# sign (the way a workbook often carries it) is stored as its size, so -2 is
+# 2 leavers and can never add people back into the walk (user 2026-12-10).
+GRID_ABS_COLS = {"roster": ("Attrition (actual)", "PT Attrition (actual)")}
+
+
+def abs_step(frame: pd.DataFrame, kind: str = "roster") -> bool:
+    """Turn negative entries in `GRID_ABS_COLS[kind]` positive, in place.
+    True when a cell changed (the Streamlit page redraws so the grid shows
+    the stored figure). Blanks stay blank."""
+    changed = False
+    for col in GRID_ABS_COLS.get(kind, ()):
+        if col not in frame.columns:
+            continue
+        vals = pd.to_numeric(frame[col], errors="coerce").to_numpy(dtype=float).copy()
+        neg = vals < 0
+        if neg.any():
+            vals[neg] = -vals[neg]
+            frame[col] = vals
+            changed = True
+    return changed
+
 
 def forward_fill_cells(edited: pd.DataFrame, col: str, rows) -> bool:
     """Carry the value of each EXPLICITLY edited row forward to every later
@@ -6089,6 +6117,8 @@ def parse_grid_value(kind: str, col: str, value, weeks=None):
         return False, None, "not a number"
     if not np.isfinite(num):
         return False, None, "not a number"
+    if col in GRID_ABS_COLS.get(kind, ()):
+        num = abs(num)
     lo, hi = GRID_LIMITS.get(kind, {}).get(col, (None, None))
     if lo is not None and num < lo:
         return False, None, f"below {lo:g}"
