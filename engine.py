@@ -231,6 +231,40 @@ def _real_data(page: bool = True) -> str:
     return "the Real Data page" if page else "Real Data"
 
 
+# ----------------------------------------------------------------------
+# Display labels (2026-12-10, user: "change the label for Attrition and
+# Transfers to be Productive Exits and Productive Transfers").
+# The STORED names do not change — they are the keys of every saved plan,
+# of the plan frame and of every check, and an older build still reads them.
+# Both apps print a column or row through `display_label`, so the wording is
+# one list. A new place that SHOWS one of these names must go through it.
+# ----------------------------------------------------------------------
+DISPLAY_LABELS = {
+    "Attrition": "Productive Exits",
+    "Attrition (actual)": "Productive Exits (actual)",
+    "Attrition (modelled)": "Productive Exits (modelled)",
+    "Attrition — PT": "Productive Exits — PT",
+    "PT Attrition (actual)": "PT Productive Exits (actual)",
+    "Attrition — PT (modelled)": "Productive Exits — PT (modelled)",
+    "Transfers +/-": "Productive Transfers +/-",
+}
+# Longest first, and never the RATE ("Attrition %/yr" keeps its name).
+_RELABEL_RE = re.compile("|".join(
+    re.escape(k) + (r"(?! %)" if k == "Attrition" else "")
+    for k in sorted(DISPLAY_LABELS, key=len, reverse=True)))
+
+
+def display_label(name) -> str:
+    """What a stored column / plan-row name is CALLED on screen and in exports."""
+    return DISPLAY_LABELS.get(name, name)
+
+
+def relabel(text: str) -> str:
+    """A sentence that names stored columns (a row's formula, a hint), with
+    each name replaced by its display label."""
+    return _RELABEL_RE.sub(lambda m: DISPLAY_LABELS[m.group(0)], text or "")
+
+
 def week_words(iso_week) -> str:
     """"Feb 9" for a plan week's Monday (no %-d: Windows has none)."""
     try:
@@ -3330,7 +3364,8 @@ _PLAN_RULES = frozenset({"Workload (hrs)", "Production HC", "Staffed FTE"})
 # CPM lives in its decimals — ~1.45 for the main line, and a drift worth acting
 # on is hundredths. At the table's default 1dp every plausible value prints
 # "1.4" or "1.5", which is not a readout.
-_PLAN_PRECISION = {"CPM (plan)": 2, "CPM (actual)": 2}
+CPM_DESEAS_ROW = "CPM (actual, seasonality removed)"
+_PLAN_PRECISION = {"CPM (plan)": 2, "CPM (actual)": 2, CPM_DESEAS_ROW: 2}
 
 
 # Hover text per row: what makes up the count, in the row names on the same
@@ -3411,7 +3446,11 @@ _PLAN_ROW_FORMULAS = {
     "CPM (actual)": "Actual Offered × 52 ÷ the membership the model used "
                     "that week",
     "CPM (plan)": "The CPM the demand grid planned for that week",
+    CPM_DESEAS_ROW: "CPM (actual) ÷ that week's seasonal factor (the index in use × "
+                    "the factor that keeps the annual total) — the level to compare "
+                    "with CPM (plan): equal when actual contacts match the forecast",
 }
+_PLAN_ROW_FORMULAS = {k: relabel(v) for k, v in _PLAN_ROW_FORMULAS.items()}
 
 
 def attrition_trend_frame(plan: pd.DataFrame, roster: pd.DataFrame,
@@ -3634,7 +3673,7 @@ def _safe_name(x) -> str:
 def plan_export(plan: pd.DataFrame, lob, year) -> tuple[str, pd.DataFrame]:
     """(file name, frame) for the Capacity Plan export: every computed row
     for every week, as shown on the page (actual rows included when loaded)."""
-    flat = plan.copy()
+    flat = plan.copy().rename(columns=display_label)      # the names on screen
     flat.insert(0, "Line of business", str(lob or ""))
     return f"plan_{year}_{_safe_name(lob)}.csv", flat.round(3)
 
@@ -3701,6 +3740,32 @@ def _planned_cpm(lob: str | None, weeks) -> np.ndarray | None:
     return pd.to_numeric(dem["CPM"], errors="coerce").to_numpy(dtype=float)
 
 
+def _seasonal_factor(lob: str | None, weeks) -> np.ndarray | None:
+    """What the plan multiplied each week's flat demand by: the seasonality
+    index in use × k, the factor that keeps the annual total — exactly
+    `compute_plan`'s `seas * k`, so Model Forecast = Members × CPM ÷ 52 × this.
+    None for the consolidated view (each line has its own curve)."""
+    lobs = _S().get("lobs") or {}
+    if lob is None or lob not in lobs:
+        return None
+    d, a = lobs[lob]["demand"], lobs[lob].get("assumptions") or {}
+    if len(d) != len(weeks) or "CPM" not in d.columns or "Members" not in d.columns:
+        return None
+    members = pd.to_numeric(d["Members"], errors="coerce")
+    if "Members (actual)" in d.columns:
+        m_act = pd.to_numeric(d["Members (actual)"], errors="coerce")
+        members = m_act.where(m_act.notna(), members)
+    cpm = pd.to_numeric(d["CPM"], errors="coerce")
+    base = pd.Series(np.where(cpm > 0, members * cpm / WEEKS_PER_YEAR, 0.0), index=d.index)
+    seas = effective_seasonality(d, a).clip(lower=0)
+    weighted = float((base * seas).sum())
+    if weighted <= 0 < float(base.sum()):          # unusable curve: the plan used 1.0
+        seas = pd.Series(1.0, index=d.index)
+        weighted = float(base.sum())
+    k = float(base.sum()) / weighted if weighted > 0 else 1.0
+    return (seas * k).to_numpy(dtype=float)
+
+
 def plan_with_demand_benchmarks(plan: pd.DataFrame, lob: str | None) -> pd.DataFrame:
     """Append Actual Offered rows (+ variance vs the plan forecast) for weeks
     that overlap the loaded ACD data. Rows are omitted entirely when no weeks
@@ -3736,10 +3801,22 @@ def plan_with_demand_benchmarks(plan: pd.DataFrame, lob: str | None) -> pd.DataF
             planned = _planned_cpm(lob, weeks)
             if planned is not None:
                 df["CPM (plan)"] = np.round(planned, 2)
+            # The same measured CPM with the seasonal shape taken out (user
+            # 2026-12-10). CPM (actual) rises and falls with the season, so
+            # against the flat CPM (plan) a peak week always looks like a miss.
+            # Dividing by the factor the PLAN applied that week leaves the
+            # level: it equals CPM (plan) when actual contacts match the
+            # forecast, so a gap is a real difference in contact rate. A week
+            # the curve sets to 0 has no level to recover — blank.
+            fac = _seasonal_factor(lob, weeks)
+            if fac is not None:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    df[CPM_DESEAS_ROW] = np.round(
+                        np.where(fac > 0, cpm_act / fac, np.nan), 2)
 
     order = ["Week", "Model Forecast", "Forecast (final)",
              "Actual Offered", "Actual Variance",
-             "CPM (plan)", "CPM (actual)",
+             "CPM (plan)", "CPM (actual)", CPM_DESEAS_ROW,
              "Workload (hrs)", "Available Hrs/FTE", "Required FTE",
              "Workload Req FTE", "Erlang Req FTE",
              "Production HC (start)", "Production HC",
@@ -5815,6 +5892,7 @@ def changelog_view(lobs=None, areas=None, limit: int = CHANGELOG_MAX_VERSIONS) -
             "when": _when(newer.get("published_at", "")), "who": newer.get("author", ""),
             "why": newer.get("note", "") or "(no note)", "name": newer.get("name", ""),
             "changes": int(counts.get(v, 0)), **imp})
+    frame = frame.assign(Field=frame["Field"].map(display_label))
     shown = frame
     if lobs:
         shown = shown[shown["LOB"].isin(list(lobs))]
@@ -5848,6 +5926,7 @@ def version_compare(file_a: str, file_b: str) -> dict:
         return {"ok": False, "caption": "One of those snapshots could not be read.",
                 "frame": empty, "impact": None}
     d = pd.DataFrame(pair, columns=DIFF_COLS)
+    d["Field"] = d["Field"].map(display_label)
     return {"ok": True, "frame": d,
             "caption": (f"v{lo['version']} → v{hi['version']} · {len(d):,} field change(s)"
                         + ("" if len(d) else " — no field-level differences between those two.")),
@@ -6089,13 +6168,13 @@ def _edit_summary(kind: str, prev: pd.DataFrame, edited: pd.DataFrame, touched: 
             continue
         first = rows[0]
         if col in GRID_FILL_COLS.get(kind, ()):
-            bits.append(f"**{col}** updated from {week_words(weeks[first])} through "
+            bits.append(f"**{display_label(col)}** updated from {week_words(weeks[first])} through "
                         f"year-end · {n - first} week(s)"
                         + (f" ({len(rows)} values entered)" if len(rows) > 1 else ""))
         elif len(rows) == 1:
-            bits.append(f"**{col}** updated for the week of {week_words(weeks[first])}")
+            bits.append(f"**{display_label(col)}** updated for the week of {week_words(weeks[first])}")
         else:
-            bits.append(f"**{col}** updated in {len(rows)} week(s), "
+            bits.append(f"**{display_label(col)}** updated in {len(rows)} week(s), "
                         f"{week_words(weeks[first])} – {week_words(weeks[rows[-1]])}")
     return " · ".join(bits)
 
@@ -6633,7 +6712,7 @@ def measured_attrition_readout(lob_data: dict, line: str = "ft") -> dict:
     meas = measured_attrition_pct(lob_data, line=line)
     if meas is None:
         text = ("No actual attrition entered yet (roster grid → "
-                "*Attrition (actual)*)." if line == "ft" else "")
+                f"*{display_label('Attrition (actual)')}*)." if line == "ft" else "")
         return {"text": text, "value": None, "weeks": 0, "can_adopt": False, "key": key}
     pct, wks = meas
     enough = wks >= ATTR_MIN_WEEKS
@@ -7061,7 +7140,7 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
                 f"coverage **{cov:.0f}%**",
                 f"Avg required **{avg_req:.1f}** vs staffed "
                 f"**{float(p['Staffed FTE'].mean()):.1f}**",
-                f"Attrition **−{c_attr:.1f}** vs NH grads **+{grads:.1f}** "
+                f"{display_label('Attrition')} **−{c_attr:.1f}** vs NH grads **+{grads:.1f}** "
                 f"{'⚠️ pipeline behind' if grads < c_attr and avg_req > 0 else ''}"],
             # The lines above are the FORWARD outlook; this is measured past.
             "pva": pva_block(_plan_vs_actual(l, p))})

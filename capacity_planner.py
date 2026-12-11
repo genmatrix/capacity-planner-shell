@@ -86,6 +86,7 @@ from engine import (  # noqa: F401 — the planning engine, shared with the desk
     _serialize_plan_scalar, _member_variant_payload, _scenario_candidates,
     _scenario_frames, _budget_headline, CHANGELOG_MAX_VERSIONS,
     changelog_view, version_compare, IMPACT_CAPTION, ERLANG_ESTIMATE_NOTE,
+    display_label, DISPLAY_LABELS, CPM_DESEAS_ROW,
     BUDGET_GRAINS, BUDGET_METRICS, BUDGET_PAGE_CAPTION, budget_rollup,
     budget_lock_view, lock_budget, clear_budget_lock, budget_drift_view,
     budget_assumption_view, SCENARIO_MAX, SCENARIO_CAPTION, SCENARIO_NEED_TWO,
@@ -1600,7 +1601,7 @@ with st.sidebar:
                 float(a["starting_hc"] or 0.0), 1.0, disabled=RO,
                 key=f"as_hc_{view}",
                 help="Full-time production agents on the line at week 1, in "
-                     "PEOPLE. Attrition, transfers and graduating classes all "
+                     "PEOPLE. Productive exits, transfers and graduating classes all "
                      "walk THIS number.")
             a["starting_hc_pt"] = st.number_input(
                 "Starting HC — part-time", 0.0, 2000.0,
@@ -1608,7 +1609,7 @@ with st.sidebar:
                 key=f"as_hcpt_{view}",
                 help="Part-time production agents at week 1, in PEOPLE — a "
                      "typed count, not a percentage. Walks on its own line: the "
-                     "part-time attrition rate below, **PT Attrition (actual)** "
+                     "part-time attrition rate below, **PT Productive Exits (actual)** "
                      "and **PT Hires +/-** on the roster grid move it week by "
                      "week. Each head contributes part-time hours ÷ paid hours "
                      "of an FTE to Staffed. LOA and Mentors come out of the "
@@ -1621,7 +1622,7 @@ with st.sidebar:
                 disabled=RO, key=f"as_attr_{view}",
                 help="Planned tenured-agent attrition, applied as a smooth weekly drip "
                      "(rate ÷ 52 of current headcount). Weeks with a filled "
-                     "**Attrition (actual)** cell in the roster grid use that number "
+                     "**Productive Exits (actual)** cell in the roster grid use that number "
                      "instead. The readout below annualizes what you actually entered "
                      "— use it to check this assumption against reality.")
             _ro_at = measured_attrition_readout(st.session_state.lobs[view])
@@ -1646,7 +1647,7 @@ with st.sidebar:
                 disabled=RO, key=f"as_attrpt_{view}",
                 help="Applied to the part-time count only (rate ÷ 52 per week). "
                      "0 = the part-time line only moves when you record a "
-                     "departure in **PT Attrition (actual)** or an add in "
+                     "departure in **PT Productive Exits (actual)** or an add in "
                      "**PT Hires +/-** on the roster grid.")
             _ro_pt = measured_attrition_readout(st.session_state.lobs[view], line="pt")
             if _ro_pt["value"] is not None:
@@ -1899,11 +1900,11 @@ def render_attrition_trend(plan: pd.DataFrame, roster: pd.DataFrame, view: str):
                        "Cumulative departures from week 1, full-time and part-time "
                        "together. The dashed line is what the assumed rate takes each "
                        "week on the real headcount; the solid line is what you recorded "
-                       "PLUS transfers out of this line (negative Transfers +/-). Where "
+                       "PLUS transfers out of this line (negative Productive Transfers +/-). Where "
                        "they part is where the rate assumption is wrong."):
         if df is None:
             st.caption("No departures recorded yet — enter them week by week in the "
-                       "roster grid (*Attrition (actual)* / *PT Attrition (actual)*) "
+                       "roster grid (*Productive Exits (actual)* / *PT Productive Exits (actual)*) "
                        "and the trend appears here.")
             return
         st.caption(attrition_trend_caption(df))
@@ -1941,7 +1942,7 @@ def render_plan_grid(plan: pd.DataFrame, note: str):
 
     brand.data_table(grid, int_rows=_PLAN_COUNT_ROWS, precision=_PLAN_PRECISION,
                      shade_rows={"Net FTE"}, rule_before=_PLAN_RULES,
-                     row_help=_PLAN_ROW_FORMULAS)
+                     row_help=_PLAN_ROW_FORMULAS, row_label=display_label)
     st.caption(note)
 
     def shade_net(row):
@@ -1959,7 +1960,8 @@ def render_plan_grid(plan: pd.DataFrame, note: str):
     # than replaced — losing copy-to-clipboard would be a downgrade dressed as
     # a restyle, and the diagnostic checks read the plan through here.
     with st.expander("Open as a sortable grid — sort, resize, copy to Excel"):
-        st.dataframe(grid.style.apply(shade_net, axis=1).format("{:,.1f}", na_rep="—"),
+        st.dataframe(grid.rename(index=display_label)
+                     .style.apply(shade_net, axis=1).format("{:,.1f}", na_rep="—"),
                      width="stretch")
         # Shape, rounding and file name are the engine's (plan_export), so
         # the desktop app writes the identical file.
@@ -2181,12 +2183,13 @@ def render_executive_view():
 
     # ---- supply engine: is hiring keeping up with attrition? ----------
     with brand.section("supply", "Supply engine — attrition out vs. new-hire grads in"):
-        sup = ev["supply"].melt("Week", var_name="Flow", value_name="FTE")
+        sup = (ev["supply"].rename(columns=display_label)
+               .melt("Week", var_name="Flow", value_name="FTE"))
         sup_chart = alt.Chart(sup).mark_bar(opacity=.9, cornerRadius=2).encode(
             x=alt.X("Week:O", sort=None, axis=_month_axis()),
             y=alt.Y("FTE:Q", title="FTE / week"),
             color=alt.Color("Flow:N",
-                            scale=alt.Scale(domain=["NH Grads", "Attrition"],
+                            scale=alt.Scale(domain=["NH Grads", display_label("Attrition")],
                                             range=[brand.COVERED, brand.SHORT]),
                             legend=alt.Legend(title=None, orient="top")),
             tooltip=["Week", "Flow", alt.Tooltip("FTE:Q", format="+.2f")])
@@ -2261,8 +2264,8 @@ partial week (step 2) or an unmapped split — check the Real Data warnings.
 3. On the **return week**, set it back down. Done.
 4. Check the plan tab: **Net FTE** shows what the absence costs. If it turns
    a small line red, cover it by hand on the **roster grid**: put `+n` in
-   **Transfers +/-** on the short line for the weeks it needs the help, and
-   `−n` on the line the people come from. Transfers do not carry forward, so
+   **Productive Transfers +/-** on the short line for the weeks it needs the help, and
+   `−n` on the line the people come from. Productive Transfers do not carry forward, so
    enter only the weeks the cover actually runs — and the arriving agents
    ramp briefly on the new line, which the plan already prices in.
 """),
@@ -2294,7 +2297,7 @@ from Customer Support. The app prices this honestly:
 3. **Apply** books the move on both rosters: out at the start, back after the
    window. Arriving agents ramp briefly on the new line (that's priced in).
 4. For a **permanent** backfill, enter it by hand instead: +1 on the specialty
-   line's Transfers, −1 on MS, same week.
+   line's Productive Transfers, −1 on MS, same week.
 """),
     ("Planning hiring classes", """
 1. Open **Hiring Advisor**. The class plan section reads the current plan
@@ -2453,7 +2456,7 @@ CPM or weekly Members (actual).
    scary-looking ValueError — the app is fine; just re-check that cell).
 3. Step-change columns (CPM, AHT, LOA, Supervisors, Leads) carry the LAST
    pasted value forward through later weeks. **Seasonality, Mentors and
-   Transfers do not** — what you paste is exactly what you get.
+   Productive Transfers do not** — what you paste is exactly what you get.
 4. New-Hire **Class Start Week** must be the ISO Monday exactly
    (2026-01-05) — format Excel date cells as text before copying.
 """),
@@ -2467,7 +2470,7 @@ CPM or weekly Members (actual).
    auto-save your unsaved edits and offer them back next session.
 4. **Step-change columns carry forward** on edit: CPM, AHT, LOA, Supervisors,
    Leads — set once, holds until you change it. **Seasonality, Mentors and
-   Transfers don't** — a seasonal index is a different number every week, and
+   Productive Transfers don't** — a seasonal index is a different number every week, and
    the other two are bounded events entered for the weeks they cover.
 5. **Supervisors/Leads are informational** — they show span-of-control drift
    but never change Staffed or Net FTE.
@@ -2631,7 +2634,7 @@ def weekly_checklist(plans: dict | None = None):
         items.append(("ℹ️", "**Past weeks with no recorded attrition — treated as "
                             "0 leavers**: " + ", ".join(assumed)
                             + ". Confirm nobody left, or record the departures "
-                            "(roster grid → *Attrition (actual)*)"))
+                            "(roster grid → *Productive Exits (actual)*)"))
 
     # 3 — edit control / publishing state
     user = st.session_state.user
@@ -3468,16 +3471,17 @@ else:
                 "Roster adjustments (weekly): LOA headcount, **Mentors** — agents "
                 "Learning & Development is taking off the phones to coach new-hire "
                 "classes (enter the number they tell you; they stay in Production HC "
-                "but deliver no capacity, the same way LOA does) — net transfers in/out, "
-                "**Attrition (actual)** — people who actually left that week (blank = "
+                "but deliver no capacity, the same way LOA does) — **Productive Transfers +/-** "
+                "(net moves in/out), "
+                "**Productive Exits (actual)** — people who actually left that week (blank = "
                 "use the modelled rate; a filled cell **replaces** it, so past weeks "
                 "become truth and the walk self-corrects) — **PT Hires +/-** and "
-                "**PT Attrition (actual)** for the part-time line (it walks on its "
+                "**PT Productive Exits (actual)** for the part-time line (it walks on its "
                 "own: hires land the week you enter them, recorded departures "
                 "replace the part-time rate for that week) — and support staff. "
                 "**LOA, Supervisors and Leads/Project carry forward** "
                 "from the week you edit until you edit a later week (a sup added in Q3 "
-                "is entered once). **Mentors, Transfers and PT Hires do not carry "
+                "is entered once). **Mentors, Productive Transfers and PT Hires do not carry "
                 "forward** — they are bounded events, so you enter the weeks they actually cover "
                 "and nothing runs on past them. Support staff are informational — the "
                 "plan computes their ratio rows against walking agent headcount; they "
@@ -3485,7 +3489,11 @@ else:
             prev_roster = lob["roster"]
             edited_roster = stable_editor(
                 prev_roster, state_key=f"roster_{view}", width="stretch", num_rows="fixed",
-                disabled=True if RO else ["Week"], hide_index=True)
+                disabled=True if RO else ["Week"], hide_index=True,
+                # Display names only: the frame keeps its stored column names.
+                column_config={k: st.column_config.NumberColumn(v)
+                               for k, v in DISPLAY_LABELS.items()
+                               if k in prev_roster.columns})
             # Mentors deliberately does NOT fill (user 2026-08-02). It shipped
             # LOA-shaped a day earlier on the reasoning that a mentoring stint
             # is a step change you edit back down — using it says otherwise: a
@@ -3587,8 +3595,11 @@ else:
                 "rows (+ variance vs plan) appear when the loaded ACD weeks overlap the "
                 "plan horizon. **CPM (actual)** is derived, never entered: actual contacts "
                 "× 52 ÷ that week's membership (the actual figure where you have entered "
-                "one, the forecast spread otherwise) — compare it against **CPM (plan)** "
-                "directly above. It only reads true against **full-week** exports: a week "
+                "one, the forecast spread otherwise). It rises and falls with the season, "
+                f"so **{CPM_DESEAS_ROW}** beneath it divides the plan's seasonal factor "
+                "back out — that is the row to compare against **CPM (plan)**: the two "
+                "are equal when actual contacts match the forecast. Both only read true "
+                "against **full-week** exports: a week "
                 "holding a single day of contacts divides a day's calls into a year, so it "
                 "lands near a sixth of the real figure.")
 

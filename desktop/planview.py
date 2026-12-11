@@ -89,7 +89,7 @@ class PlanTableModel(QAbstractTableModel):
                 return f"Week of {self._weeks[section]}"
         else:
             if role == Qt.DisplayRole:
-                return self._rows[section]
+                return engine.display_label(self._rows[section])
             if role == Qt.ToolTipRole:
                 return engine._PLAN_ROW_FORMULAS.get(self._rows[section])
         return None

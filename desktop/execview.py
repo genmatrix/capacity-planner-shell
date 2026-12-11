@@ -397,8 +397,9 @@ class SupplyBars(_Bars):
     def set_data(self, supply: pd.DataFrame) -> None:
         self._start(supply["Week"].tolist())
         self._add("NH Grads", supply["NH Grads"].to_numpy(dtype=float), P.COVERED)
-        self._add("Attrition", supply["Attrition"].to_numpy(dtype=float), P.SHORT)
-        self.legend.set_items([("NH Grads", P.COVERED, "area"), ("Attrition", P.SHORT, "area")])
+        exits = engine.display_label("Attrition")
+        self._add(exits, supply["Attrition"].to_numpy(dtype=float), P.SHORT)
+        self.legend.set_items([("NH Grads", P.COVERED, "area"), (exits, P.SHORT, "area")])
         self.plot.enableAutoRange()
 
 

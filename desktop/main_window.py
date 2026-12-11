@@ -228,7 +228,7 @@ class MainWindow(QMainWindow):
         self.views = {k: GridView(m) for k, m in self.grids.items()}
         inputs = QSplitter(Qt.Vertical)
         for kind, title in (("demand", "Demand — weekly drivers"),
-                            ("roster", "Roster — LOA, mentors, transfers, attrition, support")):
+                            ("roster", "Roster — LOA, mentors, productive transfers and exits, support")):
             box = QWidget()
             lay = QVBoxLayout(box)
             lay.setContentsMargins(0, 4, 0, 0)
@@ -993,7 +993,8 @@ class MainWindow(QMainWindow):
             ("Org-wide month by month, each line counted through its own last "
              "recorded week." if lob is None and has_m else
              "No departures recorded yet — enter them week by week in the roster grid "
-             "(*Attrition (actual)* / *PT Attrition (actual)*) and the trend appears here.")))
+             "(*Productive Exits (actual)* / *PT Productive Exits (actual)*) and the trend "
+             "appears here.")))
         can = s.editable()
         if lob is None:
             self.cpm_note.setText("")

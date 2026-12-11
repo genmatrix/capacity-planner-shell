@@ -180,7 +180,7 @@ class GridModel(QAbstractTableModel):
         field_axis = (orientation == Qt.Vertical) if self.across else (orientation == Qt.Horizontal)
         if field_axis:
             if role == Qt.DisplayRole:
-                return self.fields()[section]
+                return engine.display_label(self.fields()[section])
             return None
         if self.kind == "nh":
             if role == Qt.DisplayRole:

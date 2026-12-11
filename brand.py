@@ -549,7 +549,8 @@ def _blank(v) -> bool:
 
 
 def data_table(grid, *, int_rows=(), precision=None, shade_rows=(), tone_rows=(),
-               rule_before=(), na_rep: str = "—", row_help=None):
+               rule_before=(), na_rep: str = "—", row_help=None,
+               row_label=None):
     """Render a metrics-down / periods-across frame as the compact house table.
 
     `grid` is a DataFrame whose INDEX is the row labels and whose columns are
@@ -599,8 +600,11 @@ def data_table(grid, *, int_rows=(), precision=None, shade_rows=(), tone_rows=()
                 cls = ' class="tone-neg"' if num < 0 else ' class="tone-pos"'
             cells.append(f"<td{cls}>{txt}</td>")
         tip = (row_help or {}).get(name)
-        label = (f'<td class="hashelp" title="{_esc(tip)}">{_esc(name)}</td>'
-                 if tip else f"<td>{_esc(name)}</td>")
+        # `row_label`: what the row is CALLED (every other argument is keyed
+        # by the frame's own row name, which stays the stored one).
+        shown = row_label(name) if row_label else name
+        label = (f'<td class="hashelp" title="{_esc(tip)}">{_esc(shown)}</td>'
+                 if tip else f"<td>{_esc(shown)}</td>")
         rows.append(f"<tr{tr}>{label}{''.join(cells)}</tr>")
     st.markdown(
         f'<div class="cc-tablewrap"><table class="cc-table">'
