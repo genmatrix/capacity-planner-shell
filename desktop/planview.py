@@ -37,11 +37,15 @@ class PlanTableModel(QAbstractTableModel):
         self._rows: list[str] = []
         self._weeks: list[str] = []
         self._grid = pd.DataFrame()
+        self._notes: dict[str, str] = {}
         if plan is not None:
             self.set_plan(plan)
 
-    def set_plan(self, plan: pd.DataFrame) -> None:
+    def set_plan(self, plan: pd.DataFrame, notes: dict | None = None) -> None:
+        """`notes` = {week: text}: those weeks' heads carry a dot and show
+        the note on hover."""
         self.beginResetModel()
+        self._notes = {str(w)[:10]: t for w, t in (notes or {}).items()}
         grid = plan.set_index("Week").T
         self._weeks = [str(w) for w in grid.columns]
         self._rows = [str(r) for r in grid.index]
@@ -83,10 +87,11 @@ class PlanTableModel(QAbstractTableModel):
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if orientation == Qt.Horizontal:
-            if role == Qt.DisplayRole:
-                return self._weeks[section][5:]          # mm-dd, as the web table
+            note = self._notes.get(self._weeks[section][:10])
+            if role == Qt.DisplayRole:                   # mm-dd, as the web table
+                return self._weeks[section][5:] + (" •" if note else "")
             if role == Qt.ToolTipRole:
-                return f"Week of {self._weeks[section]}"
+                return f"Week of {self._weeks[section]}" + (f"\n{note}" if note else "")
         else:
             if role == Qt.DisplayRole:
                 return engine.display_label(self._rows[section])

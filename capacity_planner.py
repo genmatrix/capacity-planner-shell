@@ -32,6 +32,7 @@ from engine import (  # noqa: F401 — the planning engine, shared with the desk
 )
 from engine import (  # noqa: F401 — the planning engine, shared with the desktop app
     _cache, _busy, DEMAND_FILL_COLS, ROSTER_FILL_COLS, abs_step,
+    week_notes_view, set_week_notes, WEEK_NOTE_MAX,
     replace_plan, take_control_clash, take_control, release_control,
     executive_view, pva_block, EV_ALL, HEAT_INK_SWITCH,
     measured_cpm_readout, adopt_measured_cpm, measured_attrition_readout,
@@ -1936,14 +1937,22 @@ def render_attrition_trend(plan: pd.DataFrame, roster: pd.DataFrame, view: str):
             _render_month_table(_mm, _safe_name(view))
 
 
-def render_plan_grid(plan: pd.DataFrame, note: str):
+def render_plan_grid(plan: pd.DataFrame, note: str, lob: str | None = None):
     grid = plan.set_index("Week").T
+    # Week notes: a dot on the week's column head, the text on hover, and the
+    # list under the table. `lob` None = every line's notes (consolidated).
+    notes = week_notes_view(st.session_state.lobs, lob, plan["Week"].tolist())
     grid.columns = [c[5:] for c in grid.columns]
 
     brand.data_table(grid, int_rows=_PLAN_COUNT_ROWS, precision=_PLAN_PRECISION,
                      shade_rows={"Net FTE"}, rule_before=_PLAN_RULES,
-                     row_help=_PLAN_ROW_FORMULAS, row_label=display_label)
+                     row_help=_PLAN_ROW_FORMULAS, row_label=display_label,
+                     col_help={w[5:]: t for w, t in notes["by_week"].items()})
     st.caption(note)
+    if notes["count"]:
+        st.markdown("**Week notes** (• in the table)  \n" + "  \n".join(notes["lines"]))
+    if lob:
+        _week_notes_editor(lob, notes)
 
     def shade_net(row):
         if row.name != "Net FTE":
@@ -1974,6 +1983,29 @@ def render_plan_grid(plan: pd.DataFrame, note: str):
                  "required, the headcount walk, staffed and net. Rounded to 3 "
                  "decimals rather than the 1 shown above, so a comparison is "
                  "not chasing display rounding.")
+
+
+def _week_notes_editor(lob: str, notes: dict) -> None:
+    """Type a note beside any week. The grid's frame is rebuilt from the
+    stored notes each run; `stable_editor` keeps the widget steady and takes
+    a change made elsewhere (undo of a load, another plan) as a new base."""
+    # A FIXED label: a count in it changed the expander's identity on every
+    # added note, and it closed under the planner mid-entry (seen live).
+    with st.expander("Week notes — add or edit"):
+        st.caption("A note belongs to one week of this line and is saved with the "
+                   "plan: it publishes with it and shows in the Change log. Clear "
+                   f"a cell to remove a note. Up to {WEEK_NOTE_MAX} characters.")
+        edited = stable_editor(
+            notes["frame"], state_key=f"weeknotes_{lob}", width="stretch",
+            num_rows="fixed", hide_index=True,
+            disabled=True if RO else ["Week"],
+            column_config={"Note": st.column_config.TextColumn(
+                "Note", max_chars=WEEK_NOTE_MAX, width="large")})
+        if RO:
+            return
+        typed = dict(zip(edited["Week"].astype(str), edited["Note"]))
+        if set_week_notes(st.session_state.lobs[lob], typed):
+            st.rerun()      # the table above was drawn before this grid
 
 
 def plan_chart_with_benchmarks(plan: pd.DataFrame, lob: str | None):
@@ -3603,7 +3635,7 @@ else:
                 "are equal when actual contacts match the forecast. Both only read true "
                 "against **full-week** exports: a week "
                 "holding a single day of contacts divides a day's calls into a year, so it "
-                "lands near a sixth of the real figure.")
+                "lands near a sixth of the real figure.", lob=view)
 
         render_attrition_trend(plan, lob["roster"], view)
 

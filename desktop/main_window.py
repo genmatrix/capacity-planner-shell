@@ -16,8 +16,10 @@ import os
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
-                               QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+                               QDoubleSpinBox, QFileDialog, QFrame,
+                               QHBoxLayout, QHeaderView, QLabel,
+                               QTableWidget, QTableWidgetItem,
                                QMainWindow, QMessageBox, QPushButton, QSplitter,
                                QTableView, QTabWidget, QVBoxLayout, QWidget)
 
@@ -73,6 +75,57 @@ def _tile(label: str) -> tuple[QFrame, QLabel]:
     lay.addWidget(cap)
     lay.addWidget(val)
     return box, val
+
+
+class WeekNotesDialog(QDialog):
+    """Every week of one line with its note beside it. Nothing is stored
+    until Save; `changes()` is what was typed, for the session to apply."""
+
+    def __init__(self, lob: str, frame, editable: bool, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Week notes — {lob}")
+        self.resize(560, 620)
+        self._before = dict(zip(frame["Week"].astype(str), frame["Note"].astype(str)))
+        lay = QVBoxLayout(self)
+        hint = QLabel(
+            "A note belongs to one week of this line and is saved with the plan. "
+            "Clear a cell to remove a note."
+            + ("" if editable else "  Viewing only: take edit control or open a "
+                                    "private copy to change notes."),
+            objectName="caption")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        self.table = QTableWidget(len(frame), 2, self)
+        self.table.setHorizontalHeaderLabels(["Week", "Note"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        for r, (week, text) in enumerate(self._before.items()):
+            wk = QTableWidgetItem(f"{engine.week_words(week)}  ({week})")
+            wk.setData(Qt.UserRole, week)
+            wk.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            note = QTableWidgetItem(text)
+            if not editable:
+                note.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            self.table.setItem(r, 0, wk)
+            self.table.setItem(r, 1, note)
+        lay.addWidget(self.table, 1)
+        box = QDialogButtonBox(
+            (QDialogButtonBox.Save | QDialogButtonBox.Cancel) if editable
+            else QDialogButtonBox.Close)
+        box.accepted.connect(self.accept)
+        box.rejected.connect(self.reject)
+        lay.addWidget(box)
+
+    def changes(self) -> dict:
+        """{week: text} for the rows whose note differs from what was opened."""
+        out = {}
+        for r in range(self.table.rowCount()):
+            week = self.table.item(r, 0).data(Qt.UserRole)
+            text = self.table.item(r, 1).text()
+            if text.strip() != self._before.get(week, "").strip():
+                out[week] = text
+        return out
 
 
 class MainWindow(QMainWindow):
@@ -333,11 +386,21 @@ class MainWindow(QMainWindow):
         tl = QVBoxLayout(table_box)
         tl.setContentsMargins(0, 0, 0, 0)
         tl.setSpacing(4)
+        self.notes_btn = QPushButton("Week notes…")
+        self.notes_btn.setToolTip(
+            "Pin a note to any week of this line. Notes are saved with the plan, "
+            "publish with it and show in the Change log.")
+        self.notes_btn.clicked.connect(lambda: self.open_week_notes())
+        self.notes_label = QLabel("", objectName="caption")
+        self.notes_label.setWordWrap(True)
+        self.notes_label.setTextFormat(Qt.RichText)
         trow = QHBoxLayout()
         trow.addStretch(1)
+        trow.addWidget(self.notes_btn)
         trow.addWidget(self.export_plan_btn)
         tl.addLayout(trow)
         tl.addWidget(self.table, 1)
+        tl.addWidget(self.notes_label)
         plan_tab = QSplitter(Qt.Vertical)
         plan_tab.addWidget(chart_box)
         plan_tab.addWidget(table_box)
@@ -954,6 +1017,28 @@ class MainWindow(QMainWindow):
         self.say(f"Exported {len(frame)} weeks to {path}")
         return path
 
+    def week_notes_dialog(self) -> "WeekNotesDialog | None":
+        lob = self.edit_lob()
+        if lob is None:
+            return None
+        return WeekNotesDialog(lob, self.session.week_notes_view(lob)["frame"],
+                               self.session.editable(), self)
+
+    def apply_week_notes(self, changes: dict) -> bool:
+        lob = self.edit_lob()
+        if lob is None or not changes:
+            return False
+        done = self.session.set_week_notes(lob, changes)
+        if done:
+            self.refresh_all()
+            self.note.setText("Week notes updated · Undo reverses it.")
+        return done
+
+    def open_week_notes(self) -> None:
+        dlg = self.week_notes_dialog()
+        if dlg is not None and dlg.exec() == QDialog.Accepted:
+            self.apply_week_notes(dlg.changes())
+
     def export_plan(self, path: str | None = None) -> str | None:
         return self._export(self.session.plan_export(self.current_lob()), path)
 
@@ -1036,7 +1121,13 @@ class MainWindow(QMainWindow):
 
     def refresh_view(self) -> None:
         lob = self.current_lob()
-        self.model.set_plan(self.session.plan_frame(lob))
+        notes = self.session.week_notes_view(lob)
+        self.model.set_plan(self.session.plan_frame(lob), notes["by_week"])
+        self.notes_label.setText(rich(
+            "**Week notes** (• in the table) · " + " · ".join(notes["lines"]))
+            if notes["count"] else "")
+        self.notes_label.setVisible(bool(notes["count"]))
+        self.notes_btn.setEnabled(self.edit_lob() is not None)
         self.refresh_capacity_view()
         h = self.session.headline(lob)
         self.tiles["avg_required"].setText(f"{h['avg_required']:.1f}")

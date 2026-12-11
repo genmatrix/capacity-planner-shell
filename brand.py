@@ -550,7 +550,7 @@ def _blank(v) -> bool:
 
 def data_table(grid, *, int_rows=(), precision=None, shade_rows=(), tone_rows=(),
                rule_before=(), na_rep: str = "—", row_help=None,
-               row_label=None):
+               row_label=None, col_help=None):
     """Render a metrics-down / periods-across frame as the compact house table.
 
     `grid` is a DataFrame whose INDEX is the row labels and whose columns are
@@ -575,7 +575,12 @@ def data_table(grid, *, int_rows=(), precision=None, shade_rows=(), tone_rows=()
     affordances (sort, resize, copy) are kept alongside it rather than
     replaced — see render_plan_grid.
     """
-    head = "".join(f"<th>{_esc(c)}</th>" for c in grid.columns)
+    # `col_help`: {column label: text} — that column's head gets a dot and
+    # shows the text on hover (a note pinned to the week).
+    head = "".join(
+        (f'<th class="hashelp" title="{_esc(col_help[c])}">{_esc(c)} •</th>'
+         if col_help and c in col_help else f"<th>{_esc(c)}</th>")
+        for c in grid.columns)
     rows = []
     for name, row in grid.iterrows():
         tr = ' class="rule"' if name in rule_before else ""

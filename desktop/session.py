@@ -566,6 +566,24 @@ class Session:
         self._did(before, field["label"])
         return True
 
+    def week_notes_view(self, lob: str | None) -> dict:
+        """The notes pinned to weeks: one line's, or every line's on the
+        consolidated view (the engine's shape)."""
+        name = None if lob is None or lob == CONSOLIDATED else lob
+        weeks = next(iter(self.plans.values()))["Week"].tolist() if self.plans else []
+        return engine.week_notes_view(self.state.lobs, name, weeks)
+
+    def set_week_notes(self, lob: str, changes: dict) -> bool:
+        """Set or clear week notes ({week: text}; blank removes). One undo
+        step. False when nothing changed or the session may not edit."""
+        if not self.editable() or lob not in self.state.lobs:
+            return False
+        before = self._snapshot(lob)
+        if not engine.set_week_notes(self.state.lobs[lob], changes):
+            return False
+        self._did(before, "week notes")
+        return True
+
     def can_undo(self) -> bool:
         return bool(self._undo) and self.editable()
 

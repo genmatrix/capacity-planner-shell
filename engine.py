@@ -274,6 +274,84 @@ def week_words(iso_week) -> str:
     return f"{d:%b} {d.day}"
 
 
+# ---- week notes --------------------------------------------------------------
+# A planner's note pinned to one week of one line ("outage", "class moved to
+# March"). Stored in the line's assumptions as {week: text}, so it travels in
+# drafts and published versions and the change log shows it. Nothing in the
+# plan's arithmetic reads it. The dict is always REPLACED, never edited in
+# place: baselines and undo steps hold copies of the assumptions.
+WEEK_NOTES_KEY = "week_notes"
+WEEK_NOTE_MAX = 300
+
+
+def _clean_note(text) -> str:
+    if text is None or (isinstance(text, float) and np.isnan(text)):
+        return ""
+    return " ".join(str(text).split())[:WEEK_NOTE_MAX]
+
+
+def week_notes(lob_d: dict, weeks=None) -> dict:
+    """{week: note} for one line, in week order. With `weeks`, only the notes
+    on those weeks (a note whose week left the plan is kept but not shown)."""
+    raw = (lob_d.get("assumptions") or {}).get(WEEK_NOTES_KEY)
+    if not isinstance(raw, dict):
+        return {}
+    notes = {str(w)[:10]: _clean_note(t) for w, t in raw.items()}
+    notes = {w: t for w, t in notes.items() if t}
+    if weeks is not None:
+        return {str(w)[:10]: notes[str(w)[:10]] for w in weeks if str(w)[:10] in notes}
+    return dict(sorted(notes.items()))
+
+
+def set_week_notes(lob_d: dict, changes: dict) -> bool:
+    """Set or clear notes: {week: text}; blank text removes the note. True
+    when something changed."""
+    a = lob_d["assumptions"]
+    before = week_notes(lob_d)
+    after = dict(before)
+    for w, t in (changes or {}).items():
+        w, t = str(w)[:10], _clean_note(t)
+        if t:
+            after[w] = t
+        else:
+            after.pop(w, None)
+    if after == before:
+        return False
+    if after:
+        a[WEEK_NOTES_KEY] = dict(sorted(after.items()))
+    else:
+        a.pop(WEEK_NOTES_KEY, None)      # no notes = the key absent, as before
+    return True
+
+
+def week_notes_view(lobs: dict, lob, weeks) -> dict:
+    """The notes to show beside a plan: one line's, or every line's (each
+    prefixed with its name) when `lob` is None. `by_week` = {week: text} for
+    the table's week headers; `lines` = Markdown, one per note, in week order;
+    `frame` = Week / Note for every plan week (the editing grid)."""
+    names = [lob] if lob else list(lobs)
+    weeks = [str(w)[:10] for w in weeks]
+    rows = []
+    for name in names:
+        if name not in lobs:
+            continue
+        for w, t in week_notes(lobs[name], weeks).items():
+            rows.append((w, name, t))
+    rows.sort(key=lambda r: (weeks.index(r[0]), names.index(r[1])))
+    by_week: dict = {}
+    for w, name, t in rows:
+        by_week.setdefault(w, []).append(t if lob else f"{name}: {t}")
+    own = week_notes(lobs[lob], weeks) if lob and lob in lobs else {}
+    return {
+        "by_week": {w: "\n".join(v) for w, v in by_week.items()},
+        "lines": [f"**{week_words(w)}** — " + (t if lob else f"{name}: {t}")
+                  for w, name, t in rows],
+        "count": len(rows),
+        "frame": pd.DataFrame({"Week": weeks,
+                               "Note": [own.get(w, "") for w in weeks]}),
+    }
+
+
 def build_id() -> str:
     """Seven hex characters identifying the code this process runs."""
     if not _BUILD_ID:
@@ -495,6 +573,9 @@ def _migrate_week_anchor(p: dict) -> dict:
             kept = [_shift_class_row(r, old0, new0) for r in a["carried_classes"]
                     if isinstance(r, dict)]
             a["carried_classes"] = _stored_rows([r for r in kept if r is not None])
+        if isinstance(a.get(WEEK_NOTES_KEY), dict):
+            a[WEEK_NOTES_KEY] = {w: t for w, t in a[WEEK_NOTES_KEY].items()
+                                 if str(w)[:10] != old0}
         raw = p["lobs"][name]
         dem = _shift_grid_one_week(dem)
         # Members is DERIVED: the app re-spreads start → year-end across the
@@ -769,6 +850,14 @@ def _diff_assumptions(lob: str, o: dict, n: dict) -> list[dict]:
     out = []
     for k in sorted(set(o) | set(n)):
         a, b = o.get(k), n.get(k)
+        if k == WEEK_NOTES_KEY:
+            was = week_notes({"assumptions": o})
+            now = week_notes({"assumptions": n})
+            for w in sorted(set(was) | set(now)):
+                if was.get(w, "") != now.get(w, ""):
+                    out.append({"LOB": lob, "Area": "Notes", "Field": "Week note",
+                                "Week": w, "Was": was.get(w, ""), "Now": now.get(w, "")})
+            continue
         if _cells_equal(a, b):
             continue
         out.append({"LOB": lob, "Area": "Assumptions",
@@ -2805,6 +2894,7 @@ def roll_over_plan(cpm_seed: dict | None = None) -> None:
         nh_rows = straddling_class_rows(nh, dem["Week"].tolist(), new_weeks[0])
         a = dict(d["assumptions"])
         a[SEAS_SOURCE_KEY] = "manual"         # the generated curve was cleared
+        a.pop(WEEK_NOTES_KEY, None)           # last year's week notes stay there
         # The rows carried in, remembered so a later sync can tell an
         # untouched carried class (replace) from one the planner edited (keep).
         a["carried_classes"] = _stored_rows(nh_rows)
