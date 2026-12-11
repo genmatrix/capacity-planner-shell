@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
 
 import engine
 import palette
-from . import startup, theme
+from . import startup, theme, wheelguard
 from .assumptions import AssumptionsPanel
 from .budgetpage import BudgetPage, FmtModel
 from .changelogpage import ChangeLogPage
@@ -140,6 +140,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{ident['word']} Capacity Planner — desktop")
         self.resize(1320, 820)
         theme.apply()
+        wheelguard.install()     # scrolling never edits an input
 
         root = QWidget(objectName="root")
         self.setCentralWidget(root)
