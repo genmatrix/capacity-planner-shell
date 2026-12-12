@@ -2175,7 +2175,9 @@ def render_executive_view():
             # capped — not on the FTE the label prints.
             _dark = (f"datum['Short %'] <= {HEAT_INK_SWITCH[0] * HEAT_CAP_PCT} || "
                      f"datum['Short %'] >= {HEAT_INK_SWITCH[1] * HEAT_CAP_PCT}")
-            heat = heat + alt.Chart().mark_text(
+            heat = heat + alt.Chart().transform_filter(
+                "isValid(datum['Net FTE'])"         # no AHT: blank, not "NaN"
+            ).mark_text(
                 fontSize=9, fontWeight=500).encode(
                 x=alt.X("Week:O", sort=None, axis=_month_axis()),
                 y=alt.Y("LOB:N", sort=lobs, title=None),

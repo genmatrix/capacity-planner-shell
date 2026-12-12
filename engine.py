@@ -388,6 +388,16 @@ def build_status() -> dict:
     except Exception:                       # noqa: BLE001
         return out
     pb, pr, ver = act.get("build"), act.get("model_rev"), act.get("version")
+    dmg = _S().get("_damaged_active")
+    if dmg and dmg[0] == ver:
+        out["damaged"] = True
+        out["plan"] = f"v{ver} is damaged and was not loaded."
+        out["warning"] = (
+            f"⚠️ **The published {plan_year()} plan (v{ver}) is damaged and could "
+            f"not be loaded** — {dmg[1]}. What this window shows is NOT the "
+            "published plan. To repair it, restore an earlier version from the "
+            "version history, or take control and publish a corrected plan.")
+        return out
     if not pb:
         if ver is not None:
             out["plan"] = f"v{ver} was published before builds were recorded."
@@ -1013,9 +1023,13 @@ def _apply_payload(p: dict):
     """Load a snapshot payload into session as the working plan."""
     # Not safe by default: a resumed draft or a fresh rollover lives only in
     # the draft file. Callers loading a stored version call _mark_safe().
+    # Parse FIRST: if a table inside the payload is damaged this raises before
+    # anything in the session has been replaced (it used to raise halfway,
+    # leaving the new horizon over the old frames).
+    _migrate_week_anchor(p)           # before members_actual is read below
+    _parsed = _payload_lobs(p)
     _S()["_safe_payload"] = None
     _S()["_capture_safe"] = False
-    _migrate_week_anchor(p)           # before members_actual is read below
     _S().n_weeks = p["n_weeks"]
     _S().plan_year = int(p.get("plan_year", DEFAULT_PLAN_YEAR))
     _ma = p.get("members_actual")
@@ -1024,7 +1038,7 @@ def _apply_payload(p: dict):
         if _ma else None)
     _S().members_start = p.get("members_start")
     _S().members_end = p.get("members_end")
-    _S().lobs = _payload_lobs(p)
+    _S().lobs = _parsed
     if _S()["members_actual"] is None:
         # Heal: a payload without the series but whose grids still carry it.
         # Without this the org-wide mirror would overwrite those grids with
@@ -4465,8 +4479,16 @@ def _scenario_frames(payload) -> tuple[dict, dict]:
     Accepts either a full payload or a listing entry — `_scenario_candidates`
     holds METADATA now, so the plan is fetched here, for the two-to-four
     scenarios actually picked, rather than for every version on every rerun."""
-    if payload is not None and "lobs" not in payload and payload.get("_file"):
-        payload = collab.load_snapshot(_scen(), payload["_file"]) or payload
+    _from = payload.get("_file") if payload is not None else None
+    if payload is not None and "lobs" not in payload and _from:
+        payload = collab.load_snapshot(_scen(), _from) or payload
+    if payload is not None and "lobs" in payload:
+        # A stored file's verdict is remembered, so a compare page does not
+        # re-validate its picks on every rerun.
+        why = (_judge_content(_file_key(_scen(), _from), payload) if _from
+               else payload_damage(payload, strict=False))
+        if why:
+            raise _SnapshotUnreadable(why)
     if payload is None or "lobs" not in payload:
         return _S().lobs, {
             "plan_year": plan_year(),
@@ -4801,11 +4823,21 @@ def scenario_compare(picks, base: str, grain: str, metric: str) -> dict:
     out = {"ok": False, "skipped": "", "base": base}
     if len(picks) < 2:
         return out
-    base_lobs, base_meta = _scenario_frames(cands[base])
+    damaged = []
+    try:
+        base_lobs, base_meta = _scenario_frames(cands[base])
+    except _SnapshotUnreadable as e:
+        out["skipped"] = (f"The base scenario ({base}) is damaged and cannot be "
+                          f"compared: {e}. Pick another base.")
+        return out
     results, skipped = {}, []
     for lbl in picks:
-        lobs, meta = ((base_lobs, base_meta) if lbl == base
-                      else _scenario_frames(cands[lbl]))
+        try:
+            lobs, meta = ((base_lobs, base_meta) if lbl == base
+                          else _scenario_frames(cands[lbl]))
+        except _SnapshotUnreadable as e:
+            damaged.append(f"{lbl} ({e})")
+            continue
         if (meta["plan_year"], meta["n_weeks"]) != (base_meta["plan_year"],
                                                     base_meta["n_weeks"]):
             skipped.append(f"{lbl} ({meta['plan_year']}, {meta['n_weeks']} wks)")
@@ -4815,6 +4847,10 @@ def scenario_compare(picks, base: str, grain: str, metric: str) -> dict:
     if skipped:
         out["skipped"] = ("Skipped — different plan year or horizon than the base, so "
                           "periods wouldn't align: " + "; ".join(skipped))
+    if damaged:
+        out["skipped"] = ((out["skipped"] + " · " if out["skipped"] else "")
+                          + "Skipped — damaged, cannot be read as a plan: "
+                          + "; ".join(damaged))
     if len(results) < 2:
         return out
     base_long, base_order, _ = results[base]
@@ -4889,8 +4925,15 @@ class _SnapshotUnreadable(Exception):
 
 @_cache("data", max_entries=64)
 def _cached_snapshot_ok(scen_dir: str, fname: str):
+    key = _file_key(scen_dir, fname)
+    if key in _DAMAGED_FILES:
+        raise _SnapshotUnreadable(fname)            # settled; no share read
     snap = collab.load_snapshot(scen_dir, fname)
     if snap is None:
+        raise _SnapshotUnreadable(fname)            # not read: no verdict
+    # Valid outer JSON is not a valid plan: a damaged table inside used to
+    # crash whichever page read it next (Change log, compare, startup).
+    if isinstance(snap, dict) and "lobs" in snap and _judge_content(key, snap):
         raise _SnapshotUnreadable(fname)
     return snap
 
@@ -5039,8 +5082,16 @@ def _load_active_into_session():
     strand the year — but the rail warns loudly (see _payload_year_mismatch;
     publish now refuses to mint one, so the repair is re-roll + republish)."""
     _S()["_mislabeled_active"] = None
+    _S()["_damaged_active"] = None
     act = collab.read_active(_scen(), _plan_year())
     snap = _cached_snapshot(str(_scen()), act["file"]) if act else None
+    if act and not snap:
+        # Published, and not loadable. If that is settled (the content is
+        # damaged, not a share fault) say so for as long as it stays live:
+        # whatever the window shows instead is NOT the published plan.
+        why = snapshot_damage(_scen(), str(act.get("file", "")))
+        if why:
+            _S()["_damaged_active"] = (act.get("version"), why)
     if snap:
         _apply_payload(snap)
         _set_safe(snap)
@@ -5112,6 +5163,8 @@ def _prior_year_end_cached(scen_dir: str, fname: str, prior_year: int) -> dict:
     """What a published plan ENDS with, per LOB. Keyed on the version file,
     which is immutable, so this costs one computation per version ever."""
     snap = _cached_snapshot(scen_dir, fname)
+    if snap is None:                  # unreadable or damaged: not cached
+        raise _SnapshotUnreadable(fname)
     lobs = _payload_lobs(snap)        # also moves snap's members_actual
     n = int(snap.get("n_weeks", 52) or 52)
     new_week0 = week_starts(n, int(prior_year) + 1)[0].isoformat()
@@ -5148,7 +5201,10 @@ def prior_year_end_state(year: int) -> dict | None:
     act = collab.read_active(_scen(), py)
     if not act:
         return None
-    st_ = dict(_prior_year_end_cached(str(_scen()), act["file"], py))
+    try:
+        st_ = dict(_prior_year_end_cached(str(_scen()), act["file"], py))
+    except _SnapshotUnreadable:
+        return None                   # nothing usable to sync from
     st_["year"] = py
     st_["version"] = int(act["version"])
     st_["name"] = act.get("name", "")
@@ -6116,7 +6172,8 @@ def _switch_year_plan(year: int) -> None:
         # outright, the bug `_select_draft` exists to close.
         _sel = _select_draft(None, drop_published=False)
         d = _sel[1] if _sel else None
-        if d and int(d.get("payload", {}).get("plan_year", 0)) == int(year):
+        if (d and int(d.get("payload", {}).get("plan_year", 0)) == int(year)
+                and payload_damage(d["payload"], strict=False) is None):
             _apply_payload(d["payload"])
             _S().loaded_version = d.get("base_version")
             _S().pop("_draft_blob", None)   # re-arm the autosave
@@ -6295,6 +6352,166 @@ def rejection_notice(rejected: list, weeks=None, limit: int = 6) -> str:
             + ". Everything else you typed or pasted was kept.")
 
 
+# --------------------------------------------------------------- candidates
+# A file's OUTER JSON can be valid while a table inside it is not (independent
+# verification 2026-12-11: restoring such a version published it, moved the
+# team's pointer to it, and only then failed to load it). Anything about to be
+# published, restored or loaded over the working plan is read HERE first, on a
+# detached copy.
+_FRAME_WORDS = {"demand": "weekly inputs", "roster": "roster", "nh": "new-hire classes"}
+_REQUIRED_COLS = {"demand": ("Week", "Members", "CPM", "AHT (sec)"), "roster": ("Week",)}
+
+
+def payload_damage(payload, compute: bool = True, strict: bool = True) -> str | None:
+    """Why `payload` cannot be used as a plan — naming the line and the table
+    — or None when it parses, migrates, lines up and computes. Works on a
+    deep copy: neither the payload nor the session is touched.
+
+    `strict` (the default) is the bar for a NEW team version: Publish and
+    Restore. `strict=False` is the bar for READING one that already exists —
+    only what would actually stop it loading or computing — so an old version
+    with an untidy label is never hidden from history or called damaged."""
+    try:
+        p = json.loads(json.dumps(payload, default=str))
+    except Exception:                       # noqa: BLE001
+        return "it is not a readable plan file"
+    if not isinstance(p, dict):
+        return "it is not a plan file"
+    raw_lobs = p.get("lobs")
+    if not isinstance(raw_lobs, dict) or not raw_lobs:
+        return "it holds no lines of business"
+    try:
+        if int(p.get("n_weeks")) <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return "its number of weeks is missing"
+    for name, d in raw_lobs.items():
+        if not isinstance(d, dict):
+            return f"the entry for {name} is not a plan"
+        for kind, word in _FRAME_WORDS.items():
+            raw = d.get(kind)
+            if not isinstance(raw, str):
+                return f"the {word} table for {name} is missing"
+            try:
+                df = pd.read_json(StringIO(raw), orient="split")
+            except Exception:               # noqa: BLE001
+                return f"the {word} table for {name} is damaged (it cannot be read as a table)"
+            lost = [c for c in _REQUIRED_COLS.get(kind, ()) if c not in df.columns]
+            if lost and strict:
+                return (f"the {word} table for {name} is missing its "
+                        + ", ".join(lost) + " column" + ("s" if len(lost) > 1 else ""))
+        if not isinstance(d.get("assumptions"), dict):
+            return f"the assumptions for {name} are damaged"
+    try:
+        lobs = _payload_lobs(p)             # every migration, on the copy
+    except Exception as e:                  # noqa: BLE001
+        return f"it cannot be read as a plan ({type(e).__name__})"
+    n, ref = int(p["n_weeks"]), None
+    for name, d in lobs.items():
+        if strict:
+            wk = d["demand"]["Week"].astype(str).str[:10].tolist()
+            for kind in ("demand", "roster"):
+                if len(d[kind]) != n:
+                    return (f"the {_FRAME_WORDS[kind]} table for {name} has "
+                            f"{len(d[kind])} weeks where the plan says {n}")
+            if d["roster"]["Week"].astype(str).str[:10].tolist() != wk:
+                return f"the roster for {name} is on different weeks from its weekly inputs"
+            if ref is None:
+                ref = wk
+            elif wk != ref:
+                return f"{name} is on a different calendar from the other lines"
+        if compute:
+            try:
+                compute_plan(d)
+            except Exception as e:          # noqa: BLE001
+                return (f"the plan for {name} cannot be calculated "
+                        f"({type(e).__name__}: {str(e)[:80]})")
+    ma = p.get("members_actual")
+    if strict and ma is not None and (not isinstance(ma, list) or len(ma) != n):
+        return "its recorded membership does not match its number of weeks"
+    return None
+
+
+# Files already found damaged (absolute path -> why) or sound. A verdict is
+# recorded ONLY from content that was actually read: a failed read is never
+# "damaged" (review 2026-12-11 — one share fault between two reads marked a
+# healthy live version damaged for the life of the process, which also
+# switched off the guard against publishing over it). Published versions and
+# what-ifs are write-once, so a verdict does not go stale.
+_DAMAGED_FILES: dict = {}
+_SOUND_FILES: set = set()
+
+
+def _file_key(scen_dir, fname: str) -> str:
+    return os.path.abspath(os.path.join(str(scen_dir), fname))   # no share round trip
+
+
+def _judge_content(key: str, content) -> str | None:
+    """Record and return the verdict for content that WAS read."""
+    if key in _DAMAGED_FILES:
+        return _DAMAGED_FILES[key]
+    if key in _SOUND_FILES:
+        return None
+    why = (payload_damage(content, strict=False) if isinstance(content, dict)
+           else "it is not a plan file")
+    if why:
+        _DAMAGED_FILES[key] = why
+    else:
+        _SOUND_FILES.add(key)
+    return why
+
+
+def snapshot_damage(scen_dir, fname: str) -> str | None:
+    """Why a stored version cannot be used, or None — ALSO None when the file
+    could not be read just now: that is not damage, and nothing is recorded."""
+    key = _file_key(scen_dir, fname)
+    if key in _DAMAGED_FILES:
+        return _DAMAGED_FILES[key]
+    if key in _SOUND_FILES:
+        return None
+    try:                                    # ONE read, judged on what it returned
+        raw = (Path(scen_dir) / fname).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        content = json.loads(raw)
+    except ValueError:
+        _DAMAGED_FILES[key] = "the file is not readable JSON"
+        return _DAMAGED_FILES[key]
+    return _judge_content(key, content)
+
+
+def _live_unloadable(act: dict | None) -> bool:
+    """True when the year's live version is settled as unusable by anyone:
+    its file is gone, is not JSON, or does not hold a readable plan."""
+    if not act:
+        return False
+    f = str(act.get("file", ""))
+    return (collab.snapshot_state(_scen(), f) in ("missing", "corrupt")
+            or snapshot_damage(_scen(), f) is not None)
+
+
+def aht_gap_mask(lob: dict, plan: pd.DataFrame | None = None) -> np.ndarray:
+    """Weeks that HAVE forecast contacts and NO usable AHT. The forecast is
+    the plan's own final one (override, else Members x CPM / 52 x effective
+    seasonality). Such a week computes as needing nobody, which is not a
+    staffing position — it is a missing input."""
+    aht = pd.to_numeric(lob["demand"]["AHT (sec)"], errors="coerce").to_numpy(dtype=float)
+    usable = np.isfinite(aht) & (aht > 0)
+    if usable.all():
+        return np.zeros(len(aht), dtype=bool)       # the common case: no compute
+    inf = np.isinf(aht)
+    if plan is None:
+        if inf.any():                               # the arithmetic overflows on it
+            lob = {**lob, "demand": lob["demand"].assign(
+                **{"AHT (sec)": np.where(inf, np.nan, aht)})}
+        plan = compute_plan(lob)
+    fc = pd.to_numeric(plan["Forecast (final)"], errors="coerce").to_numpy(dtype=float)
+    if len(fc) != len(aht):
+        return inf
+    return inf | ((fc > 0) & ~usable)
+
+
 def plan_input_problems(lobs_or_payload=None) -> list[str]:
     """Values ALREADY in a plan that the entry rules would refuse today —
     a negative AHT, CPM, forecast override or headcount typed (or loaded)
@@ -6306,12 +6523,28 @@ def plan_input_problems(lobs_or_payload=None) -> list[str]:
     makes Required FTE too low or Staffed FTE too high."""
     src = _S().lobs if lobs_or_payload is None else lobs_or_payload
     if isinstance(src, dict) and "lobs" in src and "n_weeks" in src:
-        try:
-            src = _payload_lobs(json.loads(json.dumps(src, default=str)))
-        except Exception:                   # noqa: BLE001 — unreadable is not "invalid"
-            return []
+        # FAIL CLOSED: a plan that cannot be read has not been shown to be
+        # free of problems (this used to return [] and let it publish).
+        why = payload_damage(src, compute=False, strict=False)
+        if why:
+            return [f"the plan cannot be read: {why}"]
+        src = _payload_lobs(json.loads(json.dumps(src, default=str)))
     out = []
     for name, lob in (src or {}).items():
+        if isinstance(lob, dict) and isinstance(lob.get("demand"), pd.DataFrame) \
+                and "AHT (sec)" in lob["demand"].columns:
+            try:
+                gap = aht_gap_mask(lob)
+            except Exception as e:          # noqa: BLE001 — cannot compute = a problem
+                out.append(f"{name}: the plan cannot be calculated ({type(e).__name__})")
+                gap = np.zeros(0, dtype=bool)
+            if gap.any():
+                wk = lob["demand"]["Week"].astype(str).tolist()
+                first = int(np.flatnonzero(gap)[0])
+                out.append(f"{name}: {display_label('AHT (sec)')} is blank or 0 in "
+                           f"{int(gap.sum())} week(s) that have forecast contacts "
+                           f"(first in the week of {week_words(wk[first])}) — those "
+                           "weeks compute as needing nobody")
         for kind in ("demand", "roster"):
             f = lob.get(kind) if isinstance(lob, dict) else None
             if not isinstance(f, pd.DataFrame):
@@ -6603,6 +6836,16 @@ def publication_refusal(payload: dict, doing: str, source: dict | None = None
     None when the publication may go ahead; otherwise why not. Refusing
     changes nothing: the working plan and its draft stay as they are."""
     year = _plan_year()
+    # FIRST, and on a detached copy: the candidate must parse, migrate, line
+    # up and compute. Nothing below may run on (or publish) one that does not.
+    damage = payload_damage(payload)
+    if damage:
+        what = (f"v{source.get('version')}" if source and source.get("version") is not None
+                else "this plan")
+        return (f"Refusing: {what} cannot be read as a plan — {damage} — so "
+                f"{doing}. The team plan, your work and your draft are unchanged."
+                + (" Pick another version, or open a healthy one in a Sandbox and "
+                   "publish that." if source else ""))
     pyear = int(payload.get("plan_year", DEFAULT_PLAN_YEAR))
     if pyear != year:
         return (f"Refusing: that plan belongs to {pyear}, and this window is "
@@ -6632,7 +6875,8 @@ def publication_refusal(payload: dict, doing: str, source: dict | None = None
         return (f"Refusing: the live {year} plan could not be read just now, so "
                 f"{doing}. Nothing changed. Check the share is reachable and "
                 "try again.")
-    if build_status()["warning"]:
+    _bs = build_status()
+    if _bs["warning"] and not _bs.get("damaged"):
         # An older build republishing a newer build's plan would save it back
         # without the inputs it does not know how to read.
         return ("Refusing to publish: the current version of this plan was "
@@ -6648,11 +6892,11 @@ def publication_refusal(payload: dict, doing: str, source: dict | None = None
                 "You can still open it in a Sandbox to look.")
     lv = _S().get("loaded_version")
     if (act and act.get("version") != lv
-            # A live version whose file is GONE or is not JSON cannot be loaded
-            # by anyone, so there is nothing to bury and publishing is the
-            # repair. (A file that merely did not answer still refuses.)
-            and collab.snapshot_state(_scen(), str(act.get("file", "")))
-            not in ("missing", "corrupt")):
+            # A live version whose file is GONE, is not JSON or does not hold
+            # a readable plan cannot be loaded by anyone, so there is nothing
+            # to bury and publishing is the repair. (A file that merely did
+            # not answer still refuses.)
+            and not _live_unloadable(act)):
         # Publishing records "this replaces what I loaded". If the live
         # version is not the one this session loaded, publishing would bury
         # a colleague's version nobody here has seen. (A first publish of a
@@ -6709,15 +6953,38 @@ def replace_plan(kind: str, **kw) -> str | None:
         if full is None:
             return ("That version could not be read." if kind == "open_version"
                     else "That what-if could not be read.")
+        damage = payload_damage(full, strict=False)
+        if damage:
+            return (("That version" if kind == "open_version" else "That what-if")
+                    + f" cannot be opened: {damage}. Nothing on screen was changed.")
+    if kind == "resume":
+        damage = payload_damage((kw.get("draft") or {}).get("payload"), strict=False)
+        if damage:
+            return (f"That draft cannot be resumed: {damage}. Nothing on screen "
+                    "was changed, and the draft file was kept.")
     if not _rescue_unsaved(reason):
         return _RESCUE_FAILED
     msg = None
     if kind == "reload":
-        _load_active_into_session()
+        if not _load_active_into_session() and _S().get("_damaged_active"):
+            msg = (f"The published plan (v{_S()['_damaged_active'][0]}) is damaged "
+                   "and cannot be loaded, so nothing was reloaded. Restore an "
+                   "earlier version, or take control and publish a corrected plan.")
     elif kind == "exit_sandbox":
         _S().sandbox = False
         if not _load_active_into_session():
-            if collab.read_active(_scen(), _plan_year()):
+            if _S().get("_damaged_active"):
+                # Settled, not a hiccup: "try again" would never work and the
+                # planner would be stuck in Sandbox. Leave it — the warning
+                # says what is on screen is not the published plan, and
+                # loaded_version None keeps it from claiming to be.
+                _S().loaded_version = None
+                msg = (f"You have left Sandbox, but the published plan "
+                       f"(v{_S()['_damaged_active'][0]}) is damaged and could not "
+                       "be loaded — what is on screen is the plan you had in "
+                       "Sandbox, not the team plan. Restore an earlier version, "
+                       "or take control and publish a corrected plan.")
+            elif collab.read_active(_scen(), _plan_year()):
                 # Published, but unreadable right now (a share hiccup). Leaving
                 # Sandbox anyway would make its private frames look like the
                 # team plan — one Take control + Publish from overwriting it
@@ -6800,8 +7067,7 @@ def take_control(year: int) -> str | None:
                 "was NOT taken and nothing in this window changed. Check the "
                 "share is reachable and try again.")
     moved = bool(act) and act.get("version") != _S().get("loaded_version")
-    if moved and collab.snapshot_state(scen, str(act.get("file", ""))) in (
-            "missing", "corrupt"):
+    if moved and _live_unloadable(act):
         # The live version's file is gone or is not JSON: nobody can load it,
         # so there is nothing to re-seed from. Take control on the plan this
         # window holds — publishing it is how the team plan gets repaired.
@@ -6885,6 +7151,12 @@ def restore_request(snapshot_file: str) -> tuple[dict | None, str | None]:
     j = collab.load_snapshot(_scen(), snapshot_file)
     if j is None:
         return None, "That version could not be read."
+    damage = payload_damage(j)
+    if damage:
+        # Before anything is migrated, healed or published from it.
+        return None, (f"v{j.get('version', '?')} cannot be restored: {damage}. "
+                      "Nothing was changed — the team plan, your work and your "
+                      "draft are as they were. Pick another version.")
     payload = {k: j[k] for k in PLAN_PAYLOAD_KEYS if k in j}
     payload["plan_year"] = j.get("plan_year", DEFAULT_PLAN_YEAR)
     # Move an old-boundary version onto the Wednesday calendar ONCE, here,
@@ -7358,6 +7630,14 @@ def _ev_health(scope: str | None) -> list[str]:
     return bits
 
 
+def _argmin_finite(a) -> int:
+    """Index of the lowest FINITE value (0 when there is none). A week with no
+    requirement at all (blank AHT on the workload basis) is NaN, and a plain
+    argmin lands on it."""
+    a = np.asarray(a, dtype=float)
+    return int(np.argmin(np.where(np.isfinite(a), a, np.inf))) if len(a) else 0
+
+
 def executive_view(scope: str | None = None, plans: dict | None = None) -> dict | None:
     """Everything the Executive View shows, for one LOB (`scope`) or all.
 
@@ -7377,10 +7657,29 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
     cons_req = sum(p["Required FTE"].to_numpy() for p in plans.values())
     cons_stf = sum(p["Staffed FTE"].to_numpy() for p in plans.values())
     cons_net = cons_stf - cons_req
-    worst_i = int(np.argmin(cons_net))
+    worst_i = _argmin_finite(cons_net)
     worst_net = float(cons_net[worst_i])
     weeks_under = int((cons_net < 0).sum())
-    coverage = float((cons_net >= 0).mean() * 100)
+    # Weeks with forecast contacts and no AHT compute as needing nobody. That
+    # is a missing input, not a staffing position: such a week is never
+    # counted or drawn as covered (independent verification 2026-12-11).
+    gaps = {}
+    for _l, _p in plans.items():
+        _d = S.lobs.get(_l) if isinstance(S.get("lobs"), dict) else None
+        if _d is None:
+            continue
+        try:
+            _m = aht_gap_mask(_d, _p)
+        except Exception:                   # noqa: BLE001
+            continue
+        if len(_m) == len(weeks) and _m.any():
+            gaps[_l] = _m
+    gap_any = (np.any(list(gaps.values()), axis=0) if gaps
+               else np.zeros(len(weeks), dtype=bool))
+    coverage = float(((cons_net >= 0) & ~gap_any).mean() * 100)
+    gap_words = "; ".join(
+        f"{_l} ({int(_m.sum())} wk, from the week of "
+        f"{week_words(weeks[int(np.flatnonzero(_m)[0])])})" for _l, _m in gaps.items())
 
     act = collab.read_active(_scen(), _plan_year())
     lock = collab.read_lock(_scen(), _plan_year())
@@ -7396,7 +7695,7 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
               "amber" if _live else "green")]
     # A consolidated surplus can hide an LOB shortfall — FTE is not fungible
     # across skills, so the verdict checks every LOB, not just the sum.
-    per_lob = {l: (float(p["Net FTE"].min()), int(p["Net FTE"].to_numpy().argmin()))
+    per_lob = {l: (float(p["Net FTE"].min()), _argmin_finite(p["Net FTE"]))
                for l, p in plans.items() if float(p["Required FTE"].mean()) > 0}
     short_lobs = [l for l, (m, _) in per_lob.items() if m < 0]
     if short_lobs:
@@ -7416,12 +7715,20 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
             verdict += (f" · all LOBs combined: short in {weeks_under} week(s)"
                         if weeks_under else " · all LOBs combined still cover")
     else:
-        box = ("Worst-Week Net", f"{worst_net:+.1f}",
-               f"FTE · wk of {wk_lbl[worst_i]}")
+        box = (("Worst-Week Net", f"{worst_net:+.1f}", f"FTE · wk of {wk_lbl[worst_i]}")
+               if np.isfinite(worst_net) else
+               ("Worst-Week Net", "—", "no week has a requirement to compare"))
         verdict = ("Coverage holds across the horizon" if weeks_under == 0
                    else f"Coverage breaks in {weeks_under} week(s) — deepest "
                         f"{worst_net:+.1f} FTE (week of {wk_lbl[worst_i]})")
     _vtone = "pink" if (short_lobs or weeks_under) else "green"
+    if gaps:
+        _gv = (f"Coverage cannot be read for {gap_words}: no AHT in weeks that "
+               "have forecast contacts")
+        if _vtone == "green":
+            verdict, _vtone = _gv, "amber"      # never "Coverage holds" over a gap
+        else:
+            pills.append((_gv, "amber"))
     pills.append((verdict, _vtone))
     pills.append((f"{box[0]} {box[1]} · {box[2]}", _vtone))
     # Drift from the locked budget: only at CONSOLIDATED scope — beside one
@@ -7533,6 +7840,10 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
     _comb = " · all LOBs combined" if _combined else ""
     _comb_sub = (f"{len(short_lobs)} line(s) short on their own"
                  if _combined and short_lobs else "")
+    if gaps:
+        _comb_sub = ((_comb_sub + " · ") if _comb_sub else "") + (
+            f"{int(gap_any.sum())} week(s) have contacts but no AHT — "
+            "not counted as covered")
     tiles_plan = [
         {"label": "Avg Required", "value": _sv_req,
          "sub": _sub_req, "sub_warn": _w_req,
@@ -7565,6 +7876,11 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
     _hr = heat["Required"].to_numpy(dtype=float)
     _hn = heat["Net FTE"].to_numpy(dtype=float)
     heat["Short %"] = np.where(_hr > 0, _hn / np.where(_hr > 0, _hr, 1.0) * 100, 0.0)
+    for _l, _m in gaps.items():
+        # no figure and no colour: a blank cell, not a surplus
+        _rows = (heat["LOB"] == _l).to_numpy() & np.tile(_m, len(plans))
+        heat.loc[_rows, "Net FTE"] = np.nan
+        heat.loc[_rows, "Short %"] = 0.0
 
     # ---- per-LOB health cards ------------------------------------------------
     cards = []
@@ -7572,7 +7888,7 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
         req, net = p["Required FTE"], p["Net FTE"]
         avg_req = float(req.mean())
         min_net = float(net.min())
-        wi = int(net.to_numpy().argmin())
+        wi = _argmin_finite(net)
         cov = float((net >= 0).mean() * 100)
         c_attr = float(p["Attrition"].sum()) + float(p["Attrition — PT"].sum())
         grads = float(p["NH Grads"].sum())
@@ -7584,6 +7900,8 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
             pill, tone = "Tight — thin buffer", "amber"
         else:
             pill, tone = "Covered", "green"
+        if l in gaps and tone in ("green", ""):
+            pill, tone = f"Check AHT — {int(gaps[l].sum())} wk(s)", "amber"
         cards.append({
             "lob": l, "subtitle": f"{n_weeks}-week outlook",
             "pill": pill, "tone": tone,
@@ -7593,7 +7911,11 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
                 f"Avg required **{avg_req:.1f}** vs staffed "
                 f"**{float(p['Staffed FTE'].mean()):.1f}**",
                 f"{display_label('Attrition')} **−{c_attr:.1f}** vs NH grads **+{grads:.1f}** "
-                f"{'⚠️ pipeline behind' if grads < c_attr and avg_req > 0 else ''}"],
+                f"{'⚠️ pipeline behind' if grads < c_attr and avg_req > 0 else ''}"]
+            + ([f"⚠️ **{int(gaps[l].sum())}** week(s) have forecast contacts and no "
+                f"AHT (from the week of "
+                f"{week_words(weeks[int(np.flatnonzero(gaps[l])[0])])}) — they "
+                "compute as needing nobody"] if l in gaps else []),
             # The lines above are the FORWARD outlook; this is measured past.
             "pva": pva_block(_plan_vs_actual(l, p))})
 
