@@ -3087,6 +3087,7 @@ def _hs_act(lob: str, what: str) -> None:
                 saved.get(key, []), name, ss[k_scen], base=engine.scenario_classes(lob))
             if ok:
                 saved[key] = new
+                ss["_hs_said"] += _hs_store(lob, new)
                 ss["hs_name"], ss["hs_pick"] = "", " ".join(str(name).split())
         elif what == "load":
             sc = next((s for s in saved.get(key, []) if s["name"] == ss.get("hs_pick")), None)
@@ -3099,8 +3100,44 @@ def _hs_act(lob: str, what: str) -> None:
                 ss["_hs_said"] = (f"'{sc['name']}' loaded into the class table — nothing is "
                                   "applied yet.")
         else:
+            _n = len(saved.get(key, []))
             saved[key], ss["_hs_said"] = engine.scenario_delete(saved.get(key, []),
                                                                 ss.get("hs_pick"))
+            if len(saved[key]) < _n:
+                ss["_hs_said"] += _hs_store(lob, saved[key])
+
+
+def _hs_hydrate(force: bool = False) -> bool:
+    """This user's saved hiring scenarios for the plan year, read from disk
+    ONCE per session (never at startup). True once the file HAS been read. A
+    read that failed is tried again at most every 30 s, or at once before a
+    write — until it succeeds nothing is written (`engine.hiring_saved_write`
+    replaces what the file shows for a line with what the session shows)."""
+    ss, yr = st.session_state, engine.plan_year()
+    if yr in ss.setdefault("_hs_disk_years", []):
+        return True
+    tried = ss.setdefault("_hs_disk_tried", {})
+    if not force and time.monotonic() - tried.get(yr, -1e9) < 30.0:
+        return False
+    tried[yr] = time.monotonic()
+    got = engine.hiring_saved_read()
+    if got["state"] != "unreachable":
+        ss["_hs_disk_years"].append(yr)
+        saved = ss.setdefault("_hs_saved", {})
+        for line, entries in got["lines"].items():
+            saved[f"{yr}|{line}"] = engine.hiring_saved_merge(saved.get(f"{yr}|{line}", []),
+                                                              entries)
+    if got["note"]:
+        ss["_hs_disk_note"] = got["note"]
+    return yr in ss["_hs_disk_years"]
+
+
+def _hs_store(lob: str, entries: list) -> str:
+    if not _hs_hydrate(force=True):
+        return engine.SCENARIO_NOT_KEPT.format(what="read")
+    saved = st.session_state["_hs_saved"]
+    key = f"{engine.plan_year()}|{lob}"
+    return engine.hiring_saved_write(lob, saved.get(key, entries))
 
 
 def render_scenarios_page(ro: bool):
@@ -3215,11 +3252,15 @@ def render_scenarios_page(ro: bool):
     elif sv["changed"]:
         st.caption("Not applied yet — the plan is unchanged until you apply.")
 
-    # ---- named alternatives, side by side (session only; NOT 'as_' keyed, so
+    # ---- named alternatives, side by side (kept on disk per user; NOT 'as_' keyed, so
     # a plan reload keeps them — they are class tables, compared with whatever
     # the working plan is now) ----
     st.subheader(engine.SCENARIO_COMPARE_TITLE)
     st.caption(engine.SCENARIO_COMPARE_NOTE)
+    # this user's saved scenarios for the year: read from disk ONCE per session
+    _hs_hydrate()
+    if ss.get("_hs_disk_note"):
+        st.warning(ss.pop("_hs_disk_note"))
     _saved = ss.get("_hs_saved", {}).get(f"{engine.plan_year()}|{lob}", [])
     _names = [sc["name"] for sc in _saved]
     if ss.get("hs_pick") not in _names:

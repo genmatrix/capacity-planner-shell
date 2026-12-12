@@ -1375,6 +1375,71 @@ def save_personal(d, payload: dict, name: str, author: str):
     raise OSError("could not reserve a file name for the what-if")
 
 
+# ------------------------------------------------ saved hiring scenarios
+# A planner's named hiring alternatives (Hiring Scenarios page), kept between
+# sessions since 2026-12-13. ONE small private file per user and plan year,
+# in its own folder so no listing, pointer or change log ever sees it: it is
+# not a plan, not a what-if and not part of any published version. Read once
+# per session when the page is first opened, written only when the planner
+# clicks Save or Delete — nothing here is on the per-rerun path.
+def hiring_path(d, user: str, year) -> Path:
+    # `_safe` strips characters, so "john.smith" and "johnsmith" would share a
+    # file. A login it had to change gets a short hash of the real one.
+    safe = _safe(user)
+    if safe != user:
+        import hashlib
+        safe = f"{safe}-{hashlib.sha1(str(user).casefold().encode('utf-8')).hexdigest()[:6]}"
+    return Path(d) / "hiring" / f"{safe}-{int(year)}.json"
+
+
+def read_hiring(d, user: str, year) -> tuple[str, dict | None]:
+    """("ok", {line: [entries]}) | ("none", None) | ("invalid", None) |
+    ("unreachable", None). The last two are NOT the same thing and neither is
+    "nothing there": `invalid` is positive evidence the CONTENT is bad (the
+    file was read; it is not what this app writes) and may be set aside;
+    `unreachable` is a failed read — often transient on a share — and a caller
+    must then leave the file completely alone."""
+    p = hiring_path(d, user, year)
+    t0 = time.perf_counter()
+    try:
+        raw = p.read_bytes()
+    except FileNotFoundError:
+        return "none", None
+    except OSError:
+        return "unreachable", None
+    finally:
+        IO_PERF["s"] += time.perf_counter() - t0
+        IO_PERF["n"] += 1
+    try:
+        lines = json.loads(raw.decode("utf-8"))["lines"]
+        if not isinstance(lines, dict) or not all(isinstance(v, list) for v in lines.values()):
+            raise ValueError("lines")
+    except Exception:
+        return "invalid", None
+    return "ok", lines
+
+
+def write_hiring(d, user: str, year, lines: dict) -> None:
+    p = hiring_path(d, user, year)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(p, json.dumps(_stamp_now(
+        {"kind": "hiring-scenarios", "schema": 1, "user": user, "plan_year": int(year),
+         "lines": lines}, "saved_at"), indent=1))
+
+
+def set_aside_hiring(d, user: str, year) -> str | None:
+    """Rename a file that is there but is not valid → its new name (kept as
+    evidence, never deleted), or None when it could not be moved."""
+    p = hiring_path(d, user, year)
+    dest = p.with_name(f"{p.stem}.unreadable-{_now().strftime('%Y%m%d-%H%M%S')}.json")
+    try:
+        os.replace(p, dest)
+    except OSError:
+        return None
+    _invalidate(p)
+    return dest.name
+
+
 def personal_snapshots(d, author: str | None = None) -> list[dict]:
     snaps = [j for j in _all_snapshots(d) if j.get("kind") == "personal"]
     if author is not None:

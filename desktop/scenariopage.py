@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QHeade
                                QLineEdit, QPushButton, QScrollArea, QSpinBox, QStyledItemDelegate,
                                QTableView, QVBoxLayout, QWidget)
 
+import time
+
 import engine
 import palette as P
 
@@ -157,6 +159,9 @@ class ScenarioPage(QScrollArea):
         # (year, line) -> up to four named alternatives; kept for the session
         # only, and never dropped when the plan's own classes move
         self.saved: dict[tuple, list] = {}
+        self._disk_years: set = set()        # plan years already read from disk
+        self._disk_tried: dict = {}
+        self._disk_noted: set = set()
         self._export, self.cmp = export, None
         # (year, line) -> {"name", "base"}: the saved scenario the class table
         # was LOADED from, with the plan classes it was saved against
@@ -345,7 +350,39 @@ class ScenarioPage(QScrollArea):
 
     # ---- named alternatives ------------------------------------------------------------------
     def saved_list(self, lob: str | None = None) -> list:
+        self._hydrate()
         return self.saved.get(self._key(lob or self.lob()), [])
+
+    RETRY_SEC = 30.0          # a file that could not be reached is not retried per redraw
+
+    def _hydrate(self, force: bool = False) -> bool:
+        """Read this user's saved scenarios for the plan year ONCE per window
+        (one small file, off the share) — never at startup. True once the
+        file HAS been read for the year. A read that failed is tried again
+        (at most every `RETRY_SEC`, or at once before a write): until it
+        succeeds nothing is written, so a failed read never costs a scenario."""
+        year = self.session.year
+        if year in self._disk_years:
+            return True
+        now = time.monotonic()
+        if not force and now - self._disk_tried.get(year, -1e9) < self.RETRY_SEC:
+            return False
+        self._disk_tried[year] = now
+        got = engine.hiring_saved_read()
+        if got["state"] != "unreachable":
+            self._disk_years.add(year)
+            for line, entries in got["lines"].items():
+                k = (year, line)
+                self.saved[k] = engine.hiring_saved_merge(self.saved.get(k, []), entries)
+        if got["note"] and (year, got["state"]) not in self._disk_noted:
+            self._disk_noted.add((year, got["state"]))
+            self._say_here(got["note"])
+        return year in self._disk_years
+
+    def _store(self, lob: str) -> str:
+        if not self._hydrate(force=True):
+            return engine.SCENARIO_NOT_KEPT.format(what="read")
+        return engine.hiring_saved_write(lob, self.saved.get(self._key(lob), []))
 
     def _draw_compare(self, lob: str) -> None:
         saved = self.saved_list(lob)
@@ -379,6 +416,7 @@ class ScenarioPage(QScrollArea):
         if ok:
             self.saved[self._key(lob)] = new
             self.name_edit.clear()
+            said += self._store(lob)
         self._say_here(said)
         self._draw_compare(lob)
         if ok:
@@ -397,8 +435,11 @@ class ScenarioPage(QScrollArea):
 
     def delete_scenario(self) -> None:
         lob = self.lob()
+        before = len(self.saved_list(lob))
         self.saved[self._key(lob)], said = engine.scenario_delete(
             self.saved_list(lob), self.saved_box.currentText())
+        if len(self.saved[self._key(lob)]) < before:
+            said += self._store(lob)
         self._say_here(said)
         self._draw_compare(lob)
 

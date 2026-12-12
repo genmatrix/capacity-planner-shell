@@ -4029,6 +4029,168 @@ def scenario_delete(saved: list, name) -> tuple[list, str]:
                   else "No saved scenario is selected.")
 
 
+# ---- saved scenarios on disk (2026-12-13) -------------------------------------------
+# One private file per user and plan year (`collab.hiring_path`). It is NOT a
+# plan: nothing in `PLAN_PAYLOAD_KEYS`, no listing, pointer or change log reads
+# it, and an older build simply never opens it. Both apps call these two
+# functions; each keeps the result in its own session and reads the file once.
+def _frame_out(df) -> dict | None:
+    if df is None:
+        return None
+    df = pd.DataFrame(df)
+
+    def cell(v):
+        if isinstance(v, str):
+            return v
+        if v is None or pd.isna(v):
+            return None
+        f = float(v)                      # numpy scalars of any width → a plain number
+        return f if np.isfinite(f) else None
+
+    return {"columns": [str(c) for c in df.columns],
+            "rows": [[cell(v) for v in r] for r in df.itertuples(index=False, name=None)]}
+
+
+def _frame_in(j, columns) -> pd.DataFrame | None:
+    """A stored class table in the plan's shape. Raises ValueError for
+    anything that is not what `_frame_out` writes — a text where a number
+    belongs is refused, never coerced to a blank."""
+    if j is None:
+        return None
+    if not isinstance(j, dict) or not isinstance(j.get("columns"), list) \
+            or not isinstance(j.get("rows"), list):
+        raise ValueError("not a class table")
+    cols = j["columns"]
+    for r in j["rows"]:
+        if not isinstance(r, list) or len(r) != len(cols):
+            raise ValueError("a row does not match the columns")
+        for c, v in zip(cols, r):
+            if v is None:
+                continue
+            if c in TEXT_GRID_COLS:
+                if not isinstance(v, str):
+                    raise ValueError(f"{c} holds a non-text value")
+            elif isinstance(v, bool) or not isinstance(v, (int, float)) or not np.isfinite(v):
+                raise ValueError(f"{c} holds {v!r}, not a number")
+    return _scenario_clean(pd.DataFrame(j["rows"], columns=cols), columns)
+
+
+def _hiring_split(entries, cols) -> tuple[list, list, list, list]:
+    """One line's stored entries → (shown, hidden raw entries, names left out
+    as unusable, names left out as beyond the limit). Unusable = cannot be read
+    back exactly, a repeated name, or a name that is a column of the
+    comparison. Hidden entries are never dropped from the file by a save."""
+    shown, hidden, bad, over, seen = [], [], [], [], set()
+    reserved = {SCENARIO_WORKING.casefold(), SCENARIO_ON_SCREEN.casefold(), "measure"}
+    for e in entries:
+        label = str(e.get("name", "?"))[:SCENARIO_NAME_MAX] if isinstance(e, dict) \
+            else "(unreadable entry)"
+        try:
+            name = " ".join(str(e["name"]).split())[:SCENARIO_NAME_MAX]
+            if not name or name.casefold() in reserved or name.casefold() in seen:
+                raise ValueError("name")
+            classes, base = _frame_in(e["classes"], cols), _frame_in(e.get("base"), cols)
+            if classes is None:
+                raise ValueError("no classes")
+        except Exception:                            # noqa: BLE001 — named, never guessed
+            hidden.append(e)
+            bad.append(label)
+            continue
+        if len(shown) >= SCENARIO_MAX_SAVED:
+            hidden.append(e)
+            over.append(name)
+            continue
+        seen.add(name.casefold())
+        shown.append({"name": name, "classes": classes, "base": base})
+    return shown, hidden, bad, over
+
+
+HIRING_UNREACHABLE = ("Your saved hiring scenarios could not be reached, so none are shown yet. "
+                      "Nothing was changed. Until the file can be read, scenarios saved now are "
+                      "kept for this session only.")
+HIRING_INVALID = ("Your saved hiring scenarios could not be read: the file is not valid, so none "
+                  "are shown. It is left as it is; saving a scenario now keeps it under a new "
+                  "name and starts a fresh file.")
+
+
+def hiring_saved_read(year: int | None = None, lobs: dict | None = None) -> dict:
+    """This user's saved hiring scenarios for one plan year, as the session
+    keeps them: {"state", "lines": {line: [{name, classes, base}]}, "note"}.
+    `state` is collab's: ok / none / invalid / unreachable — after
+    `unreachable` the caller has NOT loaded anything and must try again before
+    it writes. An entry that cannot be used is LEFT OUT and named in the note
+    (it stays in the file); lines no longer in the plan are not returned and
+    are not removed from the file either."""
+    lobs = lobs if lobs is not None else _S().lobs
+    year = int(year if year is not None else plan_year())
+    state, stored = collab.read_hiring(_scen(), _S().user, year)
+    if state in ("unreachable", "invalid"):
+        return {"state": state, "lines": {},
+                "note": HIRING_UNREACHABLE if state == "unreachable" else HIRING_INVALID}
+    out, bad, over = {}, [], []
+    for line, entries in (stored or {}).items():
+        if line not in lobs:
+            continue
+        shown, _hidden, b, o = _hiring_split(entries, lobs[line]["nh"].columns)
+        bad += [f"{line}: {n}" for n in b]
+        over += [f"{line}: {n}" for n in o]
+        if shown:
+            out[line] = shown
+    note = []
+    if bad:
+        note.append("Left out because the saved copy is damaged, repeats a name or uses a "
+                    "reserved one: " + "; ".join(bad) + ".")
+    if over:
+        note.append(f"Not shown because more than {SCENARIO_MAX_SAVED} are saved for the line: "
+                    + "; ".join(over) + ".")
+    return {"state": state, "lines": out, "note": " ".join(note)}
+
+
+def hiring_saved_merge(have: list, disk: list) -> list:
+    """What the session holds plus what the file holds, by name — the
+    session's copy wins. Used when the file is read AFTER scenarios were
+    already saved in the session (a first read that failed): neither side may
+    replace the other."""
+    names = {e["name"].casefold() for e in (have or [])}
+    return list(have or []) + [e for e in (disk or []) if e["name"].casefold() not in names]
+
+
+def hiring_saved_write(lob: str, entries: list, year: int | None = None) -> str:
+    """Store `entries` as this line's saved scenarios → "" when written, else
+    the sentence to add to the page's message. Call it only from a session
+    that has READ the file for this year (`hiring_saved_read` not
+    `unreachable`): what the session shows for the line replaces what the file
+    shows for it. The file is read FRESH so other lines, lines no longer in
+    the plan and this line's hidden entries are carried, never dropped. A file
+    whose CONTENT is invalid is set aside under a new name; a read that fails
+    writes nothing and moves nothing."""
+    year = int(year if year is not None else plan_year())
+    user = _S().user
+    try:
+        state, stored = collab.read_hiring(_scen(), user, year)
+        if state == "unreachable":
+            return SCENARIO_NOT_KEPT.format(what="read")
+        aside = ""
+        if state == "invalid":
+            moved = collab.set_aside_hiring(_scen(), user, year)
+            if not moved:
+                return SCENARIO_NOT_KEPT.format(what="read")
+            aside = f" The previous file was not valid and was kept as {moved}."
+        lines = dict(stored or {})
+        names = {e["name"].casefold() for e in entries}
+        _shown, hidden, _b, _o = _hiring_split(lines.get(lob, []), _S().lobs[lob]["nh"].columns)
+        hidden = [e for e in hidden
+                  if not (isinstance(e, dict) and str(e.get("name", "")).casefold() in names)]
+        lines[lob] = [{"name": e["name"], "classes": _frame_out(e["classes"]),
+                       "base": _frame_out(e.get("base"))} for e in entries] + hidden
+        if not lines[lob]:
+            lines.pop(lob)
+        collab.write_hiring(_scen(), user, year, lines)
+        return aside
+    except (OSError, TypeError, ValueError):
+        return SCENARIO_NOT_KEPT.format(what="written")
+
+
 def hiring_scenario_compare(lob: str, saved: list, current: pd.DataFrame | None = None,
                             lobs: dict | None = None, window: str = "auto") -> dict:
     """The saved alternatives for one line side by side: one column per
@@ -4087,8 +4249,10 @@ def hiring_scenario_compare(lob: str, saved: list, current: pd.DataFrame | None 
 
 SCENARIO_REVIEW_TITLE = "The plan's classes changed since this scenario was saved"
 SCENARIO_CONFIRM_LABEL = "I have read the changes above — replace the plan's classes"
-SCENARIO_SESSION_NOTE = ("Saved scenarios are kept for **this session only** — closing the app "
-                         "discards them.")
+SCENARIO_SESSION_NOTE = ("Saved scenarios are **private to you** and kept between sessions, "
+                         "per plan year.")
+SCENARIO_NOT_KEPT = (" It is kept for this session only: the file that holds your saved "
+                     "scenarios could not be {what}.")
 
 
 def _class_rows(df: pd.DataFrame) -> dict:
