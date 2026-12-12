@@ -643,6 +643,25 @@ class ScenarioView(_Section):
         return self.page.export(self.sc["export"] if self.sc and self.sc["ok"] else None, path)
 
 
+def scroll_layout(page: QWidget) -> QVBoxLayout:
+    """A page's layout INSIDE a scroll area the page owns. A page built
+    straight on a layout forces the whole window to be at least as tall as
+    everything on it (the window could not be made shorter than 991 px, taller
+    than a 1366×768 laptop screen — audit 2026-12-12). This way a short window
+    scrolls the page, and the page object itself is unchanged for its callers."""
+    from PySide6.QtWidgets import QFrame, QScrollArea
+    outer = QVBoxLayout(page)
+    outer.setContentsMargins(0, 0, 0, 0)
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.NoFrame)
+    body = QWidget()
+    area.setWidget(body)
+    outer.addWidget(area)
+    page.scroll_area = area
+    return QVBoxLayout(body)
+
+
 class BudgetPage(QWidget):
     """The page: pickers on top, four sections beneath. `hc` is the typed
     headcount budget; the others are drawn from the engine's page data."""
@@ -652,7 +671,7 @@ class BudgetPage(QWidget):
         super().__init__(parent)
         self.setObjectName("budgetPage")
         self.session, self.say, self.export, self._on_change = session, say, export, on_change
-        lay = QVBoxLayout(self)
+        lay = scroll_layout(self)
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(6)
         self.grain_box = QComboBox()

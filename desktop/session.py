@@ -688,8 +688,8 @@ class Session:
         return msg
 
     # ---- Hiring Scenarios ----------------------------------------------------------
-    def hiring_scenario_view(self, lob: str, classes=None) -> dict:
-        return engine.hiring_scenario_view(lob, classes)
+    def hiring_scenario_view(self, lob: str, classes=None, window: str = "auto") -> dict:
+        return engine.hiring_scenario_view(lob, classes, window=window)
 
     def apply_hiring_scenario(self, lob: str, classes) -> dict:
         """Put the scenario's classes in the line's class grid. One undo step.

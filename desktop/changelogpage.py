@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QListW
 
 import engine
 
-from .budgetpage import FmtModel, _note, _table
+from .budgetpage import FmtModel, _note, _table, scroll_layout
 from .execview import _section, rich
 
 ALL = "All"
@@ -29,7 +29,7 @@ class ChangeLogPage(QWidget):
         super().__init__(parent)
         self.session, self.say, self._export = session, say, export
         self.stale, self.cv, self.vc = True, None, None
-        lay = QVBoxLayout(self)
+        lay = scroll_layout(self)
         lay.setContentsMargins(14, 10, 14, 10)
 
         self.title = _section("Change log")

@@ -3604,8 +3604,173 @@ def _scenario_seats(classes: pd.DataFrame, weeks: list[str]) -> float:
     return float(size[ok].sum())
 
 
+SCENARIO_WINDOWS = (("remaining", "Rest of the plan year"), ("next13", "Next 13 weeks"),
+                    ("next26", "Next 26 weeks"), ("full", "Full plan year"))
+SCENARIO_WINDOW_LABEL = "Staffing figures cover"
+SCENARIO_WINDOW_HELP = ("Hiring cannot fix a week that is already behind us, so the staffing "
+                        "figures default to the weeks still ahead. The whole plan is always "
+                        "computed; this only chooses which weeks are reported. The budget table "
+                        "is always the full year.")
+SCENARIO_MOVE_LABEL = "Move selected classes"
+SCENARIO_DUP_LABEL = "Duplicate selected classes"
+SCENARIO_MOVE_HELP = ("Weeks to move by: positive is later, negative is earlier. Classes that "
+                      "have started or have actual graduates are left alone.")
+SCENARIO_TIMELINE_NOTE = ("When each class reaches the floor, on the plan's own rules. "
+                          "**Graduates** are the class's Actual Grads when recorded, otherwise "
+                          "seats less training and nesting attrition. Trainees are never counted "
+                          "in production before the production week.")
+
+
+def scenario_window(weeks: list[str], key: str = "auto") -> dict:
+    """Which plan weeks the staffing figures report: {"key", "label", "start",
+    "end" (exclusive), "note"}. "auto" is the rest of the year while the year
+    is under way, the full year for a year not started or already over. A VIEW
+    filter only — the plan is always computed whole."""
+    n = len(weeks)
+    now = _first_future(weeks)              # the week in progress, or the first ahead
+    under_way = 0 < now < n
+    if key not in dict(SCENARIO_WINDOWS):
+        key = "remaining" if under_way else "full"
+    start = 0 if key == "full" or now >= n else now
+    end = n if key in ("full", "remaining") else min(n, start + (13 if key == "next13" else 26))
+    if now >= n and key != "full":
+        key, start, end = "full", 0, n      # nothing is ahead: only the full year means anything
+    label = dict(SCENARIO_WINDOWS)[key]
+    span = (f"{week_words(weeks[start])} to {week_words(weeks[end - 1])} · {end - start} week(s)"
+            if n else "")
+    return {"key": key, "label": label, "start": start, "end": end,
+            "note": f"**{label}**: {span}." + (
+                "" if start == 0 else " It starts at the week in progress; earlier weeks are "
+                                      "history and are left out.")}
+
+
+def scenario_timeline(lob: str, classes: pd.DataFrame | None = None,
+                      lobs: dict | None = None) -> pd.DataFrame:
+    """One row per countable class: when it starts, moves to nesting, reaches
+    production and is fully productive, with the bodies at each step. The same
+    rules as `nh_production_adds` / `nh_pipeline_hc` — this only lays them out."""
+    lobs = lobs if lobs is not None else _S().lobs
+    d = lobs[lob]
+    df = scenario_classes(lob, lobs) if classes is None else _scenario_clean(classes, d["nh"].columns)
+    weeks = d["demand"]["Week"].astype(str).tolist()
+    idx = {w: i for i, w in enumerate(weeks)}
+    a = d["assumptions"]
+    ramp_w = int(a.get("ramp_weeks", 0) or 0)
+    ramp0 = float(a.get("ramp_start_pct", 60.0)) / 100 if ramp_w > 0 else 1.0
+
+    def num(v):
+        x = pd.to_numeric(v, errors="coerce")
+        return 0.0 if (pd.isna(x) or not np.isfinite(x)) else float(x)
+
+    def wk(i):
+        return week_words(weeks[i]) if 0 <= i < len(weeks) else "after year-end"
+
+    rows = []
+    for _, r in df.iterrows():
+        w = r.get("Class Start Week")
+        tr_raw = pd.to_numeric(r.get("Training Wks"), errors="coerce")
+        co_raw = pd.to_numeric(r.get("Coaching Wks"), errors="coerce")
+        size = num(r.get("Class Size"))
+        if w not in idx or size <= 0 or (pd.isna(tr_raw) and pd.isna(co_raw)):
+            continue                                  # not a class the engine counts
+        s0, tr, co = idx[w], int(num(tr_raw)), int(num(co_raw))
+        into_nest = size * (1 - num(r.get("Training Attr %")) / 100)
+        actual = pd.to_numeric(r.get("Actual Grads"), errors="coerce")
+        grads = float(actual) if pd.notna(actual) else into_nest * (1 - num(r.get("Coaching Attr %")) / 100)
+        rows.append({
+            "Class start": week_words(w), "Seats": size,
+            "Nesting starts": wk(s0 + tr) if co > 0 else "—",
+            "Into nesting": into_nest if co > 0 else np.nan,
+            "In production": wk(s0 + tr + co), "Graduates": grads,
+            "Graduates are": "actual" if pd.notna(actual) else "forecast",
+            "FTE on arrival": grads * ramp0,
+            "Fully productive": wk(s0 + tr + co + ramp_w),
+            "_order": s0})
+    out = pd.DataFrame(rows, columns=["Class start", "Seats", "Nesting starts", "Into nesting",
+                                      "In production", "Graduates", "Graduates are",
+                                      "FTE on arrival", "Fully productive", "_order"])
+    return out.sort_values("_order", kind="stable").drop(columns="_order").reset_index(drop=True)
+
+
+SCENARIO_TIMELINE_FORMATS = {"Seats": "{:,.0f}", "Into nesting": "{:,.1f}",
+                             "Graduates": "{:,.1f}", "FTE on arrival": "{:,.1f}"}
+
+
+def _scenario_rows(df: pd.DataFrame, rows) -> list[int]:
+    """The picked row numbers that are real rows — a wholly blank row is the
+    add-row, never a class to move or copy."""
+    return sorted({int(i) for i in (rows or [])
+                   if 0 <= int(i) < len(df) and not df.iloc[int(i)].isna().all()})
+
+
+def scenario_shift(classes: pd.DataFrame, rows, n_weeks: int, lob: str,
+                   lobs: dict | None = None) -> tuple[pd.DataFrame, str]:
+    """The selected classes moved `n_weeks` later (negative: earlier). A class
+    that has started or has actual graduates is left alone, and so is one the
+    move would take outside the plan year or to a week not still ahead."""
+    lobs = lobs if lobs is not None else _S().lobs
+    df = _scenario_clean(classes, lobs[lob]["nh"].columns, keep_blank=True)
+    weeks = lobs[lob]["demand"]["Week"].astype(str).tolist()
+    _n = pd.to_numeric(n_weeks, errors="coerce")
+    pick, n = _scenario_rows(df, rows), (0 if pd.isna(_n) else int(_n))
+    if not pick:
+        return df, "Select one or more classes first."
+    if n == 0:
+        return df, "Enter a number of weeks other than 0 to move by."
+    idx, ahead = {w: i for i, w in enumerate(weeks)}, set(_weeks_ahead(weeks))
+    is_open = _scenario_open(df, weeks)
+    moved, started, off, no_week = 0, 0, 0, 0
+    for i in pick:
+        if df.at[i, "Class Start Week"] not in idx:
+            no_week += 1
+            continue
+        if not is_open[i]:
+            started += 1
+            continue
+        j = idx[df.at[i, "Class Start Week"]] + n
+        if not (0 <= j < len(weeks)) or weeks[j] not in ahead:
+            off += 1
+            continue
+        df.at[i, "Class Start Week"] = weeks[j]
+        moved += 1
+    way = f"{abs(n)} week(s) " + ("later" if n > 0 else "earlier")
+    bits = [f"{moved} class(es) moved {way}" if moved else "No class was moved"]
+    if started:
+        bits.append(f"{started} already started or with actual graduates left alone")
+    if no_week:
+        bits.append(f"{no_week} with no valid start week left alone")
+    if off:
+        bits.append(f"{off} left alone because the move would put them outside the weeks "
+                    f"still ahead in {plan_year()}")
+    return df, " · ".join(bits) + "."
+
+
+def scenario_duplicate(classes: pd.DataFrame, rows, lob: str,
+                       lobs: dict | None = None) -> tuple[pd.DataFrame, str]:
+    """A copy of each selected class added at the bottom, without its Actual
+    Grads. A copy of a class that has started lands on the first week ahead."""
+    lobs = lobs if lobs is not None else _S().lobs
+    df = _scenario_clean(classes, lobs[lob]["nh"].columns, keep_blank=True)
+    weeks = lobs[lob]["demand"]["Week"].astype(str).tolist()
+    pick = _scenario_rows(df, rows)
+    if not pick:
+        return df, "Select one or more classes first."
+    ahead = _weeks_ahead(weeks)
+    if not ahead:
+        return df, (f"No week of the {plan_year()} plan is still ahead of today, so nothing "
+                    "was duplicated.")
+    copies = df.iloc[pick].copy()
+    if "Actual Grads" in copies:
+        copies["Actual Grads"] = np.nan
+    copies["Class Start Week"] = [w if w in set(ahead) else ahead[0]
+                                  for w in copies["Class Start Week"]]
+    out = pd.concat([df, copies], ignore_index=True)
+    return out, (f"{len(copies)} class(es) duplicated at the bottom of the table — set the "
+                 "start week of each copy.")
+
+
 def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
-                         lobs: dict | None = None) -> dict:
+                         lobs: dict | None = None, window: str = "auto") -> dict:
     """Everything the Hiring Scenarios page shows for one line: the plan as it
     stands beside the plan with `classes` in place of the line's own. Both apps
     draw this; neither computes or words any of it. Pure — nothing changes.
@@ -3636,7 +3801,10 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
     changed = not base.equals(scen)
 
     # ---- staffing: the same three facts the Change log reports ----
-    known = np.isfinite(n0) & np.isfinite(n1)
+    win = scenario_window(weeks, window)
+    in_win = np.zeros(len(weeks), dtype=bool)
+    in_win[win["start"]:win["end"]] = True
+    known = np.isfinite(n0) & np.isfinite(n1) & in_win
     kw = [w for w, k in zip(weeks, known) if k]
     a = _position_facts({"weeks": kw, "net": n0[known]})
     b = _position_facts({"weeks": kw, "net": n1[known]})
@@ -3652,6 +3820,16 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
         return "—" if abs(y - x) < 1e-9 else fmt.format(y - x)
 
     seats0, seats1 = _scenario_seats(base, weeks), _scenario_seats(calc, weeks)
+    # Shortage in FTE-weeks: one FTE short for one week = 1. Unknown weeks are
+    # left out of it, never counted as covered.
+    sh0 = float(np.maximum(-n0[known], 0).sum()) if known.any() else np.nan
+    sh1 = float(np.maximum(-n1[known], 0).sum()) if known.any() else np.nan
+    end0 = float(n0[known][-1]) if known.any() else np.nan
+    end1 = float(n1[known][-1]) if known.any() else np.nan
+
+    def f1(x, fmt="{:,.1f}"):
+        return "—" if not np.isfinite(x) else fmt.format(x)
+
     if a is None or b is None:
         first_chg = "—"
     elif a["first"] == b["first"]:
@@ -3669,6 +3847,10 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
          "—" if a is None or b is None else delta(a["worst"], b["worst"])],
         ["Weeks short", "—" if a is None else str(a["short"]), "—" if b is None else str(b["short"]),
          "—" if a is None or b is None else delta(a["short"], b["short"], "{:+,.0f}")],
+        ["Shortage (FTE-weeks)", f1(sh0), f1(sh1),
+         "—" if not np.isfinite(sh0) else delta(sh0, sh1)],
+        ["Net FTE at the end of the period", f1(end0, "{:+,.1f}"), f1(end1, "{:+,.1f}"),
+         "—" if not np.isfinite(end0) else delta(end0, end1)],
         ["Seats in classes", f"{seats0:,.0f}", f"{seats1:,.0f}", delta(seats0, seats1, "{:+,.0f}")],
         ["Year-end headcount (agents + trainees)", f"{hc0[-1]:,.1f}", f"{hc1[-1]:,.1f}",
          delta(hc0[-1], hc1[-1])],
@@ -3680,13 +3862,17 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
         headline = f"**{lob}**: no change to the staffing position."
     else:
         headline = f"**{lob}**: {_impact_words(a, b, True, moved)}"
-    gaps = int((~known).sum())
+    if changed and np.isfinite(sh0) and abs(sh1 - sh0) >= IMPACT_EPS:
+        headline = headline.rstrip(".") + (f". Shortage over the period: {sh0:,.1f} → {sh1:,.1f} FTE-weeks "
+                     f"({sh1 - sh0:+,.1f}).")
+    gaps = int((in_win & ~(np.isfinite(n0) & np.isfinite(n1))).sum())
+    wsl = slice(win["start"], win["end"])
 
     weekly = pd.DataFrame({
         "Week": weeks, "Required FTE": req, "Staffed FTE — plan": st0,
         "Staffed FTE — scenario": st1, "Net FTE — plan": n0, "Net FTE — scenario": n1,
         "Headcount — plan": hc0, "Headcount — scenario": hc1,
-        "In training or nesting — scenario": pipe1}).round(2)
+        "In training or nesting — scenario": pipe1}).round(2).iloc[wsl].reset_index(drop=True)
 
     # ---- headcount against the typed budget ----
     month = [week_owner_date(w).month for w in weeks]
@@ -3755,8 +3941,13 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
                       "is unknown; they are left out of the staffing figures."
                       if gaps else ""),
         "weekly": weekly, "weekly_formats": SCENARIO_WEEKLY_FORMATS,
-        "chart": {"weeks": weeks, "required": req, "staffed_plan": st0,
-                  "staffed_scenario": st1},
+        "chart": {"weeks": weeks[wsl], "required": req[wsl], "staffed_plan": st0[wsl],
+                  "staffed_scenario": st1[wsl]},
+        "window": {**win, "options": list(SCENARIO_WINDOWS), "label_text": SCENARIO_WINDOW_LABEL,
+                   "help": SCENARIO_WINDOW_HELP},
+        "shortage": {"plan": sh0, "scenario": sh1},
+        "timeline": scenario_timeline(lob, calc, lobs),
+        "timeline_formats": SCENARIO_TIMELINE_FORMATS, "timeline_note": SCENARIO_TIMELINE_NOTE,
         "budget": bud.round(2), "budget_formats": SCENARIO_BUDGET_FORMATS,
         "budget_status": status, "budget_line": budget_line, "budget_notes": notes,
         "over_months": [m for m, _v in over], "definition": SCENARIO_HC_DEFINITION,

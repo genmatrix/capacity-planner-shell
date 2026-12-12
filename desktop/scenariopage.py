@@ -143,9 +143,10 @@ class _BudgetModel(FmtModel):
 
 
 class ScenarioPage(QScrollArea):
-    def __init__(self, session, *, say, on_change, parent=None):
+    def __init__(self, session, *, say, on_change, on_line=None, parent=None):
         super().__init__(parent)
         self.session, self.say, self._on_change = session, say, on_change
+        self._on_line = on_line              # tells the window which line this page is on
         self.stale, self.sv = True, None
         # Keyed by (plan year, line): a scenario belongs to ONE year's calendar
         # (audit 2026-12-12, 1.1 — keyed by line alone, a 2026 class showed up
@@ -168,6 +169,11 @@ class ScenarioPage(QScrollArea):
         row.addWidget(QLabel("Line of business"))
         self.lob_box = QComboBox()
         row.addWidget(self.lob_box)
+        row.addSpacing(18)
+        row.addWidget(QLabel(engine.SCENARIO_WINDOW_LABEL))
+        self.window_box = QComboBox()
+        self.window_box.setToolTip(engine.SCENARIO_WINDOW_HELP)
+        row.addWidget(self.window_box)
         row.addStretch(1)
         lay.addLayout(row)
 
@@ -190,6 +196,20 @@ class ScenarioPage(QScrollArea):
             brow.addWidget(b)
         brow.addStretch(1)
         lay.addLayout(brow)
+        mrow = QHBoxLayout()
+        mrow.addWidget(QLabel("Weeks"))
+        self.shift_weeks = QSpinBox()
+        self.shift_weeks.setRange(-26, 26)
+        self.shift_weeks.setValue(4)
+        self.shift_weeks.setToolTip(engine.SCENARIO_MOVE_HELP)
+        mrow.addWidget(self.shift_weeks)
+        self.move_btn = QPushButton(engine.SCENARIO_MOVE_LABEL)
+        self.move_btn.setToolTip(engine.SCENARIO_MOVE_HELP)
+        self.dup_btn = QPushButton(engine.SCENARIO_DUP_LABEL)
+        for b in (self.move_btn, self.dup_btn):
+            mrow.addWidget(b)
+        mrow.addStretch(1)
+        lay.addLayout(mrow)
         self.class_model = ScenarioModel()
         self.class_table = QTableView()
         self.class_table.setModel(self.class_model)
@@ -197,27 +217,43 @@ class ScenarioPage(QScrollArea):
         self.class_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.class_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.class_table.verticalHeader().setDefaultSectionSize(24)
-        self.class_table.setMinimumHeight(170)
-        self.class_table.setMaximumHeight(240)
+        self.class_table.setFixedHeight(24 * 3 + 30)      # fitted to its rows in _draw
         lay.addWidget(self.class_table)
         self.skipped = _text()
         self.skipped.setObjectName("warn")
         lay.addWidget(self.skipped)
+        # Apply sits with the table it applies (UX review 2026-12-12)
+        arow = QHBoxLayout()
+        self.apply_btn = QPushButton(engine.SCENARIO_APPLY_LABEL)
+        self.apply_btn.setObjectName("primary")
+        arow.addWidget(self.apply_btn)
+        self.apply_note = _note()
+        arow.addWidget(self.apply_note, 1)
+        lay.addLayout(arow)
 
         # ---- staffing ------------------------------------------------------------------
         lay.addWidget(_section("Staffing"))
         self.headline = _text()
         lay.addWidget(self.headline)
+        self.window_note = _note()
+        lay.addWidget(self.window_note)
         self.gaps = _text()
         self.gaps.setObjectName("warn")
         lay.addWidget(self.gaps)
         self.facts_model = FmtModel()
         self.facts_table = _table(self.facts_model)
-        self.facts_table.setFixedHeight(24 * 5 + 30)
+        self.facts_table.setFixedHeight(24 * 7 + 30)
         lay.addWidget(self.facts_table)
         self.chart = ScenarioChart()
         self.chart.setMinimumHeight(260)
         lay.addWidget(self.chart)
+
+        lay.addWidget(_section("Class timeline"))
+        lay.addWidget(_note(engine.SCENARIO_TIMELINE_NOTE))
+        self.timeline_model = FmtModel()
+        self.timeline_table = _table(self.timeline_model)
+        self.timeline_table.setFixedHeight(24 * 3 + 30)
+        lay.addWidget(self.timeline_table)
 
         # ---- headcount against budget -------------------------------------------------------
         lay.addWidget(_section("Headcount against budget"))
@@ -231,14 +267,6 @@ class ScenarioPage(QScrollArea):
         lay.addWidget(self.budget_table)
         lay.addWidget(_note(engine.SCENARIO_HC_DEFINITION))
 
-        arow = QHBoxLayout()
-        self.apply_btn = QPushButton(engine.SCENARIO_APPLY_LABEL)
-        self.apply_btn.setObjectName("primary")
-        arow.addWidget(self.apply_btn)
-        self.apply_note = _note()
-        arow.addWidget(self.apply_note, 1)
-        lay.addLayout(arow)
-
         lay.addWidget(_section("Week by week"))
         self.weekly_model = FmtModel()
         self.weekly_table = _table(self.weekly_model)
@@ -246,7 +274,14 @@ class ScenarioPage(QScrollArea):
         lay.addWidget(self.weekly_table)
         lay.addStretch(1)
 
+        for key, label in engine.SCENARIO_WINDOWS:
+            self.window_box.addItem(label, key)
+        self.window_key = "auto"             # until the planner picks one
         self.lob_box.currentTextChanged.connect(lambda _t: self.refresh(force=True))
+        self.lob_box.activated.connect(self._line_picked)
+        self.window_box.activated.connect(self._window_picked)
+        self.move_btn.clicked.connect(self.move_classes)
+        self.dup_btn.clicked.connect(self.duplicate_classes)
         self.class_model.edited.connect(self._edited)
         self.class_model.refused.connect(self._say_here)
         self.add_btn.clicked.connect(self.add_seats)
@@ -337,7 +372,16 @@ class ScenarioPage(QScrollArea):
         self._draw(self.lob())
 
     def _draw(self, lob: str) -> None:
-        sv = self.sv = self.session.hiring_scenario_view(lob, self.scen_frame(lob))
+        sv = self.sv = self.session.hiring_scenario_view(lob, self.scen_frame(lob),
+                                                         self.window_key)
+        self.window_box.blockSignals(True)
+        self.window_box.setCurrentIndex(self.window_box.findData(sv["window"]["key"]))
+        self.window_box.blockSignals(False)
+        self.window_note.setText(rich(sv["window"]["note"]))
+        rows = len(self.scen_frame(lob))
+        self.class_table.setFixedHeight(24 * min(max(rows, 3), 8) + 30)
+        self.timeline_model.set_table(sv["timeline"], sv["timeline_formats"])
+        self.timeline_table.setFixedHeight(24 * min(max(len(sv["timeline"]), 2), 8) + 30)
         self.class_title.setText(f"Classes — {lob}")
         self.skipped.setText(rich("<br>".join(sv["skipped"])))
         self.skipped.setVisible(bool(sv["skipped"]))
@@ -368,6 +412,39 @@ class ScenarioPage(QScrollArea):
         self._load_classes(lob)
         self._say_here(said)
         self._draw(lob)
+
+    def _line_picked(self, _i: int) -> None:
+        if self._on_line:
+            self._on_line(self.lob())
+
+    def set_line(self, lob: str) -> None:
+        """Follow the window's line (one line context across the app)."""
+        self._fill_lines()               # the box is empty until the page first draws
+        if lob and self.lob_box.findText(lob) >= 0 and lob != self.lob():
+            self.lob_box.blockSignals(True)      # one redraw, and only when on screen
+            self.lob_box.setCurrentText(lob)
+            self.lob_box.blockSignals(False)
+            self.mark_stale()
+            if self.isVisible():
+                self.refresh()
+
+    def _window_picked(self, _i: int) -> None:
+        self.window_key = self.window_box.currentData()
+        self._draw(self.lob())
+
+    def _selected_rows(self) -> list[int]:
+        return sorted({i.row() for i in self.class_table.selectionModel().selectedIndexes()})
+
+    def move_classes(self) -> None:
+        lob = self.lob()
+        df, said = engine.scenario_shift(self.scen_frame(lob), self._selected_rows(),
+                                         self.shift_weeks.value(), lob)
+        self._replace(lob, df, said)
+
+    def duplicate_classes(self) -> None:
+        lob = self.lob()
+        df, said = engine.scenario_duplicate(self.scen_frame(lob), self._selected_rows(), lob)
+        self._replace(lob, df, said)
 
     def add_seats(self) -> None:
         lob = self.lob()

@@ -3022,6 +3022,14 @@ def _hs_act(lob: str, what: str) -> None:
     elif what == "reset":
         ss[k_scen] = engine.scenario_classes(lob)
         ss["_hs_said"] = "Scenario reset to the plan's classes."
+    elif what in ("move", "dup"):
+        rows = [int(str(x).split(" · ")[0].replace("Row ", "")) - 1 for x in ss.get("hs_rows", [])]
+        if what == "move":
+            ss[k_scen], ss["_hs_said"] = engine.scenario_shift(
+                ss[k_scen], rows, ss.get("hs_shift", 0), lob)
+        else:
+            ss[k_scen], ss["_hs_said"] = engine.scenario_duplicate(ss[k_scen], rows, lob)
+        ss["hs_rows"] = []
 
 
 def render_scenarios_page(ro: bool):
@@ -3080,11 +3088,47 @@ def render_scenarios_page(ro: bool):
                 min_value=0.0, max_value=100.0, format="%.1f"),
             "Actual Grads": st.column_config.NumberColumn(min_value=0.0, format="%.1f"),
         })
-    sv = engine.hiring_scenario_view(lob, ss[k_scen])
+    with st.expander("Move or duplicate classes"):
+        _cl = engine._scenario_clean(ss[k_scen], plan_now.columns, keep_blank=True)
+        _opts = [f"Row {i + 1} · {r['Class Start Week'] or 'no start week'} · "
+                 f"{0 if pd.isna(r['Class Size']) else r['Class Size']:g} seats"
+                 for i, r in _cl.iterrows() if not r.isna().all()]
+        if any(x not in _opts for x in ss.get("hs_rows", [])) or ss.get("_hs_rows_lob") != lob:
+            ss["hs_rows"] = []              # the table moved under an old pick, or another line
+        ss["_hs_rows_lob"] = lob
+        m1, m2, m3, m4 = st.columns([2.4, 1, 1.4, 1.6], vertical_alignment="bottom")
+        m1.multiselect("Classes", _opts, key="hs_rows")
+        m2.number_input("Weeks", -26, 26, 4, 1, key="hs_shift", help=engine.SCENARIO_MOVE_HELP)
+        m3.button(engine.SCENARIO_MOVE_LABEL, key="hs_move", on_click=_hs_act,
+                  args=(lob, "move"))
+        m4.button(engine.SCENARIO_DUP_LABEL, key="hs_dup", on_click=_hs_act, args=(lob, "dup"))
+    _wkeys = [k for k, _l in engine.SCENARIO_WINDOWS]
+    _wnow = engine.scenario_window(ss.lobs[lob]["demand"]["Week"].astype(str).tolist())["key"]
+    # The pick lives in a NON-widget key: a keyed widget's own state is dropped
+    # whenever the page is not drawn, and the choice went back to the default.
+    if "hs_window" not in ss:
+        ss["hs_window"] = ss.get("_hs_window_pick") or _wnow
+    ss["_hs_window_pick"] = ss["hs_window"]
+    sv = engine.hiring_scenario_view(lob, ss[k_scen], window=ss["hs_window"])
     for why in sv["skipped"]:
         st.warning(why)
+    # Apply sits with the table it applies (UX review 2026-12-12)
+    if st.button(engine.SCENARIO_APPLY_LABEL, key="hs_apply", type="primary",
+                 disabled=ro or not sv["can_apply"]):
+        ss["_hs_said"] = engine.apply_hiring_scenario(lob, ss[k_scen])["message"]
+        st.rerun()
+    if ro:
+        st.caption("Applying needs edit control or a Sandbox; the scenario itself is yours to "
+                   "change either way.")
+    elif sv["problems"]:
+        st.caption("Fix or remove the classes named above before applying.")
+    elif sv["changed"]:
+        st.caption("Not applied yet — the plan is unchanged until you apply.")
 
     st.subheader("Staffing")
+    st.selectbox(engine.SCENARIO_WINDOW_LABEL, _wkeys, key="hs_window",
+                 format_func=dict(engine.SCENARIO_WINDOWS).get, help=engine.SCENARIO_WINDOW_HELP)
+    st.caption(sv["window"]["note"])
     st.markdown(sv["headline"])
     if sv["gaps_note"]:
         st.warning(sv["gaps_note"])
@@ -3113,6 +3157,11 @@ def render_scenarios_page(ro: bool):
                      alt.Tooltip("FTE:Q", format=",.1f")]),
         height=280)
 
+    st.subheader("Class timeline")
+    st.caption(sv["timeline_note"])
+    st.dataframe(sv["timeline"].style.format(sv["timeline_formats"], na_rep="—"),
+                 hide_index=True, width="stretch", key="hs_timeline")
+
     st.subheader("Headcount against budget")
     st.markdown(sv["budget_line"])
     for n in sv["budget_notes"]:
@@ -3129,17 +3178,6 @@ def render_scenarios_page(ro: bool):
         st.dataframe(sv["weekly"].style.format(sv["weekly_formats"], na_rep="—"),
                      hide_index=True, width="stretch", key="hs_weekly")
 
-    if st.button(engine.SCENARIO_APPLY_LABEL, key="hs_apply", type="primary",
-                 disabled=ro or not sv["can_apply"]):
-        ss["_hs_said"] = engine.apply_hiring_scenario(lob, ss[k_scen])["message"]
-        st.rerun()
-    if ro:
-        st.caption("Applying needs edit control or a Sandbox; the scenario itself is yours to "
-                   "change either way.")
-    elif sv["problems"]:
-        st.caption("Fix or remove the classes named above before applying.")
-    elif sv["changed"]:
-        st.caption("Not applied yet — the plan is unchanged until you apply.")
 
 
 def _impact_table(imp: dict, key: str) -> None:

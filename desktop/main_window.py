@@ -27,7 +27,7 @@ import engine
 import palette
 from . import startup, theme, wheelguard
 from .assumptions import AssumptionsPanel
-from .budgetpage import BudgetPage, FmtModel
+from .budgetpage import BudgetPage, FmtModel, scroll_layout
 from .advisorpage import AdvisorPage
 from .scenariopage import ScenarioPage
 from .changelogpage import ChangeLogPage
@@ -507,7 +507,7 @@ class MainWindow(QMainWindow):
         # The headline tiles belong to the Capacity Plan page: the Executive
         # View carries its own (fuller) set.
         cap_page = QWidget()
-        cpl = QVBoxLayout(cap_page)
+        cpl = scroll_layout(cap_page)
         cpl.setContentsMargins(8, 8, 8, 8)
         cpl.setSpacing(8)
         cpl.addLayout(tiles)
@@ -525,7 +525,8 @@ class MainWindow(QMainWindow):
         self.advisor_page = AdvisorPage(self.session, say=self.say,
                                         on_change=self._advisor_changed)
         self.scenario_page = ScenarioPage(self.session, say=self.say,
-                                          on_change=self._scenario_changed)
+                                          on_change=self._scenario_changed,
+                                          on_line=self._scenario_line)
         self.pages.insertTab(2, self.scenario_page, engine.HIRING_SCENARIOS_PAGE)
         # The Hiring Advisor is HIDDEN (the browser app's HIDDEN_PAGES): its
         # page is built and its checks run, but it is a tab only when asked.
@@ -640,7 +641,21 @@ class MainWindow(QMainWindow):
 
     def _lob_picked(self, _i: int) -> None:
         self._lob_chosen = True          # the planner's own choice: never override it
+        if self.current_lob() != CONSOLIDATED:
+            self.scenario_page.set_line(self.current_lob())
         self.refresh_all()
+
+    def _scenario_line(self, lob: str) -> None:
+        """The Hiring Scenarios page changed line: the window follows, so the
+        toolbar and the page never name two different lines."""
+        # ...but "all LOBs" on the toolbar is the planner's own choice for the
+        # other pages and is never replaced from here (reviewer, 2026-12-12).
+        if (lob and self.lob_box.findText(lob) >= 0 and lob != self.current_lob()
+                and self.current_lob() != CONSOLIDATED):
+            self.lob_box.blockSignals(True)
+            self.lob_box.setCurrentText(lob)
+            self.lob_box.blockSignals(False)
+            self.refresh_all()
 
     def _page_changed(self, _i: int) -> None:
         """The window opens on the Executive View with every line shown. The
@@ -658,6 +673,8 @@ class MainWindow(QMainWindow):
             self.lob_box.setCurrentIndex(max(0, i))
             self.lob_box.blockSignals(False)
             self.refresh_all()
+        if self.pages.currentWidget() is self.scenario_page and self.current_lob() != CONSOLIDATED:
+            self.scenario_page.set_line(self.current_lob())
         self._apply_side()
         self.refresh_exec()
         self.refresh_budget()
