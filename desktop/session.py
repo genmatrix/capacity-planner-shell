@@ -610,8 +610,12 @@ class Session:
         return True
 
     # ---- Real Data (the engine's loaders, wording and actions) ------------------------
-    def real_data_view(self) -> dict:
-        return engine.real_data_view()
+    def real_data_view(self, period: str = engine.MEASURE_PERIOD_DEFAULT) -> dict:
+        return engine.real_data_view(period)
+
+    def calibration_preview(self, meas, lines=None, start_week=None, end_week=None,
+                            shrink: bool = False) -> dict:
+        return engine.calibration_preview(meas, lines, start_week, end_week, shrink)
 
     def reload_feeds(self) -> None:
         """Forget what was loaded and load again from the remembered
@@ -647,16 +651,18 @@ class Session:
             self.autosave()
         return msg
 
-    def apply_measured(self, meas, shrink: bool = False) -> str:
+    def apply_measured(self, meas, shrink: bool = False, lines=None, start_week=None,
+                       end_week=None) -> str:
         """Measured AHT (and, when asked, the shrinkage seed) onto every
         measured line. One undo step."""
         if not self.editable():
             return ""
-        names = [l for l in meas.index if l in self.state.lobs]
+        names = [l for l in meas.index if l in self.state.lobs and (lines is None or l in lines)]
         if not names:
             return ""
         before = self._snapshot(None, whole=names)
-        msg = engine.apply_measured(meas, shrink=shrink)
+        msg = engine.apply_measured(meas, shrink=shrink, lines=names, start_week=start_week,
+                                    end_week=end_week)
         if msg:
             self._did(before, "apply measured values")
         return msg

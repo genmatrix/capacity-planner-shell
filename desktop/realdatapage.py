@@ -41,20 +41,23 @@ class RealDataPage(QWidget):
     def __init__(self, session, *, say, on_change, parent=None):
         super().__init__(parent)
         self.session, self.say, self._on_change = session, say, on_change
-        self.stale, self.rv = True, None
+        self.stale, self.rv, self.pv = True, None, None
         self.map_tables: dict[str, QTableWidget] = {}
         top = QVBoxLayout(self)
         top.setContentsMargins(14, 10, 14, 10)
         top.addWidget(_section(engine.REAL_DATA_TITLE))
         top.addWidget(_note(engine.REAL_DATA_INTRO))
-        # What loaded is the page; where it loads from is set once. Two tabs,
-        # so the table is not three screens below the settings.
+        # Three jobs, three tabs (2026-12-12): read what loaded, calibrate from
+        # it, and — set once — say where it loads from.
         self.inner = QTabWidget()
         top.addWidget(self.inner, 1)
         self.actuals_tab, lay = _scroll_tab()
+        self.cal_tab, cal_lay = _scroll_tab()
         self.setup_tab, setup = _scroll_tab()
-        self.inner.addTab(self.actuals_tab, "Actuals")
+        self.inner.addTab(self.actuals_tab, "Actuals and data quality")
+        self.inner.addTab(self.cal_tab, "Calibration")
         self.inner.addTab(self.setup_tab, "Locations, closures and column mapping")
+        self.period = engine.MEASURE_PERIOD_DEFAULT
 
         # ---- remembered locations ---------------------------------------------------
         loc = QGroupBox("Remembered data locations")
@@ -123,6 +126,15 @@ class RealDataPage(QWidget):
         self.lobs_line = _text()
         lay.addWidget(self.lobs_line)
 
+        self.quality_title = _section(engine.DATA_QUALITY_TITLE)
+        lay.addWidget(self.quality_title)
+        self.quality_line = _text()
+        lay.addWidget(self.quality_line)
+        self.quality_model = FmtModel()
+        self.quality_table = _table(self.quality_model)
+        self.quality_table.setFixedHeight(24 * 4 + 30)
+        lay.addWidget(self.quality_table)
+
         # ---- plan vs actuals ----------------------------------------------------------------
         self.table_title = _section("Plan vs. actuals")
         lay.addWidget(self.table_title)
@@ -132,10 +144,25 @@ class RealDataPage(QWidget):
         lay.addWidget(self.table)
         self.table_caption = _note(engine.PLAN_VS_ACTUALS_CAPTION)
         lay.addWidget(self.table_caption)
+        lay.addStretch(1)
 
         # ---- calibration ------------------------------------------------------------------------
+        lay = cal_lay
         self.cal_title = _section("Calibrate the model from measured data")
         lay.addWidget(self.cal_title)
+        self.cal_empty = _note("Nothing is loaded to measure yet — see the Actuals tab.")
+        lay.addWidget(self.cal_empty)
+        row = QHBoxLayout()
+        self.period_label = QLabel(engine.MEASURE_PERIOD_LABEL)
+        row.addWidget(self.period_label)
+        self.period_box = QComboBox()
+        self.period_box.setToolTip(engine.MEASURE_PERIOD_HELP)
+        for key, label in engine.MEASURE_PERIODS:
+            self.period_box.addItem(label, key)
+        self.period_box.setCurrentIndex(self.period_box.findData(self.period))
+        row.addWidget(self.period_box)
+        row.addStretch(1)
+        lay.addLayout(row)
         self.missing_note = _note()
         lay.addWidget(self.missing_note)
         row = QHBoxLayout()
@@ -151,9 +178,30 @@ class RealDataPage(QWidget):
         lay.addWidget(self.basis_note)
         self.shrink_note = _note(engine.MEASURED_SHRINK_NOTE)
         lay.addWidget(self.shrink_note)
+        row = QHBoxLayout()
+        self.range_labels = [QLabel(t) for t in engine.APPLY_RANGE_LABELS]
+        self.lines_box, self.start_box, self.end_box = QComboBox(), QComboBox(), QComboBox()
+        for lab, box in zip(self.range_labels, (self.lines_box, self.start_box, self.end_box)):
+            row.addWidget(lab)
+            row.addWidget(box)
+            row.addSpacing(12)
+        row.addStretch(1)
+        lay.addLayout(row)
         self.shrink_box = QCheckBox(engine.APPLY_SHRINK_LABEL)
         self.shrink_box.setToolTip(engine.APPLY_SHRINK_HELP)
         lay.addWidget(self.shrink_box)
+        self.preview_title = _section(engine.PREVIEW_TITLE)
+        lay.addWidget(self.preview_title)
+        self.preview_summary = _text()
+        lay.addWidget(self.preview_summary)
+        self.preview_model = FmtModel()
+        self.preview_table = _table(self.preview_model, stretch=False)
+        self.preview_table.setFixedHeight(24 * 4 + 30)
+        lay.addWidget(self.preview_table)
+        self.preview_notes = _text(name="warn")
+        lay.addWidget(self.preview_notes)
+        self.preview_caption = _note(engine.PREVIEW_NOTE)
+        lay.addWidget(self.preview_caption)
         row = QHBoxLayout()
         self.apply_btn = QPushButton(engine.APPLY_MEASURED_LABEL)
         row.addWidget(self.apply_btn)
@@ -165,6 +213,57 @@ class RealDataPage(QWidget):
         self.save_closures_btn.clicked.connect(self.save_closures)
         self.create_btn.clicked.connect(self.create_lobs)
         self.apply_btn.clicked.connect(self.apply_measured)
+        self.period_box.activated.connect(self._period_picked)
+        for box in (self.lines_box, self.start_box, self.end_box):
+            box.activated.connect(lambda _i: self._draw_preview())
+        self.shrink_box.toggled.connect(lambda _on: self._draw_preview())
+
+    ALL_LINES = "All measured lines"
+
+    def _period_picked(self, _i: int) -> None:
+        self.period = self.period_box.currentData()
+        self.refresh(force=True, inputs=False)
+
+    def selection(self) -> dict:
+        """What Apply would use: the lines, the week range and the shrink tick."""
+        cal = (self.rv or {}).get("calibration") or {}
+        pick = self.lines_box.currentText()
+        return {"lines": list(cal.get("in_model", [])) if pick in ("", self.ALL_LINES) else [pick],
+                # an unpicked box is "" (no weeks), never None (the whole year)
+                "start_week": self.start_box.currentData() or "",
+                "end_week": self.end_box.currentData() or "",
+                "shrink": self.shrink_box.isChecked()}
+
+    def _fill_range(self, cal: dict, aw: dict) -> None:
+        names = [self.ALL_LINES] + list(cal["in_model"])
+        if [self.lines_box.itemText(i) for i in range(self.lines_box.count())] != names:
+            keep = self.lines_box.currentText()
+            self.lines_box.clear()
+            self.lines_box.addItems(names)
+            if keep in names:
+                self.lines_box.setCurrentText(keep)
+        weeks = aw["weeks"]
+        if [self.start_box.itemData(i) for i in range(self.start_box.count())] != weeks:
+            for box, default in ((self.start_box, aw["start"]), (self.end_box, aw["end"])):
+                box.clear()
+                for w in weeks:
+                    box.addItem(engine.week_words(w), w)
+                box.setCurrentIndex(box.findData(default))   # -1: nothing ahead, nothing picked
+
+    def _draw_preview(self) -> None:
+        cal = (self.rv or {}).get("calibration")
+        if not cal or cal["meas"].empty or not cal["in_model"]:
+            self.pv = None
+            return
+        sel = self.selection()
+        pv = self.pv = self.session.calibration_preview(cal["meas"], **sel)
+        self.preview_summary.setText(rich(pv["summary"]))
+        self.preview_model.set_table(pv["frame"], pv["formats"])
+        self.preview_table.setFixedHeight(24 * min(max(len(pv["frame"]), 1), 8) + 30)
+        self.preview_notes.setText(rich("<br>".join(pv["notes"])))
+        self.preview_notes.setVisible(bool(pv["notes"]))
+        can = self.session.editable() and not cal["sample"]
+        self.apply_btn.setEnabled(can and pv["can_apply"])
 
     # ---- drawing ----------------------------------------------------------------------
     def mark_stale(self) -> None:
@@ -188,7 +287,7 @@ class RealDataPage(QWidget):
             return
         first = self.rv is None
         self.stale = False
-        rv = self.rv = self.session.real_data_view()
+        rv = self.rv = self.session.real_data_view(self.period)
         if first and (rv["status"] in ("no_mapping", "no_feed") or rv["columns"]["broken"]):
             self.inner.setCurrentWidget(self.setup_tab)     # nothing to read yet: set it up
         if inputs or first:
@@ -209,6 +308,13 @@ class RealDataPage(QWidget):
         can = self.session.editable()
         for w in (self.table_title, self.table, self.table_caption):
             w.setVisible(t is not None)
+        q = rv["quality"]
+        for w in (self.quality_title, self.quality_line, self.quality_table):
+            w.setVisible(q is not None)
+        if q is not None:
+            self.quality_line.setText(rich(q["line"]))
+            self.quality_model.set_table(q["frame"], q["formats"])
+            self.quality_table.setFixedHeight(24 * min(max(len(q["frame"]), 1), 8) + 30)
         if t is not None:
             self.table_model.set_table(t["frame"], t["formats"])
         has_meas = cal is not None and not cal["meas"].empty
@@ -217,7 +323,16 @@ class RealDataPage(QWidget):
         self.create_btn.setVisible(bool(cal and cal["missing"]))
         for w in (self.meas_table, self.shrink_note, self.basis_note):
             w.setVisible(has_meas)
-        self.shrink_box.setVisible(bool(has_meas and cal["in_model"]))
+        applies = bool(has_meas and cal["in_model"])
+        self.cal_empty.setVisible(cal is None)
+        for w in (self.period_label, self.period_box):
+            w.setVisible(cal is not None)
+        for w in (self.shrink_box, self.lines_box, self.start_box, self.end_box,
+                  self.preview_title, self.preview_summary, self.preview_table,
+                  self.preview_caption, *self.range_labels):
+            w.setVisible(applies)
+        if not applies:
+            self.preview_notes.setVisible(False)
         self.apply_btn.setVisible(bool(has_meas and cal["in_model"]))
         if cal is not None:
             self.missing_note.setText(cal["missing_note"])
@@ -228,6 +343,9 @@ class RealDataPage(QWidget):
             self.shrink_box.setEnabled(can and not cal["sample"])
             self.basis_note.setText(rich(cal["basis_note"]))
             self.meas_model.set_table(cal["meas"], cal["formats"])
+            if applies:
+                self._fill_range(cal, rv["apply_weeks"])
+                self._draw_preview()
 
     def _draw_mapping(self, cmv: dict) -> None:
         self.broken.setText(rich(cmv["broken"]))
@@ -336,7 +454,9 @@ class RealDataPage(QWidget):
         if cal and cal["sample"]:
             self.say("Sample data cannot be applied to the plan — set your own data locations.")
             return False
-        msg = self.session.apply_measured(cal["meas"], self.shrink_box.isChecked()) if cal else ""
+        sel = self.selection()
+        msg = self.session.apply_measured(cal["meas"], sel["shrink"], sel["lines"],
+                                          sel["start_week"], sel["end_week"]) if cal else ""
         if not msg:
             self.say("Take edit control or use a Sandbox to change the plan.")
             return False

@@ -742,9 +742,21 @@ def render_real_data_page():
 
     # 4 — Calibrate the model --------------------------------------------
     st.subheader("4 · Calibrate the model from measured data")
-    cal = engine.calibration_view(comb, mapping.lobs)
-    meas = cal["meas"]
     _sample = (map_up is None and _mstate == "sample") or (not s_up and _sstate == "sample")
+    _q = engine.data_quality_view(comb, _sample)
+    st.markdown(f"**{_q['title']}** — {_q['line']}")
+    st.dataframe(_q["frame"].style.format(_q["formats"], na_rep="—"), hide_index=True,
+                 width="stretch")
+    ss = st.session_state
+    _pkeys = [k for k, _l in engine.MEASURE_PERIODS]
+    # The pick lives in a non-widget key so it survives leaving the page.
+    if "rd_period" not in ss:
+        ss["rd_period"] = ss.get("_rd_period_pick") or engine.MEASURE_PERIOD_DEFAULT
+    ss["_rd_period_pick"] = ss["rd_period"]
+    st.selectbox(engine.MEASURE_PERIOD_LABEL, _pkeys, key="rd_period",
+                 format_func=dict(engine.MEASURE_PERIODS).get, help=engine.MEASURE_PERIOD_HELP)
+    cal = engine.calibration_view(comb, mapping.lobs, period=ss["rd_period"])
+    meas = cal["meas"]
     # Both buttons below change the PLAN, so they follow read-only like every
     # other plan input (audit 2026-10-14 #16).
     _ro = not st.session_state.get("editable", False)
@@ -759,11 +771,34 @@ def render_real_data_page():
         st.caption(cal["basis_note"])
         st.caption(cal["shrink_note"])
         if cal["in_model"]:
+            _aw = engine.apply_weeks()
+            _lbl = engine.APPLY_RANGE_LABELS
+            if any(x not in cal["in_model"] for x in ss.get("rd_lines", [])):
+                ss["rd_lines"] = []
+            for _k, _d in (("rd_from", _aw["start"]), ("rd_to", _aw["end"])):
+                if ss.get(_k) not in _aw["weeks"] and not (_k in ss and ss[_k] is None and not _d):
+                    ss[_k] = _d or None         # first draw, or another plan year's calendar
+            r1, r2, r3 = st.columns([2, 1, 1])
+            _lines = r1.multiselect(_lbl[0], cal["in_model"], key="rd_lines",
+                                    placeholder="All measured lines")
+            _from = r2.selectbox(_lbl[1], _aw["weeks"], key="rd_from",
+                                 format_func=engine.week_words)
+            _to = r3.selectbox(_lbl[2], _aw["weeks"], key="rd_to", format_func=engine.week_words)
             # sample data never calibrates a real plan (audit 2026-12-12, 1.6)
             _shr = st.checkbox(cal["shrink_label"], value=False, key="rd_apply_shrink",
                                help=cal["shrink_help"], disabled=_ro or _sample)
-            if st.button(cal["apply_label"], disabled=_ro or _sample):
-                st.session_state["_rd_said"] = engine.apply_measured(meas, shrink=_shr)
+            _sel = dict(lines=_lines or list(cal["in_model"]), start_week=_from or "",
+                        end_week=_to or "")
+            pv = engine.calibration_preview(meas, shrink=_shr, **_sel)
+            st.markdown(f"**{pv['title']}** — {pv['summary']}")
+            if len(pv["frame"]):
+                st.dataframe(pv["frame"].style.format(pv["formats"], na_rep="—"),
+                             hide_index=True, width="stretch")
+            for _n in pv["notes"]:
+                st.warning(_n)
+            st.caption(pv["note"])
+            if st.button(cal["apply_label"], disabled=_ro or _sample or not pv["can_apply"]):
+                st.session_state["_rd_said"] = engine.apply_measured(meas, shrink=_shr, **_sel)
                 st.rerun()
 
 

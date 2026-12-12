@@ -6628,14 +6628,192 @@ SAMPLE_DATA_NOTE = ("**Sample data** — this is the app's built-in one-day exam
                     "figures cannot be applied to the plan.")
 
 
-def calibration_view(comb: pd.DataFrame, mapped_lobs, lobs: dict | None = None) -> dict:
-    """Measured AHT and in-office shrink per line, which mapped lines the
-    model does not have yet, and which measured lines it does."""
+MEASURE_PERIODS = (("last4", "Last 4 complete weeks"), ("last8", "Last 8 complete weeks"),
+                   ("last13", "Last 13 complete weeks"), ("last26", "Last 26 complete weeks"),
+                   ("all", "All complete weeks loaded"))
+MEASURE_PERIOD_DEFAULT = "last8"
+MEASURE_PERIOD_LABEL = "Measure over"
+MEASURE_PERIOD_HELP = ("Which complete weeks of actuals the measured figures use, counted back "
+                       "from each line's latest complete week. Partial weeks never count. The "
+                       "weeks measured are independent of the weeks you apply to.")
+DATA_QUALITY_TITLE = "Data quality"
+PREVIEW_TITLE = "What applying would change"
+PREVIEW_NOTE = ("Computed by the planning engine on a copy of the plan — nothing changes until "
+                "you apply. Required and Net FTE are over the weeks you are applying to.")
+APPLY_RANGE_LABELS = ("Lines", "From week", "Through week")
+
+
+def _period_rows(full: pd.DataFrame, period: str) -> pd.DataFrame:
+    """Each line's last N complete weeks (all of them for "all")."""
+    n = {"last4": 4, "last8": 8, "last13": 13, "last26": 26}.get(period)
+    if n is None or full.empty:
+        return full
+    keep = []
+    for _lob, g in full.groupby("LOB"):
+        wk = sorted(g["Week"].astype(str).unique())[-n:]
+        keep.append(g[g["Week"].astype(str).isin(wk)])
+    return pd.concat(keep) if keep else full
+
+
+def data_quality_view(comb: pd.DataFrame, sample: bool = False) -> dict:
+    """What the loaded actuals can support, per line: the weeks covered, how
+    many are complete, and one status WORD. Nothing here is estimated — a
+    figure that cannot be known from the export is left out, not shown as 0."""
+    full = _drop_partial_weeks(comb)
+    rows = []
+    for lob, g in comb.groupby("LOB"):
+        f = full[full["LOB"] == lob]
+        wk = sorted(g["Week"].astype(str).unique())
+        n_full, n_all = int(f["Week"].nunique()), len(wk)
+        ans = pd.to_numeric(f["Answered Contacts"], errors="coerce").sum(min_count=1) \
+            if "Answered Contacts" in f else np.nan
+        status = ("Sample data" if sample else "No complete week" if n_full == 0 else
+                  "Insufficient history" if n_full < CALIBRATION_MIN_WEEKS else "Ready")
+        rows.append({"LOB": lob, "Earliest week": week_words(wk[0]),
+                     "Latest week": week_words(wk[-1]), "Complete weeks": n_full,
+                     "Partial weeks": n_all - n_full, "Answered (complete weeks)": ans,
+                     "Status": status})
+    frame = pd.DataFrame(rows, columns=["LOB", "Earliest week", "Latest week", "Complete weeks",
+                                        "Partial weeks", "Answered (complete weeks)",
+                                        "Status"])
+    ready = int((frame["Status"] == "Ready").sum()) if len(frame) else 0
+    if sample:
+        line = "**Sample data** — not your team's actuals; nothing here can be applied."
+    elif not len(frame):
+        line = "**No usable data** — nothing was loaded."
+    elif ready == len(frame):
+        line = f"**Ready** — all {len(frame)} line(s) have {CALIBRATION_MIN_WEEKS}+ complete weeks."
+    else:
+        line = (f"**Review** — {ready} of {len(frame)} line(s) have {CALIBRATION_MIN_WEEKS}+ "
+                "complete weeks; the others are a first read, not a settled figure.")
+    if len(frame) and len(full):
+        line += f" Latest complete week: {week_words(str(full['Week'].astype(str).max()))}."
+    return {"title": DATA_QUALITY_TITLE, "frame": frame, "line": line,
+            "formats": {"Complete weeks": "{:,.0f}", "Partial weeks": "{:,.0f}",
+                        "Answered (complete weeks)": "{:,.0f}"}}
+
+
+def apply_weeks(lobs: dict | None = None) -> dict:
+    """The plan weeks a calibration can be applied to, and the defaults: from
+    the first week still ahead (history keeps what it was planned with)
+    through the last week of the plan."""
     lobs = lobs if lobs is not None else _S().lobs
+    weeks = next((d["demand"]["Week"].astype(str).tolist() for d in lobs.values()), [])
+    ahead = _weeks_ahead(weeks)
+    # No week ahead (a year that is over, or its last week): the default is an
+    # EMPTY range, never the whole year — that would rewrite what every past
+    # week was planned with. A planner can still pick past weeks on purpose.
+    return {"weeks": weeks, "start": ahead[0] if ahead else "",
+            "end": weeks[-1] if weeks else ""}
+
+
+def _apply_mask(d: dict, start_week, end_week) -> np.ndarray:
+    """None = unbounded on that side (the whole-year callers); "" = no bound
+    was chosen, which is NO weeks — a missing pick never widens the range."""
+    wk = d["demand"]["Week"].astype(str)
+    if start_week == "" or end_week == "":
+        return np.zeros(len(wk), dtype=bool)
+    lo = str(start_week) if start_week else wk.iloc[0]
+    hi = str(end_week) if end_week else wk.iloc[-1]
+    return ((wk >= lo) & (wk <= hi)).to_numpy()
+
+
+def calibration_preview(meas: pd.DataFrame, lines=None, start_week=None, end_week=None,
+                        shrink: bool = False, lobs: dict | None = None) -> dict:
+    """What `apply_measured` with the same arguments WOULD do, per line, from
+    the real engine on detached copies: AHT now and proposed, average Required
+    FTE and worst Net FTE over the weeks applied to. Pure — the plan is not
+    touched."""
+    lobs = lobs if lobs is not None else _S().lobs
+    names = [l for l in meas.index if l in lobs and (lines is None or l in lines)]
+    rows, notes, weeks_n = [], [], 0
+    for lob in names:
+        d = lobs[lob]
+        mask = _apply_mask(d, start_week, end_week)
+        m_aht = meas.loc[lob].get("Measured AHT (sec)", np.nan)
+        m_shr = meas.loc[lob].get("Measured In-Office Shrink %", np.nan)
+        if not mask.any() or pd.isna(m_aht):
+            continue
+        weeks_n = max(weeks_n, int(mask.sum()))
+        cur = pd.to_numeric(d["demand"]["AHT (sec)"], errors="coerce").to_numpy(dtype=float)
+        trial = {**d, "demand": d["demand"].copy(), "assumptions": dict(d["assumptions"])}
+        trial["demand"].loc[mask, "AHT (sec)"] = round(float(m_aht), 1)
+        if shrink and pd.notna(m_shr):
+            trial["assumptions"]["shrinkage_pct"] = round(float(m_shr), 1)
+        p0, p1 = compute_plan(d), compute_plan(trial)
+
+        def over(p, c, fn):
+            x = pd.to_numeric(p[c], errors="coerce").to_numpy(dtype=float)[mask]
+            x = x[np.isfinite(x)]
+            return float(fn(x)) if len(x) else np.nan
+
+        distinct = int(pd.Series(cur[mask]).dropna().round(1).nunique())
+        rows.append({
+            "LOB": lob, "AHT now (avg)": float(np.nanmean(cur[mask])) if np.isfinite(cur[mask]).any()
+            else np.nan, "AHT proposed": round(float(m_aht), 1),
+            "Avg Required FTE now": over(p0, "Required FTE", np.mean),
+            "Avg Required FTE proposed": over(p1, "Required FTE", np.mean),
+            "Worst Net FTE now": over(p0, "Net FTE", np.min),
+            "Worst Net FTE proposed": over(p1, "Net FTE", np.min),
+            "Weeks changed": int(mask.sum())})
+        if distinct > 1:
+            notes.append(f"**{lob}** has {distinct} different AHT values typed in these weeks; "
+                         "applying replaces them all with one figure.")
+    frame = pd.DataFrame(rows, columns=[
+        "LOB", "AHT now (avg)", "AHT proposed", "Avg Required FTE now", "Avg Required FTE proposed",
+        "Worst Net FTE now", "Worst Net FTE proposed", "Weeks changed"])
+    if len(frame):
+        frame.insert(3, "AHT change", frame["AHT proposed"] - frame["AHT now (avg)"])
+        frame.insert(6, "Required FTE change",
+                     frame["Avg Required FTE proposed"] - frame["Avg Required FTE now"])
+    if shrink and len(frame):
+        blank = {l: int(pd.to_numeric(lobs[l]["demand"]["Shrinkage %"], errors="coerce").isna().sum())
+                 if "Shrinkage %" in lobs[l]["demand"] else len(lobs[l]["demand"])
+                 for l in frame["LOB"]}
+        hit = {l: n for l, n in blank.items() if n}
+        if hit:
+            notes.append("The shrinkage seed is one figure per line: it changes every week whose "
+                         "weekly Shrinkage % is blank, **across the whole year**, not only the "
+                         "weeks chosen here ("
+                         + ", ".join(f"{l}: {n} week(s)" for l, n in hit.items())
+                         + ") — and it is in-office shrinkage only.")
+        still = [l for l, n in blank.items() if not n]
+        if still:
+            notes.append(f"Every week of {', '.join(still)} has its own Shrinkage % typed, so "
+                         "the seed changes nothing in the plan there.")
+    aw = apply_weeks(lobs)
+    lo = aw["weeks"][0] if start_week is None and aw["weeks"] else start_week
+    hi = aw["weeks"][-1] if end_week is None and aw["weeks"] else end_week
+    span = (f"{week_words(lo)} through {week_words(hi)} · {weeks_n} week(s)"
+            if lo and hi and weeks_n else "no weeks")
+    return {"title": PREVIEW_TITLE, "note": PREVIEW_NOTE, "frame": frame, "notes": notes,
+            "lines": names, "span": span, "can_apply": bool(len(frame)),
+            "summary": (f"Applying to **{', '.join(frame['LOB'])}** for {span}."
+                        if len(frame) else
+                        "No plan week is still ahead, so nothing is chosen — pick a From week "
+                        "to change weeks that are already over." if start_week == "" else
+                        "Nothing to apply — pick a measured line and a week "
+                        "range that holds at least one week."),
+            "formats": {c: "{:,.1f}" for c in frame.columns
+                        if c not in ("LOB", "Weeks changed")} | {
+                "AHT change": "{:+,.1f}", "Required FTE change": "{:+,.1f}",
+                "Worst Net FTE now": "{:+,.1f}", "Worst Net FTE proposed": "{:+,.1f}",
+                "Weeks changed": "{:,.0f}"}}
+
+
+def calibration_view(comb: pd.DataFrame, mapped_lobs, lobs: dict | None = None,
+                     period: str = "all") -> dict:
+    """Measured AHT and in-office shrink per line, which mapped lines the
+    model does not have yet, and which measured lines it does. `period` picks
+    each line's last N complete weeks ("all": every complete week loaded)."""
+    lobs = lobs if lobs is not None else _S().lobs
+    if period not in dict(MEASURE_PERIODS):
+        period = "all"
     # COMPLETE weeks only, and each figure as a ratio of TOTALS (audit
     # 2026-12-12, 1.5). It was the plain mean of weekly figures, so a one-day
     # week of 100 calls weighed as much as a full week of 10,000.
-    full = _drop_partial_weeks(comb)
+    full_all = _drop_partial_weeks(comb)
+    full = _period_rows(full_all, period)
     rows = {}
 
     def num(g, c):
@@ -6663,14 +6841,19 @@ def calibration_view(comb: pd.DataFrame, mapped_lobs, lobs: dict | None = None) 
         if r:
             fed = (ok | oks) if (ok.any() or oks.any()) else pd.Series(True, index=g.index)
             r["Weeks used"] = int(g.loc[fed, "Week"].nunique())
+            _wk = sorted(g.loc[fed, "Week"].astype(str))
+            r["From"], r["To"] = week_words(_wk[0]), week_words(_wk[-1])
             rows[lob] = r
     cols = [c for c in ("Measured AHT (sec)", "Measured In-Office Shrink %", "Weeks used",
-                        "Answered contacts") if any(c in r for r in rows.values())]
+                        "From", "To", "Answered contacts") if any(c in r for r in rows.values())]
     meas = pd.DataFrame.from_dict(rows, orient="index").reindex(columns=cols) \
         if rows else pd.DataFrame()
     meas = meas.round({"Measured AHT (sec)": 1, "Measured In-Office Shrink %": 1})
     meas.index.name = "LOB"
-    left_out = int(len(comb) - len(full))
+    left_out = int(len(comb) - len(full_all))
+    want = {"last4": 4, "last8": 8, "last13": 13, "last26": 26}.get(period)
+    have = full_all.groupby("LOB")["Week"].nunique() if len(full_all) else pd.Series(dtype=int)
+    fewer = [l for l in meas.index if want and int(have.get(l, 0)) < want] if len(meas) else []
     thin = [l for l in meas.index if meas.loc[l, "Weeks used"] < CALIBRATION_MIN_WEEKS] \
         if len(meas) else []
     bits = ["Measured over **complete weeks only**: AHT is total handle time ÷ answered "
@@ -6678,11 +6861,17 @@ def calibration_view(comb: pd.DataFrame, mapped_lobs, lobs: dict | None = None) 
     if left_out:
         bits.append(f"{left_out} partial week row(s) are shown above but left out of these "
                     "figures.")
+    if fewer:
+        bits.append(f"**{dict(MEASURE_PERIODS)[period]}** was asked for, but "
+                    + ", ".join(f"{l} has {int(have.get(l, 0))}" for l in fewer)
+                    + " — the figures use the weeks there are.")
     if thin:
         bits.append(f"Fewer than {CALIBRATION_MIN_WEEKS} complete weeks for "
                     + ", ".join(thin) + " — treat as a first read, not a settled figure.")
     missing = [l for l in mapped_lobs if l not in lobs]
     return {"meas": meas, "missing": missing, "basis_note": " ".join(bits),
+            "period": period, "period_options": list(MEASURE_PERIODS),
+            "period_label": MEASURE_PERIOD_LABEL, "period_help": MEASURE_PERIOD_HELP,
             "formats": {"Measured AHT (sec)": "{:,.1f}", "Measured In-Office Shrink %": "{:,.1f}",
                         "Weeks used": "{:,.0f}", "Answered contacts": "{:,.0f}"},
             "shrink_label": APPLY_SHRINK_LABEL, "shrink_help": APPLY_SHRINK_HELP,
@@ -6709,20 +6898,29 @@ def create_lobs_from_mapping(missing, meas: pd.DataFrame, lobs: dict | None = No
             "Capacity Plan page." if made else "")
 
 
-def apply_measured(meas: pd.DataFrame, lobs: dict | None = None, shrink: bool = False) -> str:
+def apply_measured(meas: pd.DataFrame, lobs: dict | None = None, shrink: bool = False,
+                   lines=None, start_week=None, end_week=None) -> str:
     """Write measured AHT to every week for each measured line the model has;
     with `shrink`, also the measured in-office shrink as the shrinkage SEED
     (never the weekly cells). Shrinkage is OFF unless asked (2026-12-12): the
     figure is in-office only, and as a total it drops PTO and absence and
     understates Required."""
     lobs = lobs if lobs is not None else _S().lobs
-    applied = []
-    for lob in [l for l in meas.index if l in lobs]:
+    applied, ranged = [], bool(start_week or end_week)
+    for lob in [l for l in meas.index if l in lobs and (lines is None or l in lines)]:
         a = lobs[lob]
-        if "Measured AHT (sec)" in meas and pd.notna(meas.loc[lob, "Measured AHT (sec)"]):
-            # float, never int: a whole-number column turns the grid
-            # into an integer editor that rejects decimals.
-            a["demand"]["AHT (sec)"] = round(float(meas.loc[lob, "Measured AHT (sec)"]), 1)
+        mask = _apply_mask(a, start_week, end_week)
+        # the SAME test as calibration_preview: a line with no measured AHT is
+        # in neither — its shrinkage seed never changes unannounced
+        if not mask.any() or "Measured AHT (sec)" not in meas \
+                or pd.isna(meas.loc[lob, "Measured AHT (sec)"]):
+            continue
+        # float, never int: a whole-number column turns the grid
+        # into an integer editor that rejects decimals. Only the weeks
+        # asked for: history keeps the AHT it was planned with.
+        col = pd.to_numeric(a["demand"]["AHT (sec)"], errors="coerce").astype(float)
+        col[mask] = round(float(meas.loc[lob, "Measured AHT (sec)"]), 1)
+        a["demand"]["AHT (sec)"] = col
         if shrink and "Measured In-Office Shrink %" in meas and pd.notna(
                 meas.loc[lob, "Measured In-Office Shrink %"]):
             a["assumptions"]["shrinkage_pct"] = round(
@@ -6730,12 +6928,16 @@ def apply_measured(meas: pd.DataFrame, lobs: dict | None = None, shrink: bool = 
         applied.append(lob)
     if not applied:
         return ""
-    return ("Applied measured AHT to every week"
+    aw = apply_weeks(lobs)
+    where = ("every week" if not ranged else
+             f"{week_words(start_week or aw['weeks'][0])} through "
+             f"{week_words(end_week or aw['weeks'][-1])}")
+    return (f"Applied measured AHT to {where}"
             + (", and in-office shrinkage as the shrinkage seed (blank weeks only)," if shrink
                else " (shrinkage left as it was)") + f" for: {', '.join(applied)}.")
 
 
-def real_data_view() -> dict:
+def real_data_view(period: str = MEASURE_PERIOD_DEFAULT) -> dict:
     """The Real Data page from the REMEMBERED locations (no one-off uploads —
     the browser page adds those itself): what is saved, what loaded and what
     the importers said, the plan-vs-actuals table and the calibration. Like
@@ -6755,7 +6957,8 @@ def real_data_view() -> dict:
            "closures": {"text": _format_closure_lines(load_closures()),
                         "weekday": float(wd), "saturday": float(sat)},
            "columns": column_mapping_view(m_files, s_files),
-           "messages": [], "lobs_line": "", "table": None, "calibration": None}
+           "messages": [], "lobs_line": "", "table": None, "calibration": None,
+           "quality": None, "apply_weeks": None}
     msgs = out["messages"]
 
     def report(rep):
@@ -6825,8 +7028,10 @@ def real_data_view() -> dict:
     out["table"] = plan_vs_actuals(sw)
     if out["table"]["truncated"]:
         msgs.append(("warning", out["table"]["truncated"]))
-    out["calibration"] = calibration_view(out["table"]["comb"], mapping.lobs)
+    out["calibration"] = calibration_view(out["table"]["comb"], mapping.lobs, period=period)
     out["calibration"]["sample"] = out["sample"]
+    out["quality"] = data_quality_view(out["table"]["comb"], out["sample"])
+    out["apply_weeks"] = apply_weeks()
     return out
 
 
