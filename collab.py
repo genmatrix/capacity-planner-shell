@@ -1097,12 +1097,22 @@ def next_version(d) -> int:
 _SPLIT_RECHECK: dict = {}
 
 
+def _header_year(j: dict) -> int:
+    """A version header's plan year. A label that is not a year (a damaged
+    file) reads as -1 — no year lists it — instead of taking the listing,
+    and with it startup, down."""
+    try:
+        return int(j.get("plan_year", LEGACY_YEAR))
+    except (TypeError, ValueError):
+        return -1
+
+
 def _publication_split(d) -> tuple[list[dict], list[dict]]:
     """(published, incomplete) version headers, every year. Headers only: no
     plan payload is read; the pointer is read (cached) only for a new-style
     snapshot that nothing later vouches for — normally each year's newest."""
     def _year(j):
-        return int(j.get("plan_year", LEGACY_YEAR))
+        return _header_year(j)
 
     def _replaced(w):
         """The version `w` says it replaced; None = says nothing usable.
@@ -1172,7 +1182,7 @@ def changelog(d, year=None) -> list[dict]:
     snaps = _publication_split(d)[0]
     if year is not None:
         snaps = [j for j in snaps
-                 if int(j.get("plan_year", LEGACY_YEAR)) == int(year)]
+                 if _header_year(j) == int(year)]
     return sorted(snaps, key=lambda j: j["version"], reverse=True)
 
 
@@ -1183,14 +1193,14 @@ def incomplete_publications(d, year=None) -> list[dict]:
     snaps = _publication_split(d)[1]
     if year is not None:
         snaps = [j for j in snaps
-                 if int(j.get("plan_year", LEGACY_YEAR)) == int(year)]
+                 if _header_year(j) == int(year)]
     return sorted(snaps, key=lambda j: j["version"], reverse=True)
 
 
 def predecessor(d, j: dict) -> dict | None:
     """The published version `j` replaced: the one it says it superseded,
     else (older snapshots) the next lower published version of its year."""
-    year = int(j.get("plan_year", LEGACY_YEAR))
+    year = _header_year(j)
     older = [x for x in changelog(d, year) if x["version"] < j["version"]]
     want = j.get("supersedes")
     if j.get("pub") and want is not None:

@@ -1019,39 +1019,111 @@ def _stage_replace(kind: str, **kw) -> None:
                                            _S().get("_run_seq", 0))
 
 
-def _apply_payload(p: dict):
-    """Load a snapshot payload into session as the working plan."""
-    # Not safe by default: a resumed draft or a fresh rollover lives only in
-    # the draft file. Callers loading a stored version call _mark_safe().
-    # Parse FIRST: if a table inside the payload is damaged this raises before
-    # anything in the session has been replaced (it used to raise halfway,
-    # leaving the new horizon over the old frames).
-    _migrate_week_anchor(p)           # before members_actual is read below
-    _parsed = _payload_lobs(p)
-    _S()["_safe_payload"] = None
-    _S()["_capture_safe"] = False
-    _S().n_weeks = p["n_weeks"]
-    _S().plan_year = int(p.get("plan_year", DEFAULT_PLAN_YEAR))
-    _ma = p.get("members_actual")
-    _S()["members_actual"] = (
-        np.array([np.nan if v is None else float(v) for v in _ma], dtype=float)
-        if _ma else None)
-    _S().members_start = p.get("members_start")
-    _S().members_end = p.get("members_end")
-    _S().lobs = _parsed
-    if _S()["members_actual"] is None:
+class PayloadError(ValueError):
+    """A stored payload that cannot be turned into a working plan; the
+    message says which part, in words a planner can act on."""
+
+
+def _payload_number(v, what: str) -> float:
+    """One stored number -> float; None and NaN are an intentional blank.
+    Refuses rather than guesses: text that is not a number is not 0."""
+    if v is None:
+        return float("nan")
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        raise PayloadError(f"{what} is not a number ({str(v)[:30]!r})")
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        raise PayloadError(f"{what} is not a number ({str(v)[:30]!r})") from None
+
+
+def _payload_year(p: dict) -> int:
+    """A stored payload's plan year, read the way `prepare_payload` accepts
+    it (None = the default year, "2026.0" = 2026) — a bare int() on the raw
+    label raises on values the validator has already passed."""
+    raw = p.get("plan_year", DEFAULT_PLAN_YEAR)
+    y = _payload_number(DEFAULT_PLAN_YEAR if raw is None else raw, "its plan year")
+    if not (np.isfinite(y) and float(y).is_integer() and 2000 <= y <= 2100):
+        raise PayloadError(f"its plan year is not a year ({raw!r})")
+    return int(y)
+
+
+def prepare_payload(p: dict) -> dict:
+    """EVERYTHING loading a stored payload converts, done up front and
+    returned — nothing in the session is read or written. `_apply_payload`
+    assigns exactly what this returns and `payload_damage` calls it too, so
+    "it validated" and "it loads" cannot drift apart (final hardening
+    2026-12-11: `members_actual[0] = "corrupt"` validated, was published by a
+    restore, and then failed to load in every fresh session).
+
+    Like the loader always has, it moves an old-boundary plan onto the
+    Wednesday calendar IN PLACE on `p`; pass a copy to keep the original.
+    Raises PayloadError naming the part that is wrong."""
+    if not isinstance(p, dict):
+        raise PayloadError("it is not a plan file")
+    raw_n = p.get("n_weeks")
+    n = _payload_number(raw_n, "its number of weeks")
+    if not (np.isfinite(n) and n > 0 and float(n).is_integer()):
+        raise PayloadError(f"its number of weeks is not a whole number above 0 ({raw_n!r})")
+    n = int(n)
+    year = _payload_year(p)
+    if not isinstance(p.get("lobs"), dict):
+        raise PayloadError("it holds no lines of business")
+    try:
+        _migrate_week_anchor(p)       # before members_actual is read below
+        lobs = _parse_lobs(p)
+    except PayloadError:
+        raise
+    except Exception as e:            # noqa: BLE001
+        raise PayloadError(f"its tables cannot be read as a plan ({type(e).__name__})") from None
+    ma_raw = p.get("members_actual")
+    if ma_raw is None or (isinstance(ma_raw, list) and not ma_raw):
+        ma = None
+    elif not isinstance(ma_raw, list):
+        raise PayloadError("its recorded membership is not a list of weekly values")
+    else:
+        ma = np.array([_payload_number(v, f"its recorded membership for week {i + 1}")
+                       for i, v in enumerate(ma_raw)], dtype=float)
+    ms, me = p.get("members_start"), p.get("members_end")
+    if ms is not None:
+        ms = _payload_number(ms, "its starting membership")
+    if me is not None:
+        me = _payload_number(me, "its year-end membership")
+    if ma is None:
         # Heal: a payload without the series but whose grids still carry it.
         # Without this the org-wide mirror would overwrite those grids with
         # NaN on the very next run.
-        _S()["members_actual"] = _members_actual_from_lobs(
-            _S().lobs)
-    _purge_assumption_widgets()
-    if _S().members_start is None or _S().members_end is None:
-        first = next(iter(_S().lobs.values()), None)
+        ma = _members_actual_from_lobs(lobs)
+    if ms is None or me is None:
+        first = next(iter(lobs.values()), None)
         if first is not None:
-            m = first["demand"]["Members"]
-            _S().members_start = float(m.iloc[0])
-            _S().members_end = float(m.iloc[-1])
+            try:
+                m = first["demand"]["Members"]
+                ms, me = float(m.iloc[0]), float(m.iloc[-1])
+            except Exception:         # noqa: BLE001
+                raise PayloadError("its membership cannot be read from its "
+                                   "weekly inputs") from None
+    return {"n_weeks": n, "plan_year": year, "members_actual": ma,
+            "members_start": ms, "members_end": me, "lobs": lobs}
+
+
+def _apply_payload(p: dict):
+    """Load a snapshot payload into session as the working plan."""
+    # Every conversion that can fail happens in `prepare_payload`, BEFORE the
+    # first session value is replaced: a payload that cannot be loaded leaves
+    # the working plan exactly as it was.
+    prep = prepare_payload(p)
+    # Not safe by default: a resumed draft or a fresh rollover lives only in
+    # the draft file. Callers loading a stored version call _mark_safe().
+    _S()["_safe_payload"] = None
+    _S()["_capture_safe"] = False
+    _S().n_weeks = prep["n_weeks"]
+    _S().plan_year = prep["plan_year"]
+    _S()["members_actual"] = prep["members_actual"]
+    _S().members_start = prep["members_start"]
+    _S().members_end = prep["members_end"]
+    _S().lobs = prep["lobs"]
+    _purge_assumption_widgets()
 
 
 def _plan_year() -> int:
@@ -1248,8 +1320,12 @@ def _available_years() -> list[int]:
     roll into 2027, don't publish yet, switch to 2026 to answer a question —
     without it 2027 would vanish from the list and the only way back to that
     work would be the resume prompt on the next boot."""
-    yrs = {int(j.get("plan_year", DEFAULT_PLAN_YEAR))
-           for j in collab.changelog(_scen())}
+    yrs = set()
+    for j in collab.changelog(_scen()):
+        try:                          # a damaged header's label is not a year
+            yrs.add(int(j.get("plan_year", DEFAULT_PLAN_YEAR)))
+        except (TypeError, ValueError):
+            pass
     yrs.add(_plan_year())
     try:
         user = _S().user
@@ -4502,7 +4578,7 @@ def _scenario_frames(payload) -> tuple[dict, dict]:
         m = first["demand"]["Members"] if first is not None else None
         ms = float(m.iloc[0]) if m is not None else 0.0
         me = float(m.iloc[-1]) if m is not None else 0.0
-    return lobs, {"plan_year": int(payload.get("plan_year", DEFAULT_PLAN_YEAR)),
+    return lobs, {"plan_year": _payload_year(payload),
                   "n_weeks": int(payload["n_weeks"]),
                   "members_start": float(ms or 0.0), "members_end": float(me or 0.0)}
 
@@ -6172,8 +6248,8 @@ def _switch_year_plan(year: int) -> None:
         # outright, the bug `_select_draft` exists to close.
         _sel = _select_draft(None, drop_published=False)
         d = _sel[1] if _sel else None
-        if (d and int(d.get("payload", {}).get("plan_year", 0)) == int(year)
-                and payload_damage(d["payload"], strict=False) is None):
+        if (d and payload_damage(d.get("payload"), strict=False) is None
+                and int(d["payload"].get("plan_year", 0) or 0) == int(year)):
             _apply_payload(d["payload"])
             _S().loaded_version = d.get("base_version")
             _S().pop("_draft_blob", None)   # re-arm the autosave
@@ -6403,23 +6479,47 @@ def payload_damage(payload, compute: bool = True, strict: bool = True) -> str | 
         if not isinstance(d.get("assumptions"), dict):
             return f"the assumptions for {name} are damaged"
     try:
-        lobs = _payload_lobs(p)             # every migration, on the copy
+        # The loader's own preparation, on the copy: every migration and
+        # every conversion `_apply_payload` will make.
+        prep = prepare_payload(p)
+    except PayloadError as e:
+        return str(e)
     except Exception as e:                  # noqa: BLE001
         return f"it cannot be read as a plan ({type(e).__name__})"
-    n, ref = int(p["n_weeks"]), None
+    lobs, n, year = prep["lobs"], prep["n_weeks"], prep["plan_year"]
+    if strict:
+        # A NEW version stores its year as a whole number or not at all (old
+        # files): publishing reads the raw label, and null or "2026.0" — which
+        # still open for reading — would fail there, after validation.
+        if "plan_year" in p and (isinstance(p["plan_year"], bool)
+                                 or not isinstance(p["plan_year"], int)):
+            return f"its plan year is not stored as a whole number ({p['plan_year']!r})"
+        for what, v in (("its starting membership", prep["members_start"]),
+                        ("its year-end membership", prep["members_end"])):
+            if v is not None and not (np.isfinite(v) and v >= 0):
+                return f"{what} is not a usable number ({v!r})"
+        ma_ = prep["members_actual"]
+        if ma_ is not None and (np.isinf(ma_).any() or (ma_[np.isfinite(ma_)] < 0).any()):
+            return "its recorded membership holds a value that is not a member count"
+        # THE calendar: the engine's own weeks for that year and horizon.
+        # Lines agreeing with each other proves nothing — a week repeated in
+        # every line agrees perfectly. (A payload whose WHOLE calendar belongs
+        # to another year has its own refusal, `_payload_year_mismatch`,
+        # worded for that case; it is not re-judged here.)
+        want = ([w.isoformat() for w in week_starts(n, year)]
+                if _payload_year_mismatch(p) is None else None)
     for name, d in lobs.items():
         if strict:
-            wk = d["demand"]["Week"].astype(str).str[:10].tolist()
             for kind in ("demand", "roster"):
                 if len(d[kind]) != n:
                     return (f"the {_FRAME_WORDS[kind]} table for {name} has "
                             f"{len(d[kind])} weeks where the plan says {n}")
-            if d["roster"]["Week"].astype(str).str[:10].tolist() != wk:
-                return f"the roster for {name} is on different weeks from its weekly inputs"
-            if ref is None:
-                ref = wk
-            elif wk != ref:
-                return f"{name} is on a different calendar from the other lines"
+                got = d[kind]["Week"].astype(str).str[:10].tolist()
+                if want is not None and got != want:
+                    i = next(k for k in range(n) if got[k] != want[k])
+                    return (f"the weeks in the {_FRAME_WORDS[kind]} table for {name} "
+                            f"are not the {year} plan calendar: row {i + 1} is "
+                            f"{got[i]!r} where the week of {want[i]} belongs")
         if compute:
             try:
                 compute_plan(d)
@@ -6846,7 +6946,7 @@ def publication_refusal(payload: dict, doing: str, source: dict | None = None
                 f"{doing}. The team plan, your work and your draft are unchanged."
                 + (" Pick another version, or open a healthy one in a Sandbox and "
                    "publish that." if source else ""))
-    pyear = int(payload.get("plan_year", DEFAULT_PLAN_YEAR))
+    pyear = _payload_year(payload)        # after payload_damage: cannot raise
     if pyear != year:
         return (f"Refusing: that plan belongs to {pyear}, and this window is "
                 f"working on {year}. Switch to {pyear} and take control of it.")
