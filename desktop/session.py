@@ -485,10 +485,12 @@ class Session:
     def set_sandbox(self, on: bool) -> None:
         self.state.sandbox = bool(on)
 
-    def _snapshot(self, lob: str | None, others=(), rosters=()) -> dict:
+    def _snapshot(self, lob: str | None, others=(), rosters=(), whole=()) -> dict:
         """`others`: further LOBs whose demand grid and seasonality source the
         action also changes (a week-of-month profile applied to every line).
-        `rosters`: further LOBs whose roster it changes (an interim's donor)."""
+        `rosters`: further LOBs whose roster it changes (an interim's donor).
+        `whole`: further LOBs it changes throughout (measured values applied
+        to every line that has them)."""
         s = self.state
         ma = s.get("members_actual")
         snap = {"lob": lob,
@@ -497,6 +499,9 @@ class Session:
                            for o in others if o != lob and o in s.lobs},
                 "rosters": {o: s.lobs[o]["roster"].copy()
                             for o in rosters if o != lob and o in s.lobs},
+                "whole": {o: ({k: s.lobs[o][k].copy() for k in ("demand", "roster", "nh")},
+                              copy.deepcopy(s.lobs[o]["assumptions"]))
+                          for o in whole if o != lob and o in s.lobs},
                 "members_start": s.get("members_start"),
                 "members_end": s.get("members_end"),
                 "members_actual": None if ma is None else ma.copy()}
@@ -524,6 +529,12 @@ class Session:
         for o, frame in snap.get("rosters", {}).items():
             if o in s.lobs:
                 s.lobs[o]["roster"] = frame.copy()
+        for o, (frames, assumptions) in snap.get("whole", {}).items():
+            if o in s.lobs:
+                for k, frame in frames.items():
+                    s.lobs[o][k] = frame.copy()
+                s.lobs[o]["assumptions"].clear()      # in place: widgets hold this dict
+                s.lobs[o]["assumptions"].update(copy.deepcopy(assumptions))
 
     def _did(self, before: dict, label: str) -> None:
         before["label"] = label
@@ -598,6 +609,57 @@ class Session:
         self._did(before, "week notes")
         return True
 
+    # ---- Real Data (the engine's loaders, wording and actions) ------------------------
+    def real_data_view(self) -> dict:
+        return engine.real_data_view()
+
+    def reload_feeds(self) -> None:
+        """Forget what was loaded and load again from the remembered
+        locations (after they, or the column mapping, changed)."""
+        for k in ("acd_weekly", "_acd_raw", "_acd_roll_sig", "_feed_errors", "_feed_perf"):
+            self.state.pop(k, None)
+        engine.autoload_feeds()
+        self.recompute()
+
+    def save_data_locations(self, paths: dict) -> None:
+        """Team config, like the browser page: not gated on edit control."""
+        engine.save_data_paths({k: str(v or "").strip() for k, v in paths.items()})
+        self.reload_feeds()
+
+    def save_closures(self, text: str, weekday: float, saturday: float) -> dict:
+        res = engine.save_closures(text, weekday, saturday)
+        if res["ok"]:
+            self.recompute()                 # a closure is a supply fact
+        return res
+
+    def save_column_mapping(self, view: dict, picks: dict) -> None:
+        engine.save_column_mapping(view, picks)
+        self.reload_feeds()
+
+    def create_lobs_from_mapping(self, missing, meas) -> str:
+        """Adds lines to the working plan. Not an undo step (undo restores
+        lines, it does not remove them); the earlier steps stay valid."""
+        if not self.editable():
+            return ""
+        msg = engine.create_lobs_from_mapping(missing, meas)
+        if msg:
+            self.recompute()
+            self.autosave()
+        return msg
+
+    def apply_measured(self, meas) -> str:
+        """Measured AHT and shrinkage seed onto every measured line. One undo step."""
+        if not self.editable():
+            return ""
+        names = [l for l in meas.index if l in self.state.lobs]
+        if not names:
+            return ""
+        before = self._snapshot(None, whole=names)
+        msg = engine.apply_measured(meas)
+        if msg:
+            self._did(before, "apply measured values")
+        return msg
+
     # ---- Hiring Advisor (the engine's solvers and wording) -------------------------
     def advisor_view(self, donor: str | None = None, template: dict | None = None) -> dict:
         return engine.advisor_view(donor, template)
@@ -634,7 +696,8 @@ class Session:
         if not src or not self.editable():
             return None
         snap = src.pop()
-        now = self._snapshot(snap["lob"], snap.get("others", ()), snap.get("rosters", ()))
+        now = self._snapshot(snap["lob"], snap.get("others", ()), snap.get("rosters", ()),
+                             snap.get("whole", ()))
         now["label"] = snap["label"]
         dst.append(now)
         self._restore(snap)

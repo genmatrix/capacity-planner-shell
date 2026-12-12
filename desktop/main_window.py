@@ -30,6 +30,7 @@ from .assumptions import AssumptionsPanel
 from .budgetpage import BudgetPage, FmtModel
 from .advisorpage import AdvisorPage
 from .changelogpage import ChangeLogPage
+from .realdatapage import RealDataPage
 from .charts import AttritionTrendChart, DemandSupplyChart, MonthBarsChart, basis_note
 from .execview import ExecView
 from .frames import FrameModel
@@ -524,6 +525,9 @@ class MainWindow(QMainWindow):
                                         on_change=self._advisor_changed)
         self.pages.insertTab(2, self.advisor_page, "Hiring Advisor")
         self.pages.addTab(self.budget_page, "Budget")
+        self.realdata_page = RealDataPage(self.session, say=self.say,
+                                          on_change=self._realdata_changed)
+        self.pages.addTab(self.realdata_page, "Real Data")
         self.changelog_page = ChangeLogPage(self.session, say=self.say, export=self._export)
         self.pages.addTab(self.changelog_page, "Change log")
         self.pages.currentChanged.connect(self._page_changed)
@@ -654,7 +658,8 @@ class MainWindow(QMainWindow):
     def _side_default(self, page: int) -> bool:
         # Hidden on the two pages that are read, not edited: the Executive View
         # and the Change log (its tables need the width).
-        return self.pages.widget(page) not in (self.exec_view, self.changelog_page)
+        return self.pages.widget(page) not in (self.exec_view, self.changelog_page,
+                                               self.realdata_page)
 
     def _apply_side(self) -> None:
         page = self.pages.currentIndex()
@@ -1149,7 +1154,16 @@ class MainWindow(QMainWindow):
         self.budget_page.mark_stale()
         self.changelog_page.mark_stale()
         self.advisor_page.mark_stale()
+        self.realdata_page.mark_stale()
         self.refresh_budget()
+
+    def _realdata_changed(self, feeds: bool = False, lines: bool = False) -> None:
+        """The Real Data page saved team config or changed the plan."""
+        if lines:
+            self._fill_pickers()             # new lines of business
+        self.after_edit()
+        if feeds:
+            self._feeds_loaded()
 
     def _advisor_changed(self) -> None:
         """The Hiring Advisor booked an interim or a class plan."""
@@ -1162,6 +1176,8 @@ class MainWindow(QMainWindow):
             self.budget_page.refresh()
         if self.pages.currentWidget() is self.advisor_page:
             self.advisor_page.refresh()
+        if self.pages.currentWidget() is self.realdata_page:
+            self.realdata_page.refresh(inputs=False)
         if self.pages.currentWidget() is self.changelog_page:
             self.changelog_page.refresh()
 

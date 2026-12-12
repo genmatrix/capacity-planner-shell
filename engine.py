@@ -224,10 +224,8 @@ _BUILD_ID: list = []
 
 
 def _real_data(page: bool = True) -> str:
-    """How to name the Real Data page to the planner. The desktop app has no
-    such page yet, so there it is "Real Data in the browser app"."""
-    if _S().get("_app_name") == "desktop":
-        return "Real Data in the browser app"
+    """How to name the Real Data page to the planner — the same in both apps
+    since the desktop gained the page (2026-12-12)."""
     return "the Real Data page" if page else "Real Data"
 
 
@@ -5842,6 +5840,346 @@ def _autoload_feeds_inner():
     perf["total_s"] = time.perf_counter() - t_all
     _S()["_feed_perf"] = perf
     _S()["_feed_errors"] = errors
+
+
+# ---- the Real Data PAGE: data, wording and actions for both apps ---------------
+REAL_DATA_TITLE = "Real Data — ACD actuals"
+REAL_DATA_INTRO = (
+    "The ACD export measures what actually happened: contacts offered and "
+    "answered, handle time, service level, abandons, staffed time and "
+    "shrinkage. This page maps it to your lines of business, checks it "
+    "against the planner's model, and lets you replace guessed "
+    "AHT/shrinkage with measured values. The WFM forecast feed was retired "
+    "on 2026-07-31 — it is an OPERATIONAL plan, and setting it beside a "
+    "long-range capacity plan invited comparisons that confused more than "
+    "they informed.")
+DATA_LOCATIONS_NOTE = (
+    "Point each feed at its permanent home — a **file**, a **folder** of "
+    "CSVs, or a **pattern** like `/Volumes/ACD/2026-*.csv`. Saved to "
+    "`data_paths.json` next to the app, so on the share the whole team gets "
+    "them and nobody re-attaches files.")
+DATA_LOCATION_FIELDS = [("mapping", "Skill mapping file"),
+                        ("acd", "ACD split export — file / folder / pattern")]
+CLOSURES_NOTE = (
+    "Days the center is CLOSED or open SHORT hours, org-wide. Two "
+    "things follow from an entry: the week's supply drops by the hours "
+    "lost (the plan's 'Closure Discount' row — a closed Thursday on a "
+    "64-hour queue is 12/64 of that week's Staffed FTE), and a full "
+    "closure keeps the week counted as COMPLETE in benchmarks, "
+    "variance and seasonality instead of excluded as a truncated "
+    "export. One entry per line: `YYYY-MM-DD` = closed all day; "
+    "`YYYY-MM-DD 7` = open 7 hours that day (Christmas Eve). Paste a "
+    "column straight from Excel. Team-shared (`holidays.json` next to "
+    "the app).")
+CLOSURES_WEEKDAY_HELP = ("A normal Mon-Fri day (07:00-19:00 = 12). "
+                         "What a weekday closure costs.")
+CLOSURES_SATURDAY_HELP = ("A normal Saturday (09:00-13:00 = 4). A queue "
+                          "whose Open hours/week has no Saturday in it "
+                          "loses nothing to a Saturday closure.")
+COLUMN_MAPPING_NOTE = (
+    "The app works in canonical field names. Any export (ACD, "
+    "NICE IEX, a hand-built CSV) works once its columns are mapped "
+    "here — **map once, remembered for the team** (`field_maps.json`). "
+    "Blank = auto-detect by name/alias, which is why the current "
+    "exports need no mapping. Extra columns are always ignored.")
+ACD_TOGGLES_NOTE = ("ACD numbers here honor the split include/exclude and AUX "
+                    "shrink toggles from the Shrinkage page — one shrinkage "
+                    "truth everywhere.")
+ACD_TRUNCATED_WARNING = (
+    "⚠️ Some weeks are **truncated** — fewer days than that queue normally "
+    "operates (see *Days Covered*; a 5-day queue's complete week is 5). "
+    "Totals for those weeks reflect only the days present.")
+PLAN_VS_ACTUALS_CAPTION = (
+    "Compared in FTE available to take calls. **Actual Staffed FTE** is "
+    "logged-in time ÷ paid hours; **Staffed available** takes the AUX "
+    "share out of it (measured). **Required available** is the plan's "
+    "Required FTE × (1 − that week's shrinkage) — payroll heads turned "
+    "into heads on the phones. Net = available actual − available "
+    "required. Weeks outside the plan horizon show a dash.")
+MEASURED_SHRINK_NOTE = (
+    "In-office shrink is AUX ÷ staffed time — it excludes out-of-office "
+    "(PTO, absence). Layer OOO on top before trusting it as total shrinkage.")
+APPLY_MEASURED_LABEL = "Apply measured AHT & shrinkage to matching model LOBs"
+
+
+def save_closures(text: str, weekday_hours: float, saturday_hours: float) -> dict:
+    """The closure editor's Save, for both apps: parse, apply to this session,
+    write the team file. {ok, tone, message}; a bad line saves NOTHING."""
+    good, bad = _parse_closure_lines(text)
+    if bad:
+        return {"ok": False, "tone": "error", "message":
+                "Not `YYYY-MM-DD` or `YYYY-MM-DD hours-open` (0-24): "
+                + ", ".join(bad[:5]) + ("…" if len(bad) > 5 else "")
+                + " — nothing saved."}
+    _S()["closures"] = good
+    _S()["hours_pattern"] = (float(weekday_hours), float(saturday_hours))
+    try:
+        collab._atomic_write(
+            _holidays_path(),
+            json.dumps({
+                "closures": [d if h <= 0 else {"date": d, "open_hours": h}
+                             for d, h in sorted(good.items())],
+                "weekday_hours": float(weekday_hours),
+                "saturday_hours": float(saturday_hours),
+            }, indent=2))
+    except OSError as exc:
+        return {"ok": True, "tone": "warning", "message":
+                "Applied this session, but couldn't save to "
+                f"the share ({exc.__class__.__name__}) — will "
+                "retry when it's back."}
+    npart = sum(1 for h in good.values() if h > 0)
+    return {"ok": True, "tone": "success", "message":
+            f"Saved {len(good)} closure(s)"
+            + (f" ({npart} partial day(s))" if npart else "")
+            + " — applied everywhere immediately."}
+
+
+def column_mapping_view(m_files, s_files) -> dict:
+    """What the column mapper shows, per feed: each canonical field, whether
+    it is required, the source column it resolves to and how. `broken` names
+    required fields no column resolves to. Works on headers only, so a file
+    that cannot be loaded can still be mapped."""
+    fmaps = load_field_maps()
+    feeds = []
+    broken = []
+    for feed, label, files in (("mapping", "Skill-mapping file (split/queue → LOB)", m_files),
+                               ("acd", "ACD / actuals feed", s_files)):
+        entry = {"feed": feed, "label": label, "loaded": bool(files), "headers": [],
+                 "frame": pd.DataFrame(), "canon": {}}
+        if files:
+            hdrs = sx.peek_headers(files)
+            probe = pd.DataFrame(columns=hdrs)
+            _, resolved, missing, _auto = sx.resolve_columns(probe, feed, fmaps.get(feed))
+            if missing and hdrs:          # an unreadable file is reported by its loader
+                broken.append((feed, missing))
+            saved = dict(fmaps.get(feed) or {})
+            rows = []
+            for canon, required, _al in sx.FIELDS[feed]:
+                cur = saved.get(canon) or resolved.get(canon) or ""
+                how = ("saved" if saved.get(canon) else
+                       "auto" if canon in resolved else
+                       ("MISSING" if required else "—"))
+                # Plain-English field names (user 2026-07-15) — planners
+                # shouldn't decode vendor-column jargon like Forecasted_CV.
+                entry["canon"][sx.field_label(canon)] = canon
+                rows.append({"Field": sx.field_label(canon),
+                             "Required": "yes" if required else "no",
+                             "Source column": cur, "Status": how})
+            entry["headers"], entry["frame"] = hdrs, pd.DataFrame(rows)
+        feeds.append(entry)
+    return {"feeds": feeds, "note": COLUMN_MAPPING_NOTE,
+            "title": "Column mapping — use any system's export",
+            "broken": ("Unmapped required field(s): "
+                       + " · ".join(f"**{f}** → " + ", ".join(sx.field_label(x) for x in m)
+                                    for f, m in broken)
+                       + ". Open Column mapping below and point them at this "
+                         "file's columns." if broken else "")}
+
+
+def save_column_mapping(view: dict, picks: dict) -> None:
+    """Save the mapper. `picks` = {feed: {field label: source column}}; a
+    blank pick means auto-detect. Feeds with no file loaded keep what they had."""
+    new_maps = dict(load_field_maps())
+    for entry in view["feeds"]:
+        if entry["feed"] in picks:
+            new_maps[entry["feed"]] = {entry["canon"][lab]: col
+                                       for lab, col in picks[entry["feed"]].items()
+                                       if col and lab in entry["canon"]}
+    save_field_maps(new_maps)
+
+
+def plan_vs_actuals(weekly: pd.DataFrame, lobs: dict | None = None) -> dict:
+    """The Real Data table: the ACD weekly rollup beside the plan's own
+    requirement, in FTE AVAILABLE TO TAKE CALLS (the ACD's staffed time is
+    logged-in time, the plan's Required FTE is payroll heads, so a raw
+    comparison read "short" by the out-of-office share every week). Returns
+    the widened frame (`comb`), the table to show with its formats, the
+    truncated-weeks warning ('' when none) and the per-line chart frame."""
+    lobs = lobs if lobs is not None else _S().lobs
+    comb = weekly.copy()
+    norm = comb.groupby("LOB")["Days Covered"].transform(
+        lambda x: x.mode().max())   # each queue's normal operating days/week
+    norm = norm - _holiday_allowance(comb["Week"])   # closures aren't partial
+    truncated = bool((comb["Days Covered"] < norm).any())
+    plan_req = {}
+    for lob, d in lobs.items():
+        pf = compute_plan(d)
+        av = 1 - _weekly_assumption(d["demand"], "Shrinkage %",
+                                    d["assumptions"].get("shrinkage_pct", 32.0),
+                                    len(pf)) / 100
+        plan_req[lob] = dict(zip(pf["Week"], pf["Required FTE"].to_numpy(dtype=float) * av))
+    comb["Required available (plan)"] = [
+        round(plan_req.get(r["LOB"], {}).get(r["Week"], np.nan), 1)
+        for _, r in comb.iterrows()]
+    comb["Staffed available (actual)"] = (
+        comb["Actual Staffed FTE"] * (1 - comb.get("In-Office Shrink %", np.nan) / 100)).round(1)
+    comb["Net available (actual − plan)"] = (
+        comb["Staffed available (actual)"] - comb["Required available (plan)"]).round(1)
+    show_cols = ["LOB", "Week", "Days Covered", "Actual Contacts",
+                 "Actual AHT (sec)", "Actual SL %", "Abandon %",
+                 "Actual ASA (sec)", "Occupancy % (actual)",
+                 "Actual Staffed FTE", "In-Office Shrink %",
+                 "Staffed available (actual)", "Required available (plan)",
+                 "Net available (actual − plan)"]
+    show = comb[[c for c in show_cols if c in comb.columns]]
+    fmt = {c: "{:,.0f}" for c in ["Actual Contacts", "Actual AHT (sec)",
+                                  "Actual ASA (sec)"] if c in show.columns}
+    fmt.update({c: "{:,.1f}" for c in
+                ["Actual Staffed FTE", "In-Office Shrink %", "Staffed available (actual)",
+                 "Required available (plan)", "Net available (actual − plan)",
+                 "Actual SL %", "Abandon %", "Occupancy % (actual)"] if c in show.columns})
+    chart = comb.groupby("LOB")[["Required available (plan)",
+                                 "Staffed available (actual)"]] \
+        .sum(min_count=1)   # all-missing stays a gap, never a 0-height bar
+    return {"comb": comb, "frame": show, "formats": fmt, "chart": chart,
+            "truncated": ACD_TRUNCATED_WARNING if truncated else "",
+            "caption": PLAN_VS_ACTUALS_CAPTION}
+
+
+def calibration_view(comb: pd.DataFrame, mapped_lobs, lobs: dict | None = None) -> dict:
+    """Measured AHT and in-office shrink per line, which mapped lines the
+    model does not have yet, and which measured lines it does."""
+    lobs = lobs if lobs is not None else _S().lobs
+    agg = {}
+    if "Actual AHT (sec)" in comb:
+        agg["Measured AHT (sec)"] = ("Actual AHT (sec)", "mean")
+    if "In-Office Shrink %" in comb:
+        agg["Measured In-Office Shrink %"] = ("In-Office Shrink %", "mean")
+    meas = comb.groupby("LOB").agg(**agg).round(1) if agg else pd.DataFrame()
+    missing = [l for l in mapped_lobs if l not in lobs]
+    return {"meas": meas, "missing": missing,
+            "missing_note": (f"These mapped LOBs aren't in the model yet: {', '.join(missing)}"
+                             if missing else ""),
+            "create_label": f"Create {len(missing)} model LOB(s) from mapping",
+            "in_model": [l for l in meas.index if l in lobs],
+            "shrink_note": MEASURED_SHRINK_NOTE, "apply_label": APPLY_MEASURED_LABEL}
+
+
+def create_lobs_from_mapping(missing, meas: pd.DataFrame, lobs: dict | None = None) -> str:
+    """Add a blank line for each mapped LOB the model lacks, seeded with its
+    measured AHT when there is one. Working plan only."""
+    lobs = lobs if lobs is not None else _S().lobs
+    made = [l for l in missing if l not in lobs]
+    for l in made:
+        aht = 400.0
+        if not meas.empty and "Measured AHT (sec)" in meas and l in meas.index \
+                and pd.notna(meas.loc[l, "Measured AHT (sec)"]):
+            aht = float(meas.loc[l, "Measured AHT (sec)"])
+        lobs[l] = make_blank_lob(_S().n_weeks, aht)
+    return (f"Created {len(made)} LOB(s). Enter Members & CPM on the "
+            "Capacity Plan page." if made else "")
+
+
+def apply_measured(meas: pd.DataFrame, lobs: dict | None = None) -> str:
+    """Write measured AHT to every week, and measured in-office shrink as the
+    shrinkage SEED, for each measured line the model has. The seed, never the
+    weekly cells: the figure is in-office only, and writing it over the weeks
+    would drop out-of-office time and understate Required."""
+    lobs = lobs if lobs is not None else _S().lobs
+    applied = []
+    for lob in [l for l in meas.index if l in lobs]:
+        a = lobs[lob]
+        if "Measured AHT (sec)" in meas and pd.notna(meas.loc[lob, "Measured AHT (sec)"]):
+            # float, never int: a whole-number column turns the grid
+            # into an integer editor that rejects decimals.
+            a["demand"]["AHT (sec)"] = float(round(float(
+                meas.loc[lob, "Measured AHT (sec)"])))
+        if "Measured In-Office Shrink %" in meas and pd.notna(
+                meas.loc[lob, "Measured In-Office Shrink %"]):
+            a["assumptions"]["shrinkage_pct"] = round(
+                float(meas.loc[lob, "Measured In-Office Shrink %"]), 1)
+        applied.append(lob)
+    return (f"Applied measured AHT to every week, and in-office "
+            f"shrinkage as the shrinkage seed (blank weeks only), for: "
+            f"{', '.join(applied)}." if applied else "")
+
+
+def real_data_view() -> dict:
+    """The Real Data page from the REMEMBERED locations (no one-off uploads —
+    the browser page adds those itself): what is saved, what loaded and what
+    the importers said, the plan-vs-actuals table and the calibration. Like
+    the page always has, it leaves the weekly rollup in the session
+    (`acd_weekly`) so every actuals overlay uses what is shown here.
+
+    `messages` are (tone, text) in page order — error / warning / info / note."""
+    saved = load_data_paths()
+    _ensure_closures_loaded()
+    wd, sat = load_hours_pattern()
+    m_files, s_files = _feed_sources_from_saved(saved)
+    out = {"title": REAL_DATA_TITLE, "intro": REAL_DATA_INTRO, "status": "ok",
+           "locations": {k: saved.get(k, "") for k, _ in DATA_LOCATION_FIELDS},
+           "closures": {"text": _format_closure_lines(load_closures()),
+                        "weekday": float(wd), "saturday": float(sat)},
+           "columns": column_mapping_view(m_files, s_files),
+           "messages": [], "lobs_line": "", "table": None, "calibration": None}
+    msgs = out["messages"]
+
+    def report(rep):
+        msgs.extend(("error", e) for e in rep.errors)
+        msgs.extend(("warning", w) for w in rep.warnings)
+        msgs.extend(("note", "ℹ️ " + n) for n in rep.notes)
+
+    map_cfg, s_cfg = resolve_data_path("mapping", saved), resolve_data_path("acd", saved)
+    if saved.get("mapping") and not map_cfg:
+        msgs.append(("warning", "Remembered mapping location matches no file — share "
+                                f"offline or path moved? `{saved['mapping']}`"))
+    if not m_files:
+        msgs.append(("info", "No skill mapping file found — set its location above "
+                             "(columns: Skill_ID, Line_of_Business, Queue_Name)."))
+        out["status"] = "no_mapping"
+        return out
+    msgs.append(("note", f"Loaded from remembered location: **{map_cfg[0]}**" if map_cfg
+                 else "Auto-loaded **Skill_Mapping.csv** from the app folder."))
+    fmaps = load_field_maps()
+    msig = _files_sig(m_files)        # the boot load's key: one parse, shared
+    mapping, rep = _cached_mapping(msig, json.dumps(fmaps.get("mapping") or {}))
+    report(rep)
+    if not rep.ok:
+        out["status"] = "mapping_error"
+        return out
+    out["lobs_line"] = "**Lines of business:** " + ", ".join(mapping.lobs)
+    if saved.get("acd") and not s_cfg:
+        msgs.append(("warning", f"Remembered ACD location matches no file: `{saved['acd']}`"))
+    if not s_files:
+        msgs.append(("info", "No ACD export found — set its location above to continue."))
+        out["status"] = "no_feed"
+        return out
+    msgs.append(("note", f"Loaded **{len(s_cfg)}** ACD file(s) from remembered location."
+                 if s_cfg else "Auto-loaded **split.csv**."))
+    sdf, r, secs, mb = _cached_feed_raw(
+        "acd", _files_sig(s_files), msig, json.dumps(fmaps.get("acd") or {}), mapping,
+        json.dumps(fmaps.get("mapping") or {}))
+    msgs.append(("note", f"{mb:.0f} MB parsed in {secs:.1f}s — cached until the file changes."))
+    report(r)
+    sw = None
+    if r.ok:
+        # Guarded like the loader (audit 2026-10-14): a failure in the toggles
+        # or the rollup must not take down the page that fixes a bad file.
+        try:
+            toggled = apply_acd_toggles(sdf)
+            if toggled.empty:
+                msgs.append(("warning", "All ACD splits are excluded by the Shrinkage page "
+                                        "mapping — nothing to roll up."))
+            assume = {lob: d["assumptions"] for lob, d in _S().lobs.items()}
+            sw = sx.split_weekly(toggled, assume) if not toggled.empty else None
+            msgs.append(("note", ACD_TOGGLES_NOTE))
+        except Exception as e:              # noqa: BLE001 — see above
+            sw = None
+            msgs.append(("error", "The ACD export loaded but could not be rolled up into "
+                                  f"weeks ({type(e).__name__}: {str(e)[:200]}). Check the "
+                                  "file and its column mapping above."))
+    _S()["acd_weekly"] = sw
+    if sw is not None:
+        _remember_acd_raw(sdf)
+    if sw is None or sw.empty:
+        msgs.append(("warning", "No rows to show after mapping."))
+        out["status"] = "no_rows"
+        return out
+    out["table"] = plan_vs_actuals(sw)
+    if out["table"]["truncated"]:
+        msgs.append(("warning", out["table"]["truncated"]))
+    out["calibration"] = calibration_view(out["table"]["comb"], mapping.lobs)
+    return out
 
 
 def _reference_metrics(scope: str | None = None) -> dict | None:

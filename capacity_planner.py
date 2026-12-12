@@ -538,18 +538,9 @@ def _show_report(rep):
 
 
 def render_real_data_page():
-    st.header("Real Data — ACD actuals")
+    st.header(engine.REAL_DATA_TITLE)
     page_help("Real Data")
-    st.caption(
-        "The ACD export measures what actually happened: contacts offered and "
-        "answered, handle time, service level, abandons, staffed time and "
-        "shrinkage. This page maps it to your lines of business, checks it "
-        "against the planner's model, and lets you replace guessed "
-        "AHT/shrinkage with measured values. The WFM forecast feed was retired "
-        "on 2026-07-31 — it is an OPERATIONAL plan, and setting it beside a "
-        "long-range capacity plan invited comparisons that confused more than "
-        "they informed."
-    )
+    st.caption(engine.REAL_DATA_INTRO)
 
     # 0 — Remembered locations (set once, loads every session) -------------
     saved = load_data_paths()
@@ -575,17 +566,7 @@ def render_real_data_page():
     # 0c — Holiday closures (field finding 2026-07-16: closed days made
     # legitimate weeks look like truncated exports) ------------------------
     with st.expander("Holiday closures"):
-        st.caption(
-            "Days the center is CLOSED or open SHORT hours, org-wide. Two "
-            "things follow from an entry: the week's supply drops by the hours "
-            "lost (the plan's 'Closure Discount' row — a closed Thursday on a "
-            "64-hour queue is 12/64 of that week's Staffed FTE), and a full "
-            "closure keeps the week counted as COMPLETE in benchmarks, "
-            "variance and seasonality instead of excluded as a truncated "
-            "export. One entry per line: `YYYY-MM-DD` = closed all day; "
-            "`YYYY-MM-DD 7` = open 7 hours that day (Christmas Eve). Paste a "
-            "column straight from Excel. Team-shared (`holidays.json` next to "
-            "the app).")
+        st.caption(engine.CLOSURES_NOTE)
         _wd0, _sat0 = load_hours_pattern()
         _hc1, _hc2 = st.columns(2)
         _wd = _hc1.number_input("Weekday open hours", 0.0, 24.0, float(_wd0), 0.5,
@@ -603,31 +584,9 @@ def render_real_data_page():
                             label_visibility="collapsed",
                             placeholder="2026-11-26\n2026-12-24 7\n2026-12-25")
         if st.button("Save holiday closures", key="holidays_save"):
-            good, bad = _parse_closure_lines(_txt)
-            if bad:
-                st.error("Not `YYYY-MM-DD` or `YYYY-MM-DD hours-open` (0-24): "
-                         + ", ".join(bad[:5]) + ("…" if len(bad) > 5 else "")
-                         + " — nothing saved.")
-            else:
-                st.session_state["closures"] = good
-                st.session_state["hours_pattern"] = (float(_wd), float(_sat))
-                try:
-                    collab._atomic_write(
-                        _holidays_path(),
-                        json.dumps({
-                            "closures": [d if h <= 0 else {"date": d, "open_hours": h}
-                                         for d, h in sorted(good.items())],
-                            "weekday_hours": float(_wd),
-                            "saturday_hours": float(_sat),
-                        }, indent=2))
-                    _npart = sum(1 for h in good.values() if h > 0)
-                    st.success(f"Saved {len(good)} closure(s)"
-                               + (f" ({_npart} partial day(s))" if _npart else "")
-                               + " — applied everywhere immediately.")
-                except OSError as exc:
-                    st.warning("Applied this session, but couldn't save to "
-                               f"the share ({exc.__class__.__name__}) — will "
-                               "retry when it's back.")
+            _res = engine.save_closures(_txt, _wd, _sat)
+            {"error": st.error, "warning": st.warning,
+             "success": st.success}[_res["tone"]](_res["message"])
 
     # 0b — Column mapping (vendor-agnostic ingestion) ----------------------
     def _render_column_mapper(m_files, s_files):
@@ -637,71 +596,29 @@ def render_real_data_page():
         export). Renders BEFORE the feeds load, so a file whose headers don't
         match can still be fixed from here — being locked out of the mapper by
         the very file it maps was a real bug (2026-07-13)."""
-        fmaps = load_field_maps()
-        feeds = [("mapping", "Skill-mapping file (split/queue → LOB)", m_files),
-                 ("acd", "ACD / actuals feed", s_files)]
-        broken = []
-        for feed, _, files in feeds:
-            if not files:
-                continue
-            hdrs = sx.peek_headers(files)
-            if not hdrs:
-                continue
-            probe = pd.DataFrame(columns=hdrs)
-            _, _, missing, _ = sx.resolve_columns(probe, feed, fmaps.get(feed))
-            if missing:
-                broken.append((feed, missing))
-        if broken:
-            st.error("Unmapped required field(s): "
-                     + " · ".join(f"**{f}** → "
-                                  + ", ".join(sx.field_label(x) for x in m)
-                                  for f, m in broken)
-                     + ". Open Column mapping below and point them at this "
-                       "file's columns.")
-        with st.expander("Column mapping — use any system's export",
-                         expanded=bool(broken)):
-            st.caption(
-                "The app works in canonical field names. Any export (ACD, "
-                "NICE IEX, a hand-built CSV) works once its columns are mapped "
-                "here — **map once, remembered for the team** (`field_maps.json`). "
-                "Blank = auto-detect by name/alias, which is why the current "
-                "exports need no mapping. Extra columns are always ignored.")
-            new_maps = dict(fmaps)
-            for feed, label, files in feeds:
-                st.markdown(f"**{label}**")
-                if not files:
+        cmv = engine.column_mapping_view(m_files, s_files)
+        if cmv["broken"]:
+            st.error(cmv["broken"])
+        with st.expander(cmv["title"], expanded=bool(cmv["broken"])):
+            st.caption(cmv["note"])
+            picks = {}
+            for entry in cmv["feeds"]:
+                st.markdown(f"**{entry['label']}**")
+                if not entry["loaded"]:
                     st.caption("_No file loaded for this feed yet._")
                     continue
-                hdrs = sx.peek_headers(files)
-                probe = pd.DataFrame(columns=hdrs)
-                _, resolved, missing, auto = sx.resolve_columns(
-                    probe, feed, fmaps.get(feed))
-                saved = dict(fmaps.get(feed) or {})
-                rows = []
-                label_to_canon = {}
-                for canon, required, _al in sx.FIELDS[feed]:
-                    cur = saved.get(canon) or resolved.get(canon) or ""
-                    how = ("saved" if saved.get(canon) else
-                           "auto" if canon in resolved else
-                           ("MISSING" if required else "—"))
-                    # Plain-English field names (user 2026-07-15) — planners
-                    # shouldn't decode vendor-column jargon like Forecasted_CV.
-                    label_to_canon[sx.field_label(canon)] = canon
-                    rows.append({"Field": sx.field_label(canon),
-                                 "Required": "yes" if required else "no",
-                                 "Source column": cur, "Status": how})
                 ed = st.data_editor(
-                    pd.DataFrame(rows), hide_index=True, width="stretch",
+                    entry["frame"], hide_index=True, width="stretch",
                     disabled=["Field", "Required", "Status"],
-                    key=f"fieldmap_{feed}",
+                    key=f"fieldmap_{entry['feed']}",
                     column_config={"Source column": st.column_config.SelectboxColumn(
-                        options=[""] + hdrs,
+                        options=[""] + entry["headers"],
                         help="Pick the column in YOUR export that carries this "
                              "field. Leave blank to auto-detect.")})
-                new_maps[feed] = {label_to_canon[r["Field"]]: r["Source column"]
-                                  for _, r in ed.iterrows() if r["Source column"]}
+                picks[entry["feed"]] = {r["Field"]: r["Source column"]
+                                        for _, r in ed.iterrows()}
             if st.button("Save column mapping", key="fieldmap_save"):
-                save_field_maps(new_maps)
+                engine.save_column_mapping(cmv, picks)
                 st.success("Saved — this export's layout is now remembered.")
                 st.rerun()
 
@@ -777,9 +694,7 @@ def render_real_data_page():
                 st.warning("All ACD splits are excluded by the Shrinkage page "
                            "mapping — nothing to roll up.")
             sw = sx.split_weekly(sdf, assume) if not sdf.empty else None
-            st.caption("ACD numbers here honor the split include/exclude and AUX "
-                       "shrink toggles from the Shrinkage page — one shrinkage "
-                       "truth everywhere.")
+            st.caption(engine.ACD_TOGGLES_NOTE)
         except Exception as e:              # noqa: BLE001 — see above
             sw = None
             st.error(f"The ACD export loaded but could not be rolled up into weeks "
@@ -804,119 +719,33 @@ def render_real_data_page():
         st.warning("No rows to show after mapping.")
         return
 
-    _norm = comb.groupby("LOB")["Days Covered"].transform(
-        lambda x: x.mode().max())   # each queue's normal operating days/week
-    _norm = _norm - _holiday_allowance(comb["Week"])   # closures aren't partial
-    if (comb["Days Covered"] < _norm).any():
-        st.warning(
-            "⚠️ Some weeks are **truncated** — fewer days than that queue normally "
-            "operates (see *Days Covered*; a 5-day queue's complete week is 5). "
-            "Totals for those weeks reflect only the days present.")
-
-    # The FTE-requirement benchmark picker went with the WFM feed: both of
-    # its options were built on that forecast (its interval Required_FTE, or
-    # the plan's workload math applied to its forecast volume). What remains
-    # is the comparison that was always the honest one — the plan's OWN
-    # requirement against measured staffing.
-    # Compared in FTE AVAILABLE TO TAKE CALLS (this table only — the chart
-    # moved to the plan's own FTE on 2026-11-12, see demand_supply_fte):
-    # the ACD's staffed time is logged-in time, the plan's Required FTE is
-    # payroll heads, so a raw comparison read "short" by the out-of-office
-    # share every week.
-    plan_req = {}
-    for _lob, _d in st.session_state.lobs.items():
-        _pf = compute_plan(_d)
-        _av = 1 - _weekly_assumption(_d["demand"], "Shrinkage %",
-                                     _d["assumptions"].get("shrinkage_pct", 32.0),
-                                     len(_pf)) / 100
-        plan_req[_lob] = dict(zip(_pf["Week"], _pf["Required FTE"].to_numpy(dtype=float) * _av))
-    comb["Required available (plan)"] = [
-        round(plan_req.get(r["LOB"], {}).get(r["Week"], np.nan), 1)
-        for _, r in comb.iterrows()]
-    comb["Staffed available (actual)"] = (
-        comb["Actual Staffed FTE"] * (1 - comb.get("In-Office Shrink %", np.nan) / 100)).round(1)
-    comb["Net available (actual − plan)"] = (
-        comb["Staffed available (actual)"] - comb["Required available (plan)"]).round(1)
-
-    show_cols = ["LOB", "Week", "Days Covered", "Actual Contacts",
-                 "Actual AHT (sec)", "Actual SL %", "Abandon %",
-                 "Actual ASA (sec)", "Occupancy % (actual)",
-                 "Actual Staffed FTE", "In-Office Shrink %",
-                 "Staffed available (actual)", "Required available (plan)",
-                 "Net available (actual − plan)"]
-    show = comb[[c for c in show_cols if c in comb.columns]]
-    fmt = {c: "{:,.0f}" for c in ["Actual Contacts", "Actual AHT (sec)",
-                                  "Actual ASA (sec)"] if c in show.columns}
-    fmt.update({c: "{:,.1f}" for c in
-                ["Actual Staffed FTE", "In-Office Shrink %", "Staffed available (actual)",
-                 "Required available (plan)", "Net available (actual − plan)",
-                 "Actual SL %", "Abandon %", "Occupancy % (actual)"] if c in show.columns})
-    st.dataframe(show.style.format(fmt, na_rep="—"), hide_index=True, width="stretch")
-    st.caption("Compared in FTE available to take calls. **Actual Staffed FTE** is "
-               "logged-in time ÷ paid hours; **Staffed available** takes the AUX "
-               "share out of it (measured). **Required available** is the plan's "
-               "Required FTE × (1 − that week's shrinkage) — payroll heads turned "
-               "into heads on the phones. Net = available actual − available "
-               "required. Weeks outside the plan horizon show a dash.")
-    if "Required available (plan)" in comb.columns:
-        chart = comb.groupby("LOB")[["Required available (plan)",
-                                     "Staffed available (actual)"]] \
-            .sum(min_count=1)   # all-missing stays a gap, never a 0-height bar
-        st.bar_chart(chart)
+    pva = engine.plan_vs_actuals(comb)
+    comb = pva["comb"]
+    if pva["truncated"]:
+        st.warning(pva["truncated"])
+    st.dataframe(pva["frame"].style.format(pva["formats"], na_rep="—"),
+                 hide_index=True, width="stretch")
+    st.caption(pva["caption"])
+    st.bar_chart(pva["chart"])
 
     # 4 — Calibrate the model --------------------------------------------
     st.subheader("4 · Calibrate the model from measured data")
-    agg = {}
-    if "Actual AHT (sec)" in comb:
-        agg["Measured AHT (sec)"] = ("Actual AHT (sec)", "mean")
-    if "In-Office Shrink %" in comb:
-        agg["Measured In-Office Shrink %"] = ("In-Office Shrink %", "mean")
-    meas = comb.groupby("LOB").agg(**agg).round(1) if agg else pd.DataFrame()
-
+    cal = engine.calibration_view(comb, mapping.lobs)
+    meas = cal["meas"]
     # Both buttons below change the PLAN, so they follow read-only like every
     # other plan input (audit 2026-10-14 #16).
     _ro = not st.session_state.get("editable", False)
-    missing = [l for l in mapping.lobs if l not in st.session_state.lobs]
-    if missing:
-        st.caption(f"These mapped LOBs aren't in the model yet: {', '.join(missing)}")
-        if st.button(f"Create {len(missing)} model LOB(s) from mapping", disabled=_ro):
-            for l in missing:
-                aht = 400.0
-                if not meas.empty and "Measured AHT (sec)" in meas and l in meas.index \
-                        and pd.notna(meas.loc[l, "Measured AHT (sec)"]):
-                    aht = float(meas.loc[l, "Measured AHT (sec)"])
-                st.session_state.lobs[l] = make_blank_lob(st.session_state.n_weeks, aht)
-            st.success(f"Created {len(missing)} LOB(s). Enter Members & CPM on the "
-                       "Capacity Plan page.")
+    if cal["missing"]:
+        st.caption(cal["missing_note"])
+        if st.button(cal["create_label"], disabled=_ro):
+            st.success(engine.create_lobs_from_mapping(cal["missing"], meas))
             st.rerun()
 
     if not meas.empty:
         st.dataframe(meas, width="stretch")
-        st.caption(
-            "In-office shrink is AUX ÷ staffed time — it excludes out-of-office "
-            "(PTO, absence). Layer OOO on top before trusting it as total shrinkage.")
-        in_model = [l for l in meas.index if l in st.session_state.lobs]
-        if in_model and st.button("Apply measured AHT & shrinkage to matching model LOBs",
-                                  disabled=_ro):
-            applied = []
-            for lob in in_model:
-                a = st.session_state.lobs[lob]
-                if "Measured AHT (sec)" in meas and pd.notna(meas.loc[lob, "Measured AHT (sec)"]):
-                    # float, never int: a whole-number column turns the grid
-                    # into an integer editor that rejects decimals.
-                    a["demand"]["AHT (sec)"] = float(round(float(
-                        meas.loc[lob, "Measured AHT (sec)"])))
-                if "Measured In-Office Shrink %" in meas and pd.notna(
-                        meas.loc[lob, "Measured In-Office Shrink %"]):
-                    a["assumptions"]["shrinkage_pct"] = round(
-                        float(meas.loc[lob, "Measured In-Office Shrink %"]), 1)
-                applied.append(lob)
-            # The measured figure is IN-OFFICE shrink only, so it lands as the
-            # seed (used for blank weeks), never over the weekly cells — writing
-            # it there would drop out-of-office time and understate Required.
-            st.success(f"Applied measured AHT to every week, and in-office "
-                       f"shrinkage as the shrinkage seed (blank weeks only), for: "
-                       f"{', '.join(applied)}.")
+        st.caption(cal["shrink_note"])
+        if cal["in_model"] and st.button(cal["apply_label"], disabled=_ro):
+            st.success(engine.apply_measured(meas))
             st.rerun()
 
 
