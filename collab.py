@@ -497,6 +497,67 @@ def read_active(d, year):
     return _memo(("active", str(d), int(year)), _load)
 
 
+def read_active_fresh(d, year):
+    """The year's pointer as it is on the share NOW — past the run memo and
+    the liveness window. For the moment before a publish; never per keystroke."""
+    _invalidate(active_path(d, year))
+    if int(year) == LEGACY_YEAR:
+        _invalidate(legacy_active_path(d))
+    return read_active(d, year)
+
+
+def pointer_state(d, year) -> tuple[str, dict | None]:
+    """The year's pointer, read fresh, as one of three things — because "no
+    plan published yet" and "the share did not answer" must never be confused
+    (review 2026-12-11: treating a failed read as "no live version" recorded a
+    false lineage and skipped the parent check):
+        ("ok", meta)          the pointer was read
+        ("none", None)        the folder answers and holds no pointer
+        ("unreadable", None)  anything else — refuse to write on it"""
+    meta = read_active_fresh(d, year)
+    if meta is not None:
+        return "ok", meta
+    paths = [active_path(d, year)]
+    if int(year) == LEGACY_YEAR:
+        paths.append(legacy_active_path(d))
+    try:
+        os.stat(Path(d))
+    except FileNotFoundError:
+        return "none", None                     # no scenarios folder yet
+    except OSError:
+        return "unreadable", None
+    for p in paths:
+        try:
+            os.stat(p)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return "unreadable", None
+        return "unreadable", None               # it is there and did not parse
+    return "none", None
+
+
+def snapshot_state(d, fname: str) -> str:
+    """"ok" | "missing" | "corrupt" | "unreadable" for one snapshot file.
+    "missing" and "corrupt" are settled facts (the folder answers; the file
+    is gone or is not JSON); "unreadable" may be a passing share fault."""
+    p = Path(d) / fname
+    try:
+        raw = p.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        try:
+            os.stat(Path(d))
+        except OSError:
+            return "unreadable"
+        return "missing"
+    except OSError:
+        return "unreadable"
+    try:
+        return "ok" if isinstance(json.loads(raw), dict) else "corrupt"
+    except ValueError:
+        return "corrupt"
+
+
 def write_active(d, year, meta: dict):
     _atomic_write(active_path(_dir(d), int(year)), json.dumps(meta))
 
@@ -652,6 +713,31 @@ def read_lock(d, year):
                  lambda: _read_json_pointer(_live_lock_path(d, year)))
 
 
+def read_lock_fresh(d, year):
+    """The year's lock as it is on the share NOW (technical audit 2026-12-11).
+
+    `read_lock` may answer from a copy up to LIVENESS_MIN_SEC old. That is
+    right for a status line and for typing in a grid, and WRONG as the last
+    check before writing shared state: in the seconds after a colleague took
+    over, the former editor's session still read "mine" and could publish,
+    restore, save the budget, delete the new owner's lock (release) or
+    overwrite it (heartbeat). Every ownership check that guards a WRITE goes
+    through here. It costs two or three round trips, paid per action.
+
+    Not a compare-and-swap: a takeover can still land between this read and
+    the write that follows. That window was five seconds and is now the time
+    between two calls; a plain filesystem cannot make it zero."""
+    _invalidate(lock_path(d, year))
+    if int(year) == LEGACY_YEAR:
+        _invalidate(legacy_lock_path(d))
+    return read_lock(d, year)
+
+
+def holds_lock_fresh(d, year, user: str, token: str | None = None) -> bool:
+    """Ownership verified against the share itself — see `read_lock_fresh`."""
+    return owns_lock(read_lock_fresh(d, year), user, token)
+
+
 def lock_is_stale(info: dict | None) -> bool:
     if not info:
         return True
@@ -734,11 +820,13 @@ def acquire_lock(d, year, user: str, force: bool = False):
 def heartbeat(d, year, user: str, token: str | None = None) -> bool:
     """Refresh our lock's heartbeat. Returns False if we no longer hold it
     (someone took over, or another session of the same user re-acquired) so
-    the caller can downgrade to read-only. The ownership check happens on a
-    fresh read immediately before the write — a takeover landing inside that
-    milliseconds-wide gap can still be clobbered (plain-filesystem locking
-    has no compare-and-swap); the loser then self-detects on its next rerun
-    because its own heartbeat/ownership check fails."""
+    the caller can downgrade to read-only. The cheap (cached) read decides
+    whether a write is due; the WRITE itself is preceded by a fresh read
+    (`read_lock_fresh`) — it used to write back the cached record, which in
+    the seconds after a takeover put the former editor's name back on the
+    lock. A takeover landing between that fresh read and the write can still
+    be clobbered (plain-filesystem locking has no compare-and-swap); the
+    loser then self-detects on its next rerun."""
     cur = read_lock(d, year)
     if owns_lock(cur, user, token):
         # Ownership is re-checked EVERY rerun — that is how a takeover is
@@ -748,6 +836,9 @@ def heartbeat(d, year, user: str, token: str | None = None) -> bool:
         # rerun, i.e. every keystroke in a grid (measured 2026-08-10).
         if lock_age_min(cur) * 60 < HEARTBEAT_MIN_SEC:
             return True
+        cur = read_lock_fresh(d, year)
+        if not owns_lock(cur, user, token):
+            return False
         _stamp_now(cur, "heartbeat")
         # write back to the file we READ — which may still be the legacy
         # edit.lock during a transition (see _live_lock_path)
@@ -758,7 +849,9 @@ def heartbeat(d, year, user: str, token: str | None = None) -> bool:
 
 def release_lock(d, year, user: str, token: str | None = None,
                  force: bool = False) -> bool:
-    cur = read_lock(d, year)
+    # Fresh: a cached "mine" here deleted the lock of whoever had just taken
+    # over (technical audit 2026-12-11).
+    cur = read_lock_fresh(d, year)
     if cur and (force or owns_lock(cur, user, token)):
         p = _live_lock_path(d, year)
         try:
@@ -804,7 +897,8 @@ def _safe(name: str) -> str:
 # glob, carry no "lobs", and were being re-read and discarded every rerun.
 _SNAP_META_KEYS = ("version", "name", "author", "published_at", "saved_at",
                    "parent_version", "note", "kind", "plan_year", "n_weeks",
-                   "members_start", "members_end", "build", "model_rev")
+                   "members_start", "members_end", "build", "model_rev",
+                   "supersedes", "pub")
 _SNAP_CACHE: dict[tuple, dict | None] = {}
 
 
@@ -875,7 +969,9 @@ def _index_file() -> Path | None:
     if not os.environ.get("CP_TEAM_DIR", "").strip():
         return None
     base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".cache")
-    return Path(base) / "CapacityPlanner" / "snapshot_index.json"
+    # "2": headers gained `supersedes` and `pub` (2026-12-11). A header an
+    # older build wrote down lacks them for good, so that index is not reused.
+    return Path(base) / "CapacityPlanner" / "snapshot_index2.json"
 
 
 def _index_load(d) -> None:
@@ -976,17 +1072,142 @@ def next_version(d) -> int:
     return (max(vs) + 1) if vs else 1
 
 
+# A publish is TWO writes: the immutable snapshot, then the year's pointer. If
+# the second fails, the snapshot exists but never became the team plan — and
+# it used to be listed as a published version, so the change log compared the
+# retry against something nobody had ever been shown (technical audit
+# 2026-12-11, finding 4). Nothing is deleted and nothing is renamed (the
+# number stays claimed, the file stays openable). Instead a snapshot written
+# since then records what it REPLACED — `supersedes`: the version the year's
+# pointer held, read from the share at publish time — and carries `pub: 2`.
+#
+# A year's pointer only ever moves to a higher number, so for a version that
+# really was live, every later publish of that year superseded IT or
+# something newer. A new-style snapshot is therefore INCOMPLETE only on
+# positive evidence that the pointer skipped it:
+#   * it is not the live version, and a later snapshot of its year says it
+#     superseded something OLDER (for a later snapshot from a build that
+#     predates `supersedes`, its parent version stands in); or
+#   * it is the newest of its year and the pointer names an older version
+#     (or does not exist at all).
+# Everything else is taken as published: snapshots without `pub` (nothing to
+# judge them by), and any case where the evidence is missing — a deleted or
+# momentarily unreadable neighbour, an unreadable pointer. Hiding real history
+# on a share hiccup would be worse than listing one incomplete file.
+_SPLIT_RECHECK: dict = {}
+
+
+def _publication_split(d) -> tuple[list[dict], list[dict]]:
+    """(published, incomplete) version headers, every year. Headers only: no
+    plan payload is read; the pointer is read (cached) only for a new-style
+    snapshot that nothing later vouches for — normally each year's newest."""
+    def _year(j):
+        return int(j.get("plan_year", LEGACY_YEAR))
+
+    def _replaced(w):
+        """The version `w` says it replaced; None = says nothing usable.
+        Only a `pub` snapshot's `supersedes` counts: it was read off the
+        pointer at publish time. An older build's `parent_version` is what
+        that SESSION had loaded, which can be stale — using it hid a real
+        version whenever an old build published from a stale window."""
+        s = w.get("supersedes") if w.get("pub") else None
+        return s if isinstance(s, int) and not isinstance(s, bool) else None
+
+    def _pointer(yr, v):
+        """The year's pointer for judging newest-of-year `v`. The cached copy
+        can be older than the listing that showed `v` (a colleague just
+        published), so before calling `v` incomplete the pointer is
+        re-validated — one stat, at most once per liveness window per
+        version, so a real incomplete snapshot costs nothing per keystroke."""
+        act = read_active(d, yr)
+        if act is not None and act.get("version", v) >= v:
+            return act
+        key = str(active_path(d, yr))
+        seen = _SPLIT_RECHECK.get(key)
+        now = time.monotonic()
+        if seen and seen[0] == v and now - seen[1] < LIVENESS_MIN_SEC:
+            return act
+        _SPLIT_RECHECK[key] = (v, now)
+        _LAST_CHECK.pop(key, None)
+        _RUN_MEMO.pop(("active", str(d), int(yr)), None)
+        return read_active(d, yr)
+
+    def _split():
+        snaps = [j for j in _all_snapshots(d) if isinstance(j.get("version"), int)]
+        good, bad = [], []
+        for j in snaps:
+            if not j.get("pub"):
+                good.append(j)
+                continue
+            v, yr = j["version"], _year(j)
+            later = [w for w in snaps if _year(w) == yr and w["version"] > v]
+            said = [r for r in map(_replaced, later) if isinstance(r, int)]
+            if any(r < v for r in said):
+                bad.append(j)                   # a later publish stepped over it
+                continue
+            if later:
+                good.append(j)
+                continue
+            act = _pointer(yr, v)
+            if act is None:
+                # No readable pointer. Missing = this publish never landed;
+                # present but unreadable = cannot judge, so do not hide it.
+                gone = not active_path(d, yr).exists() and not (
+                    yr == LEGACY_YEAR and legacy_active_path(d).exists())
+                (bad if gone else good).append(j)
+            else:
+                (good if act.get("version", v) >= v else bad).append(j)
+        return good, bad
+    return _memo(("pubsplit", str(d)), _split)
+
+
 def changelog(d, year=None) -> list[dict]:
     """Published versions, newest first (for the history panel).
 
     `year` filters to one plan year; None returns every year. Snapshots written
     before plan years existed carry no `plan_year`, so they read as LEGACY_YEAR —
-    the same default `_apply_payload` has always used when loading them."""
-    snaps = [j for j in _all_snapshots(d) if isinstance(j.get("version"), int)]
+    the same default `_apply_payload` has always used when loading them.
+    A snapshot whose publish never completed is NOT here — see
+    `incomplete_publications`."""
+    snaps = _publication_split(d)[0]
     if year is not None:
         snaps = [j for j in snaps
                  if int(j.get("plan_year", LEGACY_YEAR)) == int(year)]
     return sorted(snaps, key=lambda j: j["version"], reverse=True)
+
+
+def incomplete_publications(d, year=None) -> list[dict]:
+    """Snapshots that were written but never became the team plan (the
+    pointer write failed). Kept on the share, loadable, never listed as
+    published. Newest first."""
+    snaps = _publication_split(d)[1]
+    if year is not None:
+        snaps = [j for j in snaps
+                 if int(j.get("plan_year", LEGACY_YEAR)) == int(year)]
+    return sorted(snaps, key=lambda j: j["version"], reverse=True)
+
+
+def predecessor(d, j: dict) -> dict | None:
+    """The published version `j` replaced: the one it says it superseded,
+    else (older snapshots) the next lower published version of its year."""
+    year = int(j.get("plan_year", LEGACY_YEAR))
+    older = [x for x in changelog(d, year) if x["version"] < j["version"]]
+    want = j.get("supersedes")
+    if j.get("pub") and want is not None:
+        hit = next((x for x in older if x["version"] == want), None)
+        if hit is not None:
+            return hit
+    return older[0] if older else None
+
+
+class PublishIncomplete(OSError):
+    """The snapshot was written but the year's pointer could not be moved:
+    nothing was published. `.version` and `.file` name what was left behind."""
+
+    def __init__(self, version: int, file: str, cause: Exception):
+        super().__init__(f"v{version} was saved but could not be made the team "
+                         f"plan ({cause.__class__.__name__}: {cause})")
+        self.version, self.file = version, file
 
 
 def load_snapshot(d, fname: str):
@@ -1055,6 +1276,13 @@ def publish(d, payload: dict, name: str, author: str,
     payload must never move 2026's pointer."""
     if year is None:
         year = payload.get("plan_year", LEGACY_YEAR)
+    # What this publish replaces, from the share itself (not from what the
+    # session loaded): the lineage `changelog` and `predecessor` rely on.
+    # A pointer that is there but could not be read is NOT "no live version":
+    # stop before a number is claimed or anything is written.
+    state, prev = pointer_state(d, year)
+    if state == "unreadable":
+        raise OSError(f"the {year} team plan's pointer could not be read")
     ver, claim = _claim_version(d)
     try:
         stamp = _now().strftime("%Y%m%d-%H%M%S")
@@ -1062,6 +1290,8 @@ def publish(d, payload: dict, name: str, author: str,
         meta = {**payload, "name": name, "author": author,
                 "published_at": _iso(_now()), "saved_at": stamp,
                 "version": ver, "parent_version": parent_version,
+                # 0 = "the year had no live version" (a known fact, above).
+                "supersedes": (prev or {}).get("version") or 0, "pub": 2,
                 "note": note, "kind": "active", **built}
         fname = f"v{ver:04d} {stamp} {_safe(name)}.json"
         target = _dir(d) / fname
@@ -1076,10 +1306,22 @@ def publish(d, payload: dict, name: str, author: str,
             _invalidate(claim)
         except OSError:
             pass
-    write_active(d, year, {"file": fname, "version": ver, "name": name,
-                           "author": author, "plan_year": int(year),
-                           "published_at": meta["published_at"], "note": note,
-                           **built})
+    try:
+        write_active(d, year, {"file": fname, "version": ver, "name": name,
+                               "author": author, "plan_year": int(year),
+                               "published_at": meta["published_at"], "note": note,
+                               **built})
+    except Exception as exc:                # noqa: BLE001
+        # An error is not proof the write failed (a share can complete a
+        # rename and then drop the reply). Look: if the pointer names this
+        # version, it was published.
+        try:
+            now = _read_json(active_path(d, year)) or {}
+        except Exception:                   # noqa: BLE001
+            now = {}
+        _invalidate(active_path(d, year))
+        if now.get("version") != ver:
+            raise PublishIncomplete(ver, fname, exc) from exc
     return meta, fname
 
 
@@ -1089,9 +1331,38 @@ def save_personal(d, payload: dict, name: str, author: str):
     meta = {**payload, "name": name, "author": author,
             "published_at": _iso(_now()), "saved_at": stamp,
             "version": None, "kind": "personal", **_stamp()}
-    fname = f"personal {stamp} {_safe(author)} {_safe(name)}.json"
-    _atomic_write(_dir(d) / fname, json.dumps(meta))
-    return meta, fname
+    # The name was stamp + author + name, to the second: two saves with the
+    # same name in one second — a retried rescue, two windows — wrote the SAME
+    # file and the second replaced the first (technical audit 2026-12-11,
+    # finding 6). The name is now RESERVED with an exclusive create before
+    # anything is written (the arbiter the lock and the version claim use),
+    # so two savers can never hold the same one, in one process or two. A
+    # collision gets a short suffix; the readable stamp/author/name stay, the
+    # listing reads `kind` from the file (never the name), and the 60-char
+    # clamps keep the path inside Windows' limit either way.
+    base = f"personal {stamp} {_safe(author)} {_safe(name)}"
+    _dir(d)
+    for n in range(1000):
+        fname = f"{base}.json" if n == 0 else f"{base} ~{uuid.uuid4().hex[:6]}.json"
+        target = Path(d) / fname
+        try:
+            os.close(os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            continue
+        try:
+            _atomic_write(target, json.dumps(meta))
+        except BaseException:
+            # Ours and empty: remove the reservation so a failed save leaves
+            # nothing that looks like a what-if. Never an earlier copy.
+            try:
+                if target.stat().st_size == 0:
+                    target.unlink()
+            except OSError:
+                pass
+            _invalidate(target)
+            raise
+        return meta, fname
+    raise OSError("could not reserve a file name for the what-if")
 
 
 def personal_snapshots(d, author: str | None = None) -> list[dict]:

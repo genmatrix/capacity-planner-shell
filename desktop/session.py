@@ -180,14 +180,20 @@ class Session:
     def take_control_clash(self) -> tuple[dict | None, int]:
         return engine.take_control_clash(self.year)
 
-    def take_control(self) -> None:
+    def take_control(self) -> str | None:
+        """None when control was taken; otherwise why nothing was done (the
+        plan, its undo steps and its draft are then exactly as they were)."""
         self.begin_tick()
         version_before = self.state.get("loaded_version")
-        engine.take_control(self.year)
+        msg = engine.take_control(self.year)
         if self.state.get("loaded_version") != version_before:
             self.clear_history()            # a colleague's version was loaded
         self.recompute()
         self.autosave()
+        return msg
+
+    def input_problems(self) -> str:
+        return engine.input_problems_notice()
 
     def release_control(self) -> None:
         self.autosave()
@@ -531,6 +537,8 @@ class Session:
         before = self._snapshot(lob)
         report = engine.apply_grid_edits(self.state.lobs[lob], kind, changes,
                                          explicit=explicit)
+        if kind != "nh":                    # so a refusal can name the week
+            report["weeks"] = self.state.lobs[lob][kind]["Week"].astype(str).tolist()
         if report["changed"]:
             self._did(before, label)
         return report

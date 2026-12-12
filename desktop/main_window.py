@@ -779,8 +779,8 @@ class MainWindow(QMainWindow):
                 f"are saved as the what-if “before taking control of {year}” rather "
                 f"than merged.\n\nLoad v{act['version']} and set your edits aside?"):
             return
-        self.session.take_control()
-        self._after_plan_action(None, f"You have edit control of {year}."
+        msg = self.session.take_control()
+        self._after_plan_action(msg, f"You have edit control of {year}."
                                 if self.session.team_status()["i_edit"]
                                 else f"Could not take control of {year}.")
 
@@ -845,9 +845,9 @@ class MainWindow(QMainWindow):
         if report.get("refused"):
             self.note.setText("Read-only — choose Edit team plan, or Try changes privately.")
         elif report["rejected"]:
-            row, col, value, why = report["rejected"][0]
-            more = f" (+{len(report['rejected']) - 1} more)" if len(report["rejected"]) > 1 else ""
-            self.note.setText(f"Not entered: “{value}” in {col} — {why}{more}.")
+            # Which cells, and the rule — the engine's sentence, as in Streamlit.
+            self.note.setText(engine.rejection_notice(
+                report["rejected"], report.get("weeks")).replace("**", ""))
         elif report["changed"]:
             # How far the change went, in the engine's words; Undo is beside it.
             done = (report.get("summary") or "").replace("**", "")
@@ -865,6 +865,7 @@ class MainWindow(QMainWindow):
         self.team.reload()
         self.refresh_view()
         self._refresh_edit_state()
+        self._refresh_warnings()
 
     def undo(self) -> None:
         label = self.session.undo()
@@ -1223,10 +1224,19 @@ class MainWindow(QMainWindow):
             self.banner.setText(f"The {t['year']} plan advanced to v{act['version']} "
                                 f"(you're on v{t['loaded_version']}).")
         self.banner_row.setVisible(bool(t["advanced"]))
-        b = self.session.build_status()
-        self.build_warn.setText(rich(b["warning"]))
-        self.build_warn.setVisible(bool(b["warning"]))
+        b = self._refresh_warnings()
         self.build_note.setText(b["label"] + (" · " + b["plan"] if b["plan"] else ""))
+
+    def _refresh_warnings(self) -> dict:
+        """The warning strip: a plan from a newer build, and values in the
+        plan that cannot be right. In-memory only (no share read), so it is
+        also refreshed after every edit — a corrected cell clears the
+        warning at once, not on the next timer tick."""
+        b = self.session.build_status()
+        parts = [rich(x) for x in (b["warning"], self.session.input_problems()) if x]
+        self.build_warn.setText("<br><br>".join(parts))    # rich text: \n is not a break
+        self.build_warn.setVisible(bool(parts))
+        return b
 
     def check_updates(self) -> None:
         """The timer's tick: keep our lock alive, notice a takeover, notice a

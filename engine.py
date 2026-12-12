@@ -4342,7 +4342,7 @@ def save_hc_budget(frame: pd.DataFrame, leads=None) -> tuple[dict | None, str | 
     edit control of the year — a Sandbox is private and may not write it.
     Lines saved earlier that are not in this plan are kept."""
     year, user = _plan_year(), _S().user
-    if not collab.holds_lock(_scen(), year, user, _S().get(f"lock_token_{year}")):
+    if control_refusal(year, "the budget was not saved"):
         return None, (f"Take edit control of {year} to save its headcount "
                       "budget — it is shared by the whole team.")
     names = list(_S().lobs.keys())
@@ -4583,9 +4583,15 @@ def _budget_ptr_line(p: dict) -> str:
             + (f" · {p['note']}" if p.get("note") else ""))
 
 
-def _may_change_budget_lock() -> bool:
+def _may_change_budget_lock(fresh: bool = False) -> bool:
+    """`fresh=True` for the moment of the WRITE (verified on the share); the
+    page's enable/disable decision uses the cached read."""
     year = plan_year()
-    return (not _S().get("sandbox")) and bool(collab.holds_lock(
+    if _S().get("sandbox"):
+        return False
+    if fresh:
+        return control_refusal(year, "the baseline was not changed") is None
+    return bool(collab.holds_lock(
         _scen(), year, _S().user, _S().get(f"lock_token_{year}")))
 
 
@@ -4631,7 +4637,7 @@ def lock_budget(j: dict, note: str = "") -> tuple[bool, str]:
     """Point the year's budget at published version `j` (a version-list row).
     Needs edit control; a Sandbox is private and may not move it."""
     yr = plan_year()
-    if not _may_change_budget_lock():
+    if not _may_change_budget_lock(fresh=True):
         return False, f"Take control of {yr} to lock or change its budget baseline."
     try:
         collab.write_budget(_scen(), yr, {
@@ -4645,7 +4651,7 @@ def lock_budget(j: dict, note: str = "") -> tuple[bool, str]:
 
 def clear_budget_lock() -> tuple[bool, str]:
     yr = plan_year()
-    if not _may_change_budget_lock():
+    if not _may_change_budget_lock(fresh=True):
         return False, f"Take control of {yr} to lock or change its budget baseline."
     try:
         collab.clear_budget(_scen(), yr)
@@ -5739,6 +5745,20 @@ def _cached_version_diff(scen_dir: str, older_file: str, newer_file: str) -> lis
     return diff_payloads(a, b)
 
 
+def _log_pairs(log: list[dict], limit: int) -> list[tuple[dict, dict]]:
+    """(version, the version it REPLACED) for the newest `limit` versions —
+    by the lineage each publish records (`collab.predecessor`), not by
+    assuming the next lower number: version numbers are shared across plan
+    years and a number can belong to a publish that never completed."""
+    walk = log[:limit]
+    out = []
+    for i, newer in enumerate(walk[:-1] if len(walk) > 1 else []):
+        older = collab.predecessor(_scen(), newer)
+        if older is not None:
+            out.append((newer, older))
+    return out
+
+
 def _changelog_rows(log: list[dict], limit: int) -> tuple[pd.DataFrame, int]:
     """Full history: every consecutive pair of published versions, newest first.
 
@@ -5746,7 +5766,7 @@ def _changelog_rows(log: list[dict], limit: int) -> tuple[pd.DataFrame, int]:
     so the caller can say what it covered rather than implying "everything"."""
     walk = log[:limit]                       # changelog() is already newest-first
     rows = []
-    for newer, older in zip(walk, walk[1:]):
+    for newer, older in _log_pairs(log, limit):
         try:
             diffs = _cached_version_diff(str(_scen()), older["_file"],
                                          newer["_file"])
@@ -5842,10 +5862,15 @@ def _position_facts(p: dict | None) -> dict | None:
         return None
     net, weeks = p["net"], p["weeks"]
     short = np.flatnonzero(net < 0)
-    wi = int(np.argmin(net))
+    # THE worst week is the EARLIEST week within IMPACT_EPS of the lowest Net
+    # FTE. Exact argmin let float noise pick between weeks that are tied as far
+    # as anyone can read them, so the "worst week" could appear to move when
+    # nothing had; the earliest is also the one a planner must act on first.
+    wi = int(np.flatnonzero(net <= float(np.min(net)) + IMPACT_EPS)[0])
     return {"first_i": int(short[0]) if len(short) else None,
             "first": weeks[int(short[0])] if len(short) else None,
-            "worst": float(net[wi]), "worst_week": weeks[wi], "short": int(len(short))}
+            # the SIZE is the true minimum; only the DATE uses the tolerance
+            "worst": float(np.min(net)), "worst_week": weeks[wi], "short": int(len(short))}
 
 
 def _impact_words(a: dict | None, b: dict | None, same_weeks: bool, moved: float) -> str:
@@ -5865,10 +5890,22 @@ def _impact_words(a: dict | None, b: dict | None, same_weeks: bool, moved: float
                 if same_weeks and n else "moved"
             bits.append(f"first short week {how} ({week_words(a['first'])} → "
                         f"{week_words(b['first'])})")
-    if abs(a["worst"] - b["worst"]) >= IMPACT_EPS:
-        name = "worst week" if min(a["worst"], b["worst"]) < 0 else "thinnest week"
+    # The worst week is a SIZE and a DATE, judged separately (technical audit
+    # 2026-12-11, finding 7): -8 in January becoming -8 in March read as
+    # "worst week unchanged" because only the size was compared.
+    deeper = abs(a["worst"] - b["worst"]) >= IMPACT_EPS
+    shifted = a["worst_week"] != b["worst_week"]
+    name = "worst week" if min(a["worst"], b["worst"]) < 0 else "thinnest week"
+    if deeper and shifted:
+        bits.append(f"{name} {a['worst']:+.1f} → {b['worst']:+.1f} FTE and moved "
+                    f"(week of {week_words(a['worst_week'])} → "
+                    f"{week_words(b['worst_week'])})")
+    elif deeper:
         bits.append(f"{name} {a['worst']:+.1f} → {b['worst']:+.1f} FTE "
                     f"(week of {week_words(b['worst_week'])})")
+    elif shifted:
+        bits.append(f"{name} moved from the week of {week_words(a['worst_week'])} to "
+                    f"{week_words(b['worst_week'])} (still {b['worst']:+.1f} FTE)")
     if a["short"] != b["short"]:
         bits.append(f"weeks short {a['short']} → {b['short']}")
     if not bits:
@@ -5966,21 +6003,35 @@ def changelog_view(lobs=None, areas=None, limit: int = CHANGELOG_MAX_VERSIONS) -
     impact), `working` (unpublished changes), the filter options and the CSV."""
     yr = _plan_year()
     log = collab.changelog(_scen(), yr)
+    inc = collab.incomplete_publications(_scen(), yr)
     out = {"year": yr, "title": f"Change log — {yr}", "log": log, "status": "ok",
-           "message": "", "intro": CHANGELOG_INTRO, "working": working_impact()}
+           "message": "", "intro": CHANGELOG_INTRO, "working": working_impact(),
+           # A publish that saved its snapshot but could not move the year's
+           # pointer: never the team plan, so not a version in this log.
+           "incomplete_note": (
+               "Not in this log: " + ", ".join(
+                   f"v{j['version']} ({j.get('author', '?')}, "
+                   f"{_when(j.get('published_at', ''))}, file “{j.get('_file', '')}”)"
+                   for j in inc)
+               + " — saved to the share but the publish did not complete, so it "
+                 "never became the team plan. The file is kept and nothing was "
+                 "compared against it.") if inc else ""}
     if not log:
         return {**out, "status": "none",
-                "message": f"No {yr} versions published yet — the log starts at the first publish."}
+                "message": (f"No {yr} versions published yet — the log starts at the first "
+                            "publish." + (" " + out["incomplete_note"]
+                                          if out["incomplete_note"] else ""))}
     if len(log) < 2:
         return {**out, "status": "one",
                 "message": (f"Only one {yr} version so far (v{log[0]['version']} by "
                             f"{log[0].get('author', '')}). A comparison needs two — the log "
-                            "fills in from the next publish.")}
+                            "fills in from the next publish."
+                            + (" " + out["incomplete_note"] if out["incomplete_note"] else ""))}
     frame, walked = _changelog_rows(log, limit)
     real = frame[frame["Field"] != "(no field changes)"]
     counts = real.groupby("Version").size().to_dict()
-    walk, revisions = log[:limit], []
-    for newer, older in zip(walk, walk[1:]):
+    revisions = []
+    for newer, older in _log_pairs(log, limit):
         imp = revision_impact(version_position(older["_file"]), version_position(newer["_file"]))
         v = f"v{newer['version']}"
         revisions.append({
@@ -5995,9 +6046,10 @@ def changelog_view(lobs=None, areas=None, limit: int = CHANGELOG_MAX_VERSIONS) -
     if areas:
         shown = shown[shown["Area"].isin(list(areas))]
     return {**out, "frame": shown.reset_index(drop=True), "walked": walked,
-            "cap_note": (f"Showing the newest {walked} of {len(log)} published {yr} versions. "
-                         "Older ones are still on disk and still loadable from Version history."
-                         if len(log) > walked else ""),
+            "cap_note": " ".join(x for x in (
+                (f"Showing the newest {walked} of {len(log)} published {yr} versions. "
+                 "Older ones are still on disk and still loadable from Version history."
+                 if len(log) > walked else ""), out["incomplete_note"]) if x),
             "table_note": f"{len(shown):,} row(s) across {walked} version(s).",
             "lob_options": sorted(x for x in frame["LOB"].unique() if x),
             "area_options": sorted(x for x in frame["Area"].unique() if x),
@@ -6131,10 +6183,23 @@ GRID_READONLY_COLS = {"demand": ("Week", "Members", SEAS_GEN_COL), "roster": ("W
 
 # (min, max) a cell may hold; None = unbounded. Same bounds the Streamlit
 # column configs enforce.
+#
+# Nothing a planner types as DEMAND or as a HEADCOUNT can be negative
+# (technical audit 2026-12-11, finding 3). AHT, CPM and Fcst Override had no
+# floor, and the arithmetic takes them at face value: AHT -400 on 10,000
+# contacts is Required FTE -50.5, which shows an unstaffed line as 50.5 FTE
+# OVER. The same for LOA, Mentors, NH Lab HC and the support counts. A
+# negative is refused at entry and named (it is never turned positive — that
+# rule is for recorded departures only, where the sign is a known workbook
+# habit). ZERO stays valid everywhere: a closed week is Fcst Override 0, and
+# a line not yet set up has AHT 0. Transfers and PT Hires are signed moves
+# and have no floor.
 GRID_LIMITS = {
     "demand": {"Seasonality": (0.0, None), "Members (actual)": (0.0, None),
-               "Shrinkage %": (0.0, 99.0)},
-    "roster": {},
+               "Shrinkage %": (0.0, 99.0), "CPM": (0.0, None),
+               "AHT (sec)": (0.0, None), "Fcst Override": (0.0, None)},
+    "roster": {"LOA": (0.0, None), "Mentors": (0.0, None), "NH Lab HC": (0.0, None),
+               "Supervisors": (0.0, None), "Leads/Project": (0.0, None)},
     "nh": {"Class Size": (0.0, None), "Training Wks": (0.0, None),
            "Coaching Wks": (0.0, None), "Training Attr %": (0.0, 100.0),
            "Coaching Attr %": (0.0, 100.0), "Actual Grads": (0.0, None)},
@@ -6163,6 +6228,124 @@ def abs_step(frame: pd.DataFrame, kind: str = "roster") -> bool:
             frame[col] = vals
             changed = True
     return changed
+
+
+def _limit_words(lo, hi) -> str:
+    if lo is not None and hi is not None:
+        return f"must be between {lo:g} and {hi:g}"
+    return f"must be {lo:g} or more" if lo is not None else f"must be {hi:g} or less"
+
+
+def reject_step(prev: pd.DataFrame, edited: pd.DataFrame, kind: str) -> list:
+    """The Streamlit grids' half of the entry rule (the desktop's is
+    `parse_grid_value`): any cell of `edited` outside `GRID_LIMITS[kind]`
+    that was NOT already that value in `prev` is put back to what `prev`
+    held, in place. Returns [(row, column, value, why)] for what was put
+    back, in `apply_grid_edits`' shape, so `rejection_notice` words both.
+
+    A column config's `min_value` already stops most of this in the browser,
+    silently; this is the rule itself, and it is what a pasted block, a
+    dragged fill or an older stored widget state meets. A value that was
+    already out of range before this edit is left alone — existing plans are
+    never rewritten here; `plan_input_problems` reports them."""
+    out = []
+    if len(prev) != len(edited):
+        return out
+    for col, (lo, hi) in GRID_LIMITS.get(kind, {}).items():
+        if col not in edited.columns or col not in prev.columns:
+            continue
+        new = pd.to_numeric(edited[col], errors="coerce").to_numpy(dtype=float).copy()
+        old = pd.to_numeric(prev[col], errors="coerce").to_numpy(dtype=float)
+        bad = np.zeros(len(new), dtype=bool)
+        if lo is not None:
+            bad |= new < lo
+        if hi is not None:
+            bad |= new > hi
+        bad &= ~((new == old) | (np.isnan(new) & np.isnan(old)))
+        if not bad.any():
+            continue
+        why = _limit_words(lo, hi)
+        for i in np.flatnonzero(bad):
+            out.append((int(i), col, float(new[i]), why))
+        new[bad] = old[bad]
+        edited[col] = new
+    return out
+
+
+def rejection_notice(rejected: list, weeks=None, limit: int = 6) -> str:
+    """One sentence naming the cells that were NOT entered — which column,
+    which week, what was typed, and the rule — for a typed cell or a pasted
+    block alike. Both apps show this text. "" when nothing was rejected."""
+    if not rejected:
+        return ""
+    weeks = [str(w) for w in weeks] if weeks is not None else []
+
+    def _cell(row, col, value, why):
+        where = (f" for the week of {week_words(weeks[row])}"
+                 if 0 <= int(row) < len(weeks) else f" in row {int(row) + 1}")
+        shown = f"{value:g}" if isinstance(value, float) else str(value)
+        rule = why.replace("below ", "must be ").replace("above ", "must be at most ")
+        if why.startswith("below "):
+            rule += " or more"
+        return f"**{display_label(col)}**{where} (“{shown}” — {rule})"
+    bits = [_cell(*r) for r in rejected[:limit]]
+    more = len(rejected) - len(bits)
+    return (f"Not entered — {len(rejected)} cell(s): " + "; ".join(bits)
+            + (f"; and {more} more" if more > 0 else "")
+            + ". Everything else you typed or pasted was kept.")
+
+
+def plan_input_problems(lobs_or_payload=None) -> list[str]:
+    """Values ALREADY in a plan that the entry rules would refuse today —
+    a negative AHT, CPM, forecast override or headcount typed (or loaded)
+    before the rules existed. One line per line of business and column,
+    saying how many weeks and where they start. [] when there are none.
+
+    Nothing is rewritten: the planner is told, and corrects it. Publish and
+    Restore refuse while any remain (`publication_refusal`), because each one
+    makes Required FTE too low or Staffed FTE too high."""
+    src = _S().lobs if lobs_or_payload is None else lobs_or_payload
+    if isinstance(src, dict) and "lobs" in src and "n_weeks" in src:
+        try:
+            src = _payload_lobs(json.loads(json.dumps(src, default=str)))
+        except Exception:                   # noqa: BLE001 — unreadable is not "invalid"
+            return []
+    out = []
+    for name, lob in (src or {}).items():
+        for kind in ("demand", "roster"):
+            f = lob.get(kind) if isinstance(lob, dict) else None
+            if not isinstance(f, pd.DataFrame):
+                continue
+            weeks = f["Week"].astype(str).tolist() if "Week" in f.columns else []
+            for col, (lo, hi) in GRID_LIMITS.get(kind, {}).items():
+                if col not in f.columns:
+                    continue
+                v = pd.to_numeric(f[col], errors="coerce").to_numpy(dtype=float)
+                bad = np.zeros(len(v), dtype=bool)
+                if lo is not None:
+                    bad |= v < lo
+                if hi is not None:
+                    bad |= v > hi
+                if not bad.any():
+                    continue
+                first = int(np.flatnonzero(bad)[0])
+                where = (f"first in the week of {week_words(weeks[first])}"
+                         if first < len(weeks) else f"first in row {first + 1}")
+                out.append(f"{name}: {display_label(col)} {_limit_words(lo, hi)} — "
+                           f"{int(bad.sum())} week(s) are not ({where}, {v[first]:g})")
+    return out
+
+
+def input_problems_notice(lobs=None) -> str:
+    """The banner both apps show while a plan holds such values; "" if none."""
+    probs = plan_input_problems(lobs)
+    if not probs:
+        return ""
+    return ("⚠️ **This plan holds values that cannot be right**, and they make "
+            "staffing look better than it is: " + "; ".join(probs[:4])
+            + (f"; and {len(probs) - 4} more" if len(probs) > 4 else "")
+            + ". Correct them on Capacity Plan → Weekly Inputs. The plan cannot "
+              "be published until they are.")
 
 
 def forward_fill_cells(edited: pd.DataFrame, col: str, rows) -> bool:
@@ -6386,6 +6569,125 @@ def coerce_assumption(field: dict, value):
 # so they live here and each front end only supplies the button and shows the
 # message. None of these may be re-implemented in a front end.
 # ----------------------------------------------------------------------
+def control_refusal(year: int, doing: str) -> str | None:
+    """None when THIS session holds edit control of `year` on the share right
+    now; otherwise why not, in words for the planner. The last check before
+    any write to shared state (publish, restore, the budget files) — it reads
+    the lock past the few-second cache, see `collab.read_lock_fresh`. Status
+    lines and enable/disable decisions keep using the cached read."""
+    user = _S().user
+    try:
+        lock = collab.read_lock_fresh(_scen(), year)
+    except OSError:
+        lock = None
+    if collab.owns_lock(lock, user, _S().get(f"lock_token_{year}")):
+        return None
+    holder = (lock or {}).get("user")
+    if holder and holder != user:
+        who = f"**{holder}** took edit control of {year}"
+    elif holder:
+        who = f"another window signed in as you took edit control of {year}"
+    else:
+        who = f"nobody holds edit control of {year} now"
+    return (f"You no longer hold edit control — {doing} ({who}). Your work in "
+            "this window is untouched.")
+
+
+def publication_refusal(payload: dict, doing: str, source: dict | None = None
+                        ) -> str | None:
+    """THE gate for anything that creates a team version — Publish and
+    Restore both go through it, so neither can skip a rule the other has
+    (Restore used to: it republished over a newer build's plan, and into a
+    year other than the one held — technical audit 2026-12-11, finding 5).
+    `source` = the header of the snapshot being restored, when there is one.
+    None when the publication may go ahead; otherwise why not. Refusing
+    changes nothing: the working plan and its draft stay as they are."""
+    year = _plan_year()
+    pyear = int(payload.get("plan_year", DEFAULT_PLAN_YEAR))
+    if pyear != year:
+        return (f"Refusing: that plan belongs to {pyear}, and this window is "
+                f"working on {year}. Switch to {pyear} and take control of it.")
+    wrong = _payload_year_mismatch(payload)
+    if wrong is not None:
+        # Closes the creation end of the mislabel bug class for good: a
+        # payload like this is how "2026 recommendations inside the 2027
+        # plan" happened (2026-08-25).
+        return (f"Refusing to publish: this plan says "
+                f"{year} but its weeks are dated for "
+                f"{wrong}. That happens when a session was "
+                f"moved to a year without its frames — re-roll "
+                f"the year (or reload it) and try again.")
+    no = control_refusal(year, doing)
+    if no:
+        return no
+    # The pointer as it is NOW: both the build check and the parent check
+    # below must not be answered from a copy a few seconds old.
+    try:
+        pstate, act = collab.pointer_state(_scen(), year)
+    except OSError:
+        pstate, act = "unreadable", None
+    if pstate == "unreadable":
+        # "Could not read it" is not "nothing is published": without the live
+        # version neither check below can be answered.
+        return (f"Refusing: the live {year} plan could not be read just now, so "
+                f"{doing}. Nothing changed. Check the share is reachable and "
+                "try again.")
+    if build_status()["warning"]:
+        # An older build republishing a newer build's plan would save it back
+        # without the inputs it does not know how to read.
+        return ("Refusing to publish: the current version of this plan was "
+                "published with a newer version of the app than this window "
+                "is running. Close the app and start it again, then publish.")
+    srev = (source or {}).get("model_rev")
+    if isinstance(srev, (int, float)) and srev > MODEL_REV:
+        return (f"Refusing to restore v{(source or {}).get('version')}: it was "
+                f"published with a newer version of the app (model {int(srev)}) "
+                f"than this window is running (model {MODEL_REV}), so restoring "
+                "it from here would save it back without the inputs this window "
+                "cannot read. Close the app and start it again, then restore. "
+                "You can still open it in a Sandbox to look.")
+    lv = _S().get("loaded_version")
+    if (act and act.get("version") != lv
+            # A live version whose file is GONE or is not JSON cannot be loaded
+            # by anyone, so there is nothing to bury and publishing is the
+            # repair. (A file that merely did not answer still refuses.)
+            and collab.snapshot_state(_scen(), str(act.get("file", "")))
+            not in ("missing", "corrupt")):
+        # Publishing records "this replaces what I loaded". If the live
+        # version is not the one this session loaded, publishing would bury
+        # a colleague's version nobody here has seen. (A first publish of a
+        # year has no live version and passes.)
+        return (f"Refusing: the live {year} plan is now v{act.get('version')} "
+                f"(by {act.get('author', '?')}), and this window is working from "
+                + (f"v{lv}" if lv is not None else "a plan that was never published")
+                + ". Publishing would replace their version without your having "
+                "seen it. Your work is untouched: save it as a what-if "
+                "(Sandbox), then take control again to load the live version.")
+    problems = plan_input_problems(payload)
+    if problems:
+        return ("Refusing to publish: the plan holds values that cannot be "
+                "right, and they make staffing look better than it is — "
+                + "; ".join(problems[:4])
+                + (f"; and {len(problems) - 4} more" if len(problems) > 4 else "")
+                + (". A published version cannot be edited: open it in a "
+                   "Sandbox, correct the values there, and publish that."
+                   if source else ". Correct them and publish again."))
+    return None
+
+
+def _publish_failed(exc: Exception) -> str:
+    if isinstance(exc, collab.PublishIncomplete):
+        return (f"NOT published: v{exc.version} was saved to the share but could "
+                f"not be made the team plan, so the team still sees the previous "
+                f"version. Your work is untouched in this window. Check the "
+                f"share is reachable and publish again — the retry gets a new "
+                f"version number and v{exc.version} stays on the share, marked "
+                "incomplete.")
+    return (f"NOT published — the share could not be written "
+            f"({exc.__class__.__name__}: {exc}). Your work is untouched in this "
+            "window; try again in a moment.")
+
+
 def replace_plan(kind: str, **kw) -> str | None:
     """REPLACE the working plan: rescue unpublished edits first (refuse if
     that fails), then act. `kind` = reload | exit_sandbox | open_version |
@@ -6396,10 +6698,11 @@ def replace_plan(kind: str, **kw) -> str | None:
     (see `_stage_replace` for why); the desktop app calls it directly, since
     its edits land the moment they are typed."""
     reason = kw.get("reason", kind)
-    year = _plan_year()
-    if kind == "restore" and not collab.holds_lock(
-            _scen(), year, _S().user, _S().get(f"lock_token_{year}")):
-        return "You no longer hold edit control — nothing was restored."
+    if kind == "restore":
+        no = publication_refusal(kw["payload"], "nothing was restored",
+                                 kw.get("source"))
+        if no:
+            return no
     full = None
     if kind in ("open_version", "load_whatif"):
         full = collab.load_snapshot(_scen(), kw["file"])
@@ -6432,8 +6735,11 @@ def replace_plan(kind: str, **kw) -> str | None:
         if kind == "open_version":
             _S().loaded_version = None
     elif kind == "restore":
-        meta, _ = collab.publish(_scen(), kw["payload"], kw["name"], _S().user,
-                                 _S().get("loaded_version"), note=kw["note"])
+        try:
+            meta, _ = collab.publish(_scen(), kw["payload"], kw["name"], _S().user,
+                                     _S().get("loaded_version"), note=kw["note"])
+        except OSError as exc:
+            return _publish_failed(exc)
         _apply_payload(meta)
         _set_safe(meta)
         _S().loaded_version = meta["version"]
@@ -6468,34 +6774,70 @@ def take_control_clash(year: int) -> tuple[dict | None, int]:
     return act, clash
 
 
-def take_control(year: int) -> None:
-    """Acquire (or take over) edit control of `year` for this session."""
-    user = _S().user
-    ok, info = collab.acquire_lock(_scen(), year, user, force=True)
+def take_control(year: int) -> str | None:
+    """Acquire (or take over) edit control of `year` for this session.
+    Returns None when done, or why NOTHING was done — in which case the
+    working plan, its draft and the lock are all as they were.
+
+    Order matters (technical audit 2026-12-11, finding 2). This used to take
+    the lock, try to park unpublished work as a what-if, IGNORE a failure of
+    that save, and load the colleague's version over the work anyway; the
+    next autosave then overwrote the draft, so the work was gone from memory
+    and from disk. Now everything that can fail happens BEFORE anything is
+    replaced, and before the lock is touched:
+      1. the live version is read fresh;
+      2. if it moved, its snapshot must be readable (else: refuse);
+      3. if it moved, unpublished work must be parked (`_rescue_unsaved` —
+         a clean session saves nothing; a failed save refuses);
+      4. only then the lock is taken and the newer version loaded."""
+    user, scen = _S().user, _scen()
+    try:
+        pstate, act = collab.pointer_state(scen, year)
+    except OSError:
+        pstate, act = "unreadable", None
+    if pstate == "unreadable":
+        return (f"The live {year} plan could not be read just now, so control "
+                "was NOT taken and nothing in this window changed. Check the "
+                "share is reachable and try again.")
+    moved = bool(act) and act.get("version") != _S().get("loaded_version")
+    if moved and collab.snapshot_state(scen, str(act.get("file", ""))) in (
+            "missing", "corrupt"):
+        # The live version's file is gone or is not JSON: nobody can load it,
+        # so there is nothing to re-seed from. Take control on the plan this
+        # window holds — publishing it is how the team plan gets repaired.
+        moved = False
+    if moved:
+        # Re-seed from the shared truth ONLY when it actually moved under us
+        # (a colleague published while we were viewing). Reloading the
+        # version we are already on is not the no-op it looks like:
+        # _apply_payload overwrites every frame, so it silently discarded
+        # work held in the session (2026-07-31). Same version: keep what we
+        # have, and nothing needs parking.
+        if _cached_snapshot(str(scen), act["file"]) is None:
+            return (f"The live {year} plan (v{act.get('version')}) could not be "
+                    "read just now, so control was NOT taken and nothing in this "
+                    "window changed. Check the share is reachable and try again.")
+        if not _rescue_unsaved(f"taking control of {year}"):
+            return ("Your unpublished changes could not be saved first, so "
+                    "control was NOT taken and nothing was replaced — they are "
+                    "still in this window. Check the share is reachable (or use "
+                    "Sandbox → Save as personal what-if), then try again.")
+    had = collab.owns_lock(collab.read_lock_fresh(scen, year), user,
+                           _S().get(f"lock_token_{year}"))
+    ok, info = collab.acquire_lock(scen, year, user, force=True)
+    if not ok:
+        return f"Could not take edit control of {year} just now — try again."
     _S()[f"lock_token_{year}"] = (info or {}).get("token")
-    # Re-seed from the shared truth ONLY when it actually moved under us
-    # (a colleague published while we were viewing). Reloading the version
-    # we are already on is not the no-op it looks like: _apply_payload
-    # overwrites every frame, so it silently discarded work held in the
-    # session — the other half of the vanishing-new-hires report
-    # (2026-07-31). Same-version case: keep what we have.
-    act = collab.read_active(_scen(), year)
-    if act and act.get("version") != _S().get("loaded_version"):
-        # A colleague published while we were away, so their version wins —
-        # otherwise we would republish over their work. But the session may
-        # hold UNPUBLISHED edits (resumed from a draft, say), and replacing
-        # every frame destroys them: the draft file is rewritten on the next
-        # autosave, so they are gone from disk too. Park them as a personal
-        # what-if FIRST. It costs one small file in the rare case and keeps
-        # the app's promise that nothing is ever silently lost.
-        try:
-            collab.save_personal(_scen(), _serialize_lobs(),
-                                 f"before taking control of {year}", user)
-            _S()["_rescued_whatif"] = f"before taking control of {year}"
-        except OSError:
-            pass
-        _load_active_into_session()
+    if moved and not _load_active_into_session():
+        # Readable a moment ago, not now. The work is already parked and
+        # still on screen; do not leave the team locked out over it.
+        if not had:
+            collab.release_lock(scen, year, user, _S().get(f"lock_token_{year}"))
+            _S().pop(f"lock_token_{year}", None)
+        return (f"The live {year} plan could not be read just now, so nothing "
+                "in this window changed and control was not kept. Try again.")
     _S()[f"was_editor_{year}"] = True
+    return None
 
 
 def release_control(year: int) -> None:
@@ -6511,29 +6853,17 @@ def publish_working_plan(name: str, note: str, release: bool = False
     (version metadata, None) or (None, why it was refused)."""
     pl = _serialize_lobs()
     year, user = _plan_year(), _S().user
-    wrong = _payload_year_mismatch(pl)
     if not (note or "").strip():
         return None, ("Add a one-line note on what changed — it is the "
                       "'why' column of the Change log, and nothing else "
                       "can supply it.")
-    if wrong is not None:
-        # Closes the creation end of the mislabel bug class for good: a
-        # payload like this is how "2026 recommendations inside the 2027
-        # plan" happened (2026-08-25).
-        return None, (f"Refusing to publish: this plan says "
-                      f"{year} but its weeks are dated for "
-                      f"{wrong}. That happens when a session was "
-                      f"moved to a year without its frames — re-roll "
-                      f"the year (or reload it) and try again.")
-    if not collab.holds_lock(_scen(), year, user, _S().get(f"lock_token_{year}")):
-        return None, "You no longer hold edit control — can't publish."
-    if build_status()["warning"]:
-        # An older build republishing a newer build's plan would save it back
-        # without the inputs it does not know how to read.
-        return None, ("Refusing to publish: the current version of this plan was "
-                      "published with a newer version of the app than this window "
-                      "is running. Close the app and start it again, then publish.")
-    meta, _ = collab.publish(_scen(), pl, name, user, _S().get("loaded_version"), note)
+    no = publication_refusal(pl, "can't publish")
+    if no:
+        return None, no
+    try:
+        meta, _ = collab.publish(_scen(), pl, name, user, _S().get("loaded_version"), note)
+    except OSError as exc:
+        return None, _publish_failed(exc)
     _S().loaded_version = meta["version"]
     _set_safe(pl)                   # what was published, exactly
     if release:
@@ -6579,7 +6909,9 @@ def restore_request(snapshot_file: str) -> tuple[dict | None, str | None]:
                       f"Open it in Sandbox to inspect instead.")
     return dict(payload=payload, name=j.get("name", "restored"),
                 note=f"restored from v{j['version']}",
-                reason=f"restoring v{j['version']}"), None
+                reason=f"restoring v{j['version']}",
+                source={"version": j.get("version"), "model_rev": j.get("model_rev"),
+                        "build": j.get("build")}), None
 
 
 def discard_draft_offer() -> None:

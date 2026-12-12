@@ -32,6 +32,7 @@ from engine import (  # noqa: F401 — the planning engine, shared with the desk
 )
 from engine import (  # noqa: F401 — the planning engine, shared with the desktop app
     _cache, _busy, DEMAND_FILL_COLS, ROSTER_FILL_COLS, abs_step,
+    GRID_LIMITS, reject_step, rejection_notice, input_problems_notice,
     week_notes_view, set_week_notes, WEEK_NOTE_MAX,
     replace_plan, take_control_clash, take_control, release_control,
     executive_view, pva_block, EV_ALL, HEAT_INK_SWITCH,
@@ -930,6 +931,10 @@ def render_team_status() -> tuple[bool, str]:
     _bw = build_status()["warning"]
     if _bw:
         st.warning(_bw)
+    # Values already in the plan that the entry rules refuse today.
+    _ip = input_problems_notice()
+    if _ip:
+        st.error(_ip)
 
     # --- which plan year am I working in? -----------------------------
     # Only a control when there is a choice; a one-year team gets a caption
@@ -1102,7 +1107,9 @@ def render_team_status() -> tuple[bool, str]:
         _ready = st.checkbox(f"Yes — load v{_act_pre['version']} and set my "
                              "edits aside", key=f"take_confirm_{year}")
     if c1.button(take_label, width="stretch", disabled=not _ready):
-        take_control(year)       # engine: lock, re-seed if the plan moved
+        _no = take_control(year)   # engine: lock, re-seed if the plan moved
+        if _no:
+            st.session_state["_replace_msg"] = _no    # shown above, next run
         st.rerun()
     if c2.button("Sandbox", width="stretch"):
         st.session_state.sandbox = True
@@ -3363,6 +3370,10 @@ else:
         st.info("**Read-only** — take control (sidebar) to edit this plan, or "
                 "open a Sandbox to try changes privately. The grids below are "
                 "locked so nothing you type can be lost.")
+    # A refused cell is said on the NEXT run (the grid has to redraw first),
+    # above the tabs so it is seen whichever one is open.
+    if st.session_state.get(f"_grid_said_{view}"):
+        st.warning(st.session_state.pop(f"_grid_said_{view}"))
     tab_plan, tab_inputs, tab_nh = st.tabs(["Plan", "Weekly Inputs", "New-Hire Classes"])
 
     with tab_inputs:
@@ -3403,8 +3414,11 @@ else:
                         help="Measured membership that week. Blank = use the forecast. "
                              "Org-wide: enter it once and every LOB sees it. Filled "
                              "weeks drive the model AND the measured-CPM readout."),
-                    "Fcst Override": st.column_config.NumberColumn(format="localized"),
-                    "AHT (sec)": st.column_config.NumberColumn(format="localized"),
+                    "CPM": st.column_config.NumberColumn(min_value=0.0),
+                    "Fcst Override": st.column_config.NumberColumn(
+                        format="localized", min_value=0.0),
+                    "AHT (sec)": st.column_config.NumberColumn(
+                        format="localized", min_value=0.0),
                     "Shrinkage %": st.column_config.NumberColumn(
                         min_value=0.0, max_value=99.0, format="%.2f",
                         help="Paid time that is not seat time, for THIS week. "
@@ -3420,6 +3434,12 @@ else:
             # whole job is a different value every week. Same rule that took
             # the fill OFF Mentors a day earlier, applied in the other
             # direction: step changes fill, bounded events do not.
+            # Refused cells go back to what they held BEFORE the carry-forward
+            # below, so a refused value is never carried either.
+            _bad = reject_step(prev_demand, edited_demand, "demand")
+            if _bad:
+                st.session_state[f"_grid_said_{view}"] = rejection_notice(
+                    _bad, edited_demand["Week"])
             cpm_filled = any([forward_fill_step(prev_demand, edited_demand, c)
                               for c in DEMAND_FILL_COLS])
             # An own-base LOB's actual-membership entries are ITS OWN history
@@ -3428,7 +3448,7 @@ else:
             members_changed = (False if _lob_owns_members(lob.get("assumptions"))
                                else capture_members_actual(edited_demand))
             lob["demand"] = edited_demand
-            if cpm_filled or members_changed:
+            if cpm_filled or members_changed or _bad:
                 st.rerun()  # redraw: carried-forward CPM, and actuals mirrored org-wide
 
             # Measured CPM — the entered CPM checked against reality.
@@ -3523,9 +3543,18 @@ else:
                 prev_roster, state_key=f"roster_{view}", width="stretch", num_rows="fixed",
                 disabled=True if RO else ["Week"], hide_index=True,
                 # Display names only: the frame keeps its stored column names.
-                column_config={k: st.column_config.NumberColumn(v)
-                               for k, v in DISPLAY_LABELS.items()
-                               if k in prev_roster.columns})
+                # One config per column: its display name (when it has one) AND
+                # its floor (when it has one) — never one at the cost of the other.
+                column_config={
+                    k: st.column_config.NumberColumn(
+                        DISPLAY_LABELS.get(k),
+                        min_value=GRID_LIMITS["roster"].get(k, (None, None))[0])
+                    for k in prev_roster.columns
+                    if k in DISPLAY_LABELS or k in GRID_LIMITS["roster"]})
+            _bad_r = reject_step(prev_roster, edited_roster, "roster")
+            if _bad_r:
+                st.session_state[f"_grid_said_{view}"] = rejection_notice(
+                    _bad_r, edited_roster["Week"])
             # Mentors deliberately does NOT fill (user 2026-08-02). It shipped
             # LOA-shaped a day earlier on the reasoning that a mentoring stint
             # is a step change you edit back down — using it says otherwise: a
@@ -3536,6 +3565,7 @@ else:
                       for c in ROSTER_FILL_COLS]
             # Recorded departures are a count: -2 typed is stored as 2.
             filled.append(abs_step(edited_roster, "roster"))
+            filled.append(bool(_bad_r))
             lob["roster"] = edited_roster
             if any(filled):
                 st.rerun()  # redraw so the carried-forward cells show
