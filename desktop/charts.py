@@ -258,6 +258,26 @@ class DemandSupplyChart(_WeekChart):
         self.plot.enableAutoRange()
 
 
+class ScenarioChart(_WeekChart):
+    """Hiring Scenarios: Required, and Staffed for the plan as it stands
+    (muted, dashed) beside the scenario."""
+
+    NAMES = ("Required FTE", "Staffed FTE — plan now", "Staffed FTE — scenario")
+
+    def __init__(self, parent=None):
+        super().__init__("FTE", parent)
+
+    def set_data(self, ch: dict) -> None:
+        self._reset(ch["weeks"])
+        req, plan, scen = self.NAMES
+        self._line(req, np.round(ch["required"], 1), P.DEMAND, 2.0)
+        self._line(plan, np.round(ch["staffed_plan"], 1), P.MUTED, 2.0, dash=True)
+        self._line(scen, np.round(ch["staffed_scenario"], 1), P.SUPPLY, 2.6)
+        self.legend.set_items([(req, P.DEMAND, "line"), (plan, P.MUTED, "dash"),
+                               (scen, P.SUPPLY, "line")])
+        self.plot.enableAutoRange()
+
+
 class AttritionTrendChart(_WeekChart):
     """Cumulative departures: modelled (dashed) against recorded (solid)."""
 

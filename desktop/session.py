@@ -686,6 +686,21 @@ class Session:
             self._did(before, "class plan")
         return msg
 
+    # ---- Hiring Scenarios ----------------------------------------------------------
+    def hiring_scenario_view(self, lob: str, classes=None) -> dict:
+        return engine.hiring_scenario_view(lob, classes)
+
+    def apply_hiring_scenario(self, lob: str, classes) -> str:
+        """Put the scenario's classes in the line's class grid. One undo step.
+        Returns the engine's sentence, '' when nothing changed."""
+        if not self.editable() or lob not in self.state.lobs:
+            return ""
+        before = self._snapshot(lob)
+        msg = engine.apply_hiring_scenario(lob, classes)
+        if msg:
+            self._did(before, "hiring scenario")
+        return msg
+
     def can_undo(self) -> bool:
         return bool(self._undo) and self.editable()
 

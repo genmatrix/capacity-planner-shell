@@ -29,6 +29,7 @@ from . import startup, theme, wheelguard
 from .assumptions import AssumptionsPanel
 from .budgetpage import BudgetPage, FmtModel
 from .advisorpage import AdvisorPage
+from .scenariopage import ScenarioPage
 from .changelogpage import ChangeLogPage
 from .realdatapage import RealDataPage
 from .charts import AttritionTrendChart, DemandSupplyChart, MonthBarsChart, basis_note
@@ -523,7 +524,13 @@ class MainWindow(QMainWindow):
         # Same order as the browser app's navigation.
         self.advisor_page = AdvisorPage(self.session, say=self.say,
                                         on_change=self._advisor_changed)
-        self.pages.insertTab(2, self.advisor_page, "Hiring Advisor")
+        self.scenario_page = ScenarioPage(self.session, say=self.say,
+                                          on_change=self._scenario_changed)
+        self.pages.insertTab(2, self.scenario_page, engine.HIRING_SCENARIOS_PAGE)
+        # The Hiring Advisor is HIDDEN (the browser app's HIDDEN_PAGES): its
+        # page is built and its checks run, but it is a tab only when asked.
+        if os.environ.get("CP_SHOW_ALL_PAGES"):
+            self.pages.insertTab(3, self.advisor_page, "Hiring Advisor")
         self.pages.addTab(self.budget_page, "Budget")
         self.realdata_page = RealDataPage(self.session, say=self.say,
                                           on_change=self._realdata_changed)
@@ -659,7 +666,7 @@ class MainWindow(QMainWindow):
         # Hidden on the two pages that are read, not edited: the Executive View
         # and the Change log (its tables need the width).
         return self.pages.widget(page) not in (self.exec_view, self.changelog_page,
-                                               self.realdata_page)
+                                               self.realdata_page, self.scenario_page)
 
     def _apply_side(self) -> None:
         page = self.pages.currentIndex()
@@ -1154,6 +1161,7 @@ class MainWindow(QMainWindow):
         self.budget_page.mark_stale()
         self.changelog_page.mark_stale()
         self.advisor_page.mark_stale()
+        self.scenario_page.mark_stale()
         self.realdata_page.mark_stale()
         self.refresh_budget()
 
@@ -1164,6 +1172,11 @@ class MainWindow(QMainWindow):
         self.after_edit()
         if feeds:
             self._feeds_loaded()
+
+    def _scenario_changed(self) -> None:
+        """Hiring Scenarios applied a scenario to the working plan."""
+        self.after_edit()
+        self.scenario_page.refresh(force=True)
 
     def _advisor_changed(self) -> None:
         """The Hiring Advisor booked an interim or a class plan."""
@@ -1176,6 +1189,8 @@ class MainWindow(QMainWindow):
             self.budget_page.refresh()
         if self.pages.currentWidget() is self.advisor_page:
             self.advisor_page.refresh()
+        if self.pages.currentWidget() is self.scenario_page:
+            self.scenario_page.refresh()
         if self.pages.currentWidget() is self.realdata_page:
             self.realdata_page.refresh(inputs=False)
         if self.pages.currentWidget() is self.changelog_page:

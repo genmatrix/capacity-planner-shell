@@ -1,0 +1,386 @@
+"""The Hiring Scenarios page: change a COPY of one line's classes and read
+what it does to staffing and to the headcount budget.
+
+Nothing here computes or words anything: the page draws
+`engine.hiring_scenario_view` — the same dict the browser page draws. The
+class table edits the copy only; the plan changes when Apply is pressed, as
+one undo step."""
+from __future__ import annotations
+
+import pandas as pd
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLabel,
+                               QPushButton, QScrollArea, QSpinBox, QStyledItemDelegate,
+                               QTableView, QVBoxLayout, QWidget)
+
+import engine
+import palette as P
+
+from .budgetpage import FmtModel, _note, _table
+from .charts import ScenarioChart
+from .execview import _section, rich
+
+WEEK_COL = "Class Start Week"
+PCT_COLS = ("Training Attr %", "Coaching Attr %")
+
+
+def _text(md: str = "") -> QLabel:
+    lab = QLabel(rich(md))
+    lab.setWordWrap(True)
+    lab.setTextFormat(Qt.RichText)
+    return lab
+
+
+class ScenarioModel(QAbstractTableModel):
+    """The scenario's classes, editable. A refused entry changes nothing and is
+    said (`refused`); the model never resets itself inside `setData`."""
+    edited = Signal()
+    refused = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.df = pd.DataFrame()
+        self.weeks: list[str] = []
+
+    def set_frame(self, df: pd.DataFrame, weeks: list[str]) -> None:
+        self.beginResetModel()
+        self.df, self.weeks = df.reset_index(drop=True), list(weeks)
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self.df)
+
+    def columnCount(self, parent=QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self.df.columns)
+
+    def flags(self, index):
+        return Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsEditable
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role != Qt.DisplayRole:
+            return None
+        return str(self.df.columns[section]) if orientation == Qt.Horizontal else str(section + 1)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid() or role not in (Qt.DisplayRole, Qt.EditRole):
+            return None
+        v = self.df.iat[index.row(), index.column()]
+        if v is None or (not isinstance(v, str) and pd.isna(v)):
+            return ""
+        return v if isinstance(v, str) else f"{float(v):g}"
+
+    def setData(self, index, value, role=Qt.EditRole) -> bool:
+        if role != Qt.EditRole or not index.isValid():
+            return False
+        col = self.df.columns[index.column()]
+        text = str(value).strip()
+        if col == WEEK_COL:
+            if text and text not in self.weeks:
+                self.refused.emit(f"{text} is not a week of this plan — pick one from the list.")
+                return False
+            new = text or None
+        elif not text:
+            new = float("nan")
+        else:
+            num = pd.to_numeric(text.replace(",", ""), errors="coerce")
+            if pd.isna(num):
+                self.refused.emit(f"{col}: “{text}” is not a number — nothing changed.")
+                return False
+            if num < 0 or (col in PCT_COLS and num > 100):
+                self.refused.emit(f"{col} cannot be {'negative' if num < 0 else 'above 100'} "
+                                  "— nothing changed.")
+                return False
+            new = float(num)
+        old = self.df.iat[index.row(), index.column()]
+        if (new == old) or (not isinstance(new, str) and new is not None and pd.isna(new)
+                            and not isinstance(old, str) and old is not None and pd.isna(old)):
+            return True
+        self.df.iat[index.row(), index.column()] = new
+        self.dataChanged.emit(index, index, [Qt.DisplayRole, Qt.EditRole])
+        self.edited.emit()
+        return True
+
+
+class _WeekDelegate(QStyledItemDelegate):
+    """Class Start Week is picked from the plan's own weeks."""
+
+    def createEditor(self, parent, option, index):
+        if index.model().df.columns[index.column()] != WEEK_COL:
+            return super().createEditor(parent, option, index)
+        box = QComboBox(parent)
+        box.addItem("")
+        box.addItems(index.model().weeks)
+        return box
+
+    def setEditorData(self, editor, index):
+        if isinstance(editor, QComboBox):
+            editor.setCurrentText(index.data(Qt.EditRole) or "")
+        else:
+            super().setEditorData(editor, index)
+
+    def setModelData(self, editor, model, index):
+        if isinstance(editor, QComboBox):
+            model.setData(index, editor.currentText(), Qt.EditRole)
+        else:
+            super().setModelData(editor, model, index)
+
+
+class _BudgetModel(FmtModel):
+    """Months the scenario is over budget read in amber (and the sentence
+    above the table says so in words)."""
+
+    def __init__(self, parent=None):
+        super().__init__(row_names=True, parent=parent)
+        self.over: set[str] = set()
+
+    def data(self, index, role=Qt.DisplayRole):
+        if role == Qt.ForegroundRole and index.isValid() \
+                and self.df.columns[index.column()] == "Scenario − budget" \
+                and str(self.df.index[index.row()]) in self.over:
+            return QColor(P.AMBER_LT)
+        return super().data(index, role)
+
+
+class ScenarioPage(QScrollArea):
+    def __init__(self, session, *, say, on_change, parent=None):
+        super().__init__(parent)
+        self.session, self.say, self._on_change = session, say, on_change
+        self.stale, self.sv = True, None
+        self.scen: dict[str, pd.DataFrame] = {}      # line -> the scenario's classes
+        self.seed: dict[str, pd.DataFrame] = {}      # line -> the plan classes it started from
+        self.setWidgetResizable(True)
+        body = QWidget()
+        self.setWidget(body)
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(14, 10, 14, 10)
+
+        lay.addWidget(_section(engine.HIRING_SCENARIOS_PAGE))
+        lay.addWidget(_note(engine.HIRING_SCENARIOS_INTRO))
+        self.message = QLabel("", objectName="warn")
+        self.message.setWordWrap(True)
+        lay.addWidget(self.message)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Line of business"))
+        self.lob_box = QComboBox()
+        row.addWidget(self.lob_box)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        # ---- the classes -------------------------------------------------------------
+        self.class_title = _section("")
+        lay.addWidget(self.class_title)
+        lay.addWidget(_note(engine.SCENARIO_CLASSES_NOTE))
+        brow = QHBoxLayout()
+        brow.addWidget(QLabel("Seats"))
+        self.seats = QSpinBox()
+        self.seats.setRange(-500, 500)
+        self.seats.setToolTip(engine.SCENARIO_ADD_HELP)
+        brow.addWidget(self.seats)
+        self.add_btn = QPushButton(engine.SCENARIO_ADD_LABEL)
+        self.add_btn.setToolTip(engine.SCENARIO_ADD_HELP)
+        self.new_btn = QPushButton(engine.SCENARIO_NEW_CLASS_LABEL)
+        self.remove_btn = QPushButton("Remove selected class")
+        self.reset_btn = QPushButton(engine.SCENARIO_RESET_LABEL)
+        for b in (self.add_btn, self.new_btn, self.remove_btn, self.reset_btn):
+            brow.addWidget(b)
+        brow.addStretch(1)
+        lay.addLayout(brow)
+        self.class_model = ScenarioModel()
+        self.class_table = QTableView()
+        self.class_table.setModel(self.class_model)
+        self.class_table.setItemDelegate(_WeekDelegate(self.class_table))
+        self.class_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.class_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.class_table.verticalHeader().setDefaultSectionSize(24)
+        self.class_table.setMinimumHeight(170)
+        self.class_table.setMaximumHeight(240)
+        lay.addWidget(self.class_table)
+        self.skipped = _text()
+        self.skipped.setObjectName("warn")
+        lay.addWidget(self.skipped)
+
+        # ---- staffing ------------------------------------------------------------------
+        lay.addWidget(_section("Staffing"))
+        self.headline = _text()
+        lay.addWidget(self.headline)
+        self.gaps = _text()
+        self.gaps.setObjectName("warn")
+        lay.addWidget(self.gaps)
+        self.facts_model = FmtModel()
+        self.facts_table = _table(self.facts_model)
+        self.facts_table.setFixedHeight(24 * 5 + 30)
+        lay.addWidget(self.facts_table)
+        self.chart = ScenarioChart()
+        self.chart.setMinimumHeight(260)
+        lay.addWidget(self.chart)
+
+        # ---- headcount against budget -------------------------------------------------------
+        lay.addWidget(_section("Headcount against budget"))
+        self.budget_line = _text()
+        lay.addWidget(self.budget_line)
+        self.budget_notes = _note()
+        lay.addWidget(self.budget_notes)
+        self.budget_model = _BudgetModel()
+        self.budget_table = _table(self.budget_model)
+        self.budget_table.setFixedHeight(24 * 13 + 30)
+        lay.addWidget(self.budget_table)
+        lay.addWidget(_note(engine.SCENARIO_HC_DEFINITION))
+
+        arow = QHBoxLayout()
+        self.apply_btn = QPushButton(engine.SCENARIO_APPLY_LABEL)
+        self.apply_btn.setObjectName("primary")
+        arow.addWidget(self.apply_btn)
+        self.apply_note = _note()
+        arow.addWidget(self.apply_note, 1)
+        lay.addLayout(arow)
+
+        lay.addWidget(_section("Week by week"))
+        self.weekly_model = FmtModel()
+        self.weekly_table = _table(self.weekly_model)
+        self.weekly_table.setMinimumHeight(260)
+        lay.addWidget(self.weekly_table)
+        lay.addStretch(1)
+
+        self.lob_box.currentTextChanged.connect(lambda _t: self.refresh(force=True))
+        self.class_model.edited.connect(self._edited)
+        self.class_model.refused.connect(self._say_here)
+        self.add_btn.clicked.connect(self.add_seats)
+        self.new_btn.clicked.connect(self.new_class)
+        self.remove_btn.clicked.connect(self.remove_class)
+        self.reset_btn.clicked.connect(self.reset)
+        self.apply_btn.clicked.connect(self.apply)
+
+    # ---- state -------------------------------------------------------------------------
+    def mark_stale(self) -> None:
+        self.stale = True
+
+    def lob(self) -> str:
+        return self.lob_box.currentText()
+
+    def _say_here(self, text: str) -> None:
+        self.message.setText(text)
+        self.message.setVisible(bool(text))
+        if text:
+            self.say(text)
+
+    def _weeks(self, lob: str) -> list[str]:
+        return self.session.state.lobs[lob]["demand"]["Week"].astype(str).tolist()
+
+    def _fill_lines(self) -> None:
+        names = list(self.session.state.lobs)
+        if [self.lob_box.itemText(i) for i in range(self.lob_box.count())] == names:
+            return
+        keep = self.lob()
+        self.lob_box.blockSignals(True)
+        self.lob_box.clear()
+        self.lob_box.addItems(names)
+        if names:
+            cur = getattr(self.session, "lob", None)
+            pick = keep if keep in names else (cur if cur in names else engine._default_lob(names))
+            self.lob_box.setCurrentText(pick)
+        self.lob_box.blockSignals(False)
+
+    def _sync_seed(self, lob: str) -> bool:
+        """The scenario for `lob`, started from the plan's classes — and
+        started AGAIN when the plan's own classes moved under it. True when it
+        was (re)started."""
+        plan_now = engine.scenario_classes(lob)
+        if lob in self.scen and self.seed[lob].equals(plan_now):
+            return False
+        lost = lob in self.scen and not self.scen[lob].equals(self.seed[lob]) \
+            and not self.scen[lob].equals(plan_now)
+        self.scen[lob], self.seed[lob] = plan_now.copy(), plan_now.copy()
+        if lost:
+            self._say_here("The plan's classes changed, so the scenario was reset to them.")
+        return True
+
+    # ---- drawing -----------------------------------------------------------------------
+    def refresh(self, force: bool = False) -> None:
+        if not (self.stale or force):
+            return
+        self.stale = False
+        self._fill_lines()
+        lob = self.lob()
+        if not lob or lob not in self.session.state.lobs:
+            return
+        for gone in [n for n in self.scen if n not in self.session.state.lobs]:
+            self.scen.pop(gone), self.seed.pop(gone, None)
+        restarted = self._sync_seed(lob)
+        if restarted or self.class_model.df is not self.scen[lob]:
+            self._load_classes(lob)
+        self._draw(lob)
+
+    def _load_classes(self, lob: str) -> None:
+        # set_frame keeps the frame it is given, so an edit lands in self.scen[lob]
+        self.scen[lob] = self.scen[lob].reset_index(drop=True)
+        self.class_model.set_frame(self.scen[lob], self._weeks(lob))
+        self.scen[lob] = self.class_model.df
+
+    def _edited(self) -> None:
+        self._say_here("")
+        self._draw(self.lob())
+
+    def _draw(self, lob: str) -> None:
+        sv = self.sv = self.session.hiring_scenario_view(lob, self.scen[lob])
+        self.class_title.setText(f"Classes — {lob}")
+        self.skipped.setText(rich("<br>".join(sv["skipped"])))
+        self.skipped.setVisible(bool(sv["skipped"]))
+        self.headline.setText(rich(sv["headline"]))
+        self.gaps.setText(rich(sv["gaps_note"]))
+        self.gaps.setVisible(bool(sv["gaps_note"]))
+        self.facts_model.set_table(sv["facts"])
+        self.chart.set_data(sv["chart"])
+        self.budget_line.setText(rich(sv["budget_line"]))
+        self.budget_notes.setText(rich(" ".join(sv["budget_notes"])))
+        self.budget_notes.setVisible(bool(sv["budget_notes"]))
+        self.budget_model.over = set(sv["over_months"])
+        self.budget_model.set_table(sv["budget"], sv["budget_formats"])
+        self.weekly_model.set_table(sv["weekly"], sv["weekly_formats"])
+        can = self.session.editable()
+        self.apply_btn.setEnabled(can and sv["changed"])
+        self.apply_note.setText("" if can else
+                                "Applying needs edit control or a Sandbox; the scenario itself "
+                                "is yours to change either way.")
+        self.reset_btn.setEnabled(sv["changed"])
+        self.remove_btn.setEnabled(len(self.scen[lob]) > 0)
+
+    # ---- actions on the scenario copy ----------------------------------------------------
+    def _replace(self, lob: str, df: pd.DataFrame, said: str = "") -> None:
+        self.scen[lob] = df
+        self._load_classes(lob)
+        self._say_here(said)
+        self._draw(lob)
+
+    def add_seats(self) -> None:
+        lob = self.lob()
+        df, said = engine.scenario_add_seats(self.scen[lob], self.seats.value(), lob)
+        self._replace(lob, df, said)
+
+    def new_class(self) -> None:
+        lob = self.lob()
+        self._replace(lob, engine.scenario_new_class(self.scen[lob], lob),
+                      "Class added at the bottom of the table — set its start week and size.")
+
+    def remove_class(self) -> None:
+        lob = self.lob()
+        rows = sorted({i.row() for i in self.class_table.selectionModel().selectedIndexes()})
+        if not rows:
+            self._say_here("Select a class in the table first, then remove it.")
+            return
+        self._replace(lob, self.scen[lob].drop(index=rows).reset_index(drop=True),
+                      f"{len(rows)} class(es) removed from the scenario.")
+
+    def reset(self) -> None:
+        lob = self.lob()
+        self._replace(lob, engine.scenario_classes(lob), "Scenario reset to the plan's classes.")
+
+    def apply(self) -> bool:
+        lob = self.lob()
+        msg = self.session.apply_hiring_scenario(lob, self.scen[lob])
+        if not msg:
+            return False
+        self._on_change()                 # recompute; the page restarts from the new plan
+        self._say_here(msg)
+        return True

@@ -3426,6 +3426,280 @@ def apply_class_plan(donor: str, recs: list, lobs: dict | None = None) -> str:
             "Capacity Plan page, then publish.")
 
 
+# ---- Hiring Scenarios: try class changes against staffing and the headcount budget ----
+# The page that replaced the Hiring Advisor (user, 2026-12-12): no solver. A
+# planner edits a COPY of one line's classes and both apps show what that does
+# to staffing and to the headcount budget. Nothing here changes the plan until
+# `apply_hiring_scenario`; `compute_plan` is the only arithmetic.
+HIRING_SCENARIOS_PAGE = "Hiring Scenarios"
+HIRING_SCENARIOS_INTRO = (
+    "Try a hiring change before you make it. Edit the classes below — make one bigger, add "
+    "one, move its start week — and see what it does to staffing and to the headcount "
+    "budget. Nothing changes in the plan until you apply the scenario.")
+SCENARIO_HC_DEFINITION = (
+    "Headcount here = **agents in production + new hires in training or nesting**, averaged "
+    "over the month's weeks (a week belongs to the month its Wednesday is in). Leads, "
+    "supervisors and other support roles are **not** counted. Difference = headcount − "
+    "budget: positive means more people than budgeted.")
+SCENARIO_CLASSES_NOTE = (
+    "This is a copy of the line's classes. **Class Size** is how many people start; change it, "
+    "change the start week, add a row or remove one. A class with **Actual Grads** typed has "
+    "already graduated, so its size no longer moves the plan.")
+SCENARIO_ADD_LABEL = "Add to every class that has not started"
+SCENARIO_ADD_HELP = ("Adds this many seats (or removes them, if negative) to each class whose "
+                     "start week has not passed. Classes already running are left alone.")
+SCENARIO_NEW_CLASS_LABEL = "Add a class"
+SCENARIO_RESET_LABEL = "Reset to the plan's classes"
+SCENARIO_APPLY_LABEL = "Apply scenario to the working plan"
+SCENARIO_FACT_COLS = ["Measure", "Plan now", "Scenario", "Change"]
+SCENARIO_BUDGET_COLS = ["Budget HC", "Plan HC", "Scenario HC", "Plan − budget",
+                        "Scenario − budget", "Scenario − plan"]
+SCENARIO_BUDGET_FORMATS = {"Budget HC": "{:,.1f}", "Plan HC": "{:,.1f}", "Scenario HC": "{:,.1f}",
+                           "Plan − budget": "{:+,.1f}", "Scenario − budget": "{:+,.1f}",
+                           "Scenario − plan": "{:+,.1f}"}
+SCENARIO_WEEKLY_FORMATS = {"Required FTE": "{:,.1f}", "Staffed FTE — plan": "{:,.1f}",
+                           "Staffed FTE — scenario": "{:,.1f}", "Net FTE — plan": "{:+,.1f}",
+                           "Net FTE — scenario": "{:+,.1f}", "Headcount — plan": "{:,.1f}",
+                           "Headcount — scenario": "{:,.1f}",
+                           "In training or nesting — scenario": "{:,.1f}"}
+SCENARIO_OVER_EPS = 0.05          # headcount: a smaller overage is rounding
+
+
+def scenario_classes(lob: str, lobs: dict | None = None) -> pd.DataFrame:
+    """A detached copy of one line's classes — what a scenario starts from."""
+    lobs = lobs if lobs is not None else _S().lobs
+    return _scenario_clean(lobs[lob]["nh"], lobs[lob]["nh"].columns)
+
+
+def _scenario_clean(classes: pd.DataFrame, columns) -> pd.DataFrame:
+    """An edited class table in the plan's own shape: the plan's columns in
+    order, numbers as floats, wholly blank rows dropped, a RangeIndex."""
+    df = pd.DataFrame(classes).copy().reindex(columns=list(columns))
+    for c in df.columns:
+        if c in TEXT_GRID_COLS:
+            df[c] = [None if (v is None or (isinstance(v, float) and pd.isna(v))
+                              or str(v).strip() == "") else str(v) for v in df[c]]
+            df[c] = df[c].astype("object")
+        else:
+            df[c] = pd.to_numeric(df[c], errors="coerce").astype(float)
+    return df.dropna(how="all").reset_index(drop=True)
+
+
+def _scenario_open(classes: pd.DataFrame, weeks: list[str]) -> np.ndarray:
+    """True for classes a planner can still change the size of: the start week
+    is on the calendar and has not passed, and no Actual Grads is typed."""
+    passed = dict(zip(weeks, _weeks_passed(weeks)))
+    grads = pd.to_numeric(classes.get("Actual Grads"), errors="coerce") \
+        if "Actual Grads" in classes else pd.Series(np.nan, index=classes.index)
+    return np.array([(w in passed) and (not passed[w]) and pd.isna(g)
+                     for w, g in zip(classes["Class Start Week"], grads)], dtype=bool)
+
+
+def scenario_add_seats(classes: pd.DataFrame, seats: float, lob: str,
+                       lobs: dict | None = None) -> tuple[pd.DataFrame, str]:
+    """`seats` added to every class that has not started (never below 0).
+    Returns (the new table, what to say)."""
+    lobs = lobs if lobs is not None else _S().lobs
+    df = _scenario_clean(classes, lobs[lob]["nh"].columns)
+    seats = float(pd.to_numeric(seats, errors="coerce"))
+    if not len(df) or pd.isna(seats) or seats == 0:
+        return df, "Nothing to add — enter a number of seats other than 0."
+    is_open = _scenario_open(df, lobs[lob]["demand"]["Week"].astype(str).tolist())
+    size = pd.to_numeric(df["Class Size"], errors="coerce")
+    hit = is_open & size.notna().to_numpy()
+    if not hit.any():
+        return df, ("No class is still ahead of today, so nothing was changed. "
+                    f"Use “{SCENARIO_NEW_CLASS_LABEL}” to add one.")
+    df.loc[hit, "Class Size"] = np.maximum(size[hit] + seats, 0.0)
+    left = int(len(df) - hit.sum())
+    return df, (f"{seats:+g} seat(s) on {int(hit.sum())} class(es) that have not started"
+                + (f" · {left} already running or finished left alone" if left else "") + ".")
+
+
+def scenario_new_class(classes: pd.DataFrame, lob: str,
+                       lobs: dict | None = None) -> pd.DataFrame:
+    """The table with one more class: the first week still ahead, the last
+    class's size and stage lengths (the same template the class grid seeds)."""
+    lobs = lobs if lobs is not None else _S().lobs
+    df = _scenario_clean(classes, lobs[lob]["nh"].columns)
+    weeks = lobs[lob]["demand"]["Week"].astype(str).tolist()
+    tpl = advisor_template(lob, {lob: {**lobs[lob], "nh": df}})
+    size = pd.to_numeric(df["Class Size"], errors="coerce").dropna()
+    row = {"Class Start Week": weeks[min(_first_future(weeks), len(weeks) - 1)],
+           "Class Size": float(size.iloc[-1]) if len(size) else 10.0}
+    for f in ADVISOR_TEMPLATE_FIELDS:
+        row[f["column"]] = float(tpl[f["key"]])
+    return pd.concat([df, pd.DataFrame([row]).reindex(columns=df.columns)], ignore_index=True)
+
+
+def _scenario_seats(classes: pd.DataFrame, weeks: list[str]) -> float:
+    """Seats in the classes the engine counts (same skip rules it uses)."""
+    if not len(classes):
+        return 0.0
+    size = pd.to_numeric(classes["Class Size"], errors="coerce")
+    tr = pd.to_numeric(classes["Training Wks"], errors="coerce")
+    co = pd.to_numeric(classes["Coaching Wks"], errors="coerce")
+    ok = classes["Class Start Week"].isin(weeks) & (size > 0) & ~(tr.isna() & co.isna())
+    return float(size[ok].sum())
+
+
+def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
+                         lobs: dict | None = None) -> dict:
+    """Everything the Hiring Scenarios page shows for one line: the plan as it
+    stands beside the plan with `classes` in place of the line's own. Both apps
+    draw this; neither computes or words any of it. Pure — nothing changes.
+
+    Headcount is agents in production plus new hires in training or nesting
+    (`hc_budget_weekly` with leads off): never leads, supervisors or support."""
+    lobs = lobs if lobs is not None else _S().lobs
+    d = lobs[lob]
+    base = scenario_classes(lob, lobs)
+    scen = base if classes is None else _scenario_clean(classes, d["nh"].columns)
+    d0, d1 = {**d, "nh": base}, {**d, "nh": scen}
+    p0, p1 = compute_plan(d0), compute_plan(d1)
+    weeks = p0["Week"].astype(str).tolist()
+
+    def col(p, c):
+        return pd.to_numeric(p[c], errors="coerce").to_numpy(dtype=float).copy()
+
+    req, st0, st1 = col(p0, "Required FTE"), col(p0, "Staffed FTE"), col(p1, "Staffed FTE")
+    n0, n1 = col(p0, "Net FTE"), col(p1, "Net FTE")
+    hc0, hc1 = hc_budget_weekly(d0, p0, False), hc_budget_weekly(d1, p1, False)
+    pipe1 = nh_pipeline_hc(weeks, scen)
+    changed = not base.equals(scen)
+
+    # ---- staffing: the same three facts the Change log reports ----
+    known = np.isfinite(n0) & np.isfinite(n1)
+    kw = [w for w, k in zip(weeks, known) if k]
+    a = _position_facts({"weeks": kw, "net": n0[known]})
+    b = _position_facts({"weeks": kw, "net": n1[known]})
+    moved = float(np.max(np.abs(n1[known] - n0[known]))) if known.any() else 0.0
+
+    def first(f):
+        return IMPACT_NONE if f is None or not f["first"] else week_words(f["first"])
+
+    def worst(f):
+        return "—" if f is None else f"{f['worst']:+.1f} (week of {week_words(f['worst_week'])})"
+
+    def delta(x, y, fmt="{:+,.1f}"):
+        return "—" if abs(y - x) < 1e-9 else fmt.format(y - x)
+
+    seats0, seats1 = _scenario_seats(base, weeks), _scenario_seats(scen, weeks)
+    if a is None or b is None:
+        first_chg = "—"
+    elif a["first"] == b["first"]:
+        first_chg = "—"
+    elif a["first"] is None:
+        first_chg = "now runs short"
+    elif b["first"] is None:
+        first_chg = "no longer runs short"
+    else:
+        n = b["first_i"] - a["first_i"]
+        first_chg = f"{-n} week(s) earlier" if n < 0 else f"{n} week(s) later"
+    facts = pd.DataFrame([
+        ["First short week", first(a), first(b), first_chg],
+        ["Worst Net FTE", worst(a), worst(b),
+         "—" if a is None or b is None else delta(a["worst"], b["worst"])],
+        ["Weeks short", "—" if a is None else str(a["short"]), "—" if b is None else str(b["short"]),
+         "—" if a is None or b is None else delta(a["short"], b["short"], "{:+,.0f}")],
+        ["Seats in classes", f"{seats0:,.0f}", f"{seats1:,.0f}", delta(seats0, seats1, "{:+,.0f}")],
+        ["Year-end headcount (agents + trainees)", f"{hc0[-1]:,.1f}", f"{hc1[-1]:,.1f}",
+         delta(hc0[-1], hc1[-1])],
+    ], columns=SCENARIO_FACT_COLS)
+    if not changed:
+        headline = ("The scenario matches the plan's classes — change a class to see what it "
+                    "does.")
+    elif a is None or b is None or moved < IMPACT_EPS:
+        headline = f"**{lob}**: no change to the staffing position."
+    else:
+        headline = f"**{lob}**: {_impact_words(a, b, True, moved)}"
+    gaps = int((~known).sum())
+
+    weekly = pd.DataFrame({
+        "Week": weeks, "Required FTE": req, "Staffed FTE — plan": st0,
+        "Staffed FTE — scenario": st1, "Net FTE — plan": n0, "Net FTE — scenario": n1,
+        "Headcount — plan": hc0, "Headcount — scenario": hc1,
+        "In training or nesting — scenario": pipe1}).round(2)
+
+    # ---- headcount against the typed budget ----
+    month = [week_owner_date(w).month for w in weeks]
+
+    def monthly(hc):
+        ser = pd.Series(hc).groupby(month).mean()
+        return np.array([float(ser.get(m, np.nan)) for m in range(1, 13)])
+
+    typed = hc_budget_frame(None, lobs)[lob].to_numpy(dtype=float)
+    m0, m1 = monthly(hc0), monthly(hc1)
+    bud = pd.DataFrame({"Budget HC": typed, "Plan HC": m0, "Scenario HC": m1,
+                        "Plan − budget": m0 - typed, "Scenario − budget": m1 - typed,
+                        "Scenario − plan": m1 - m0},
+                       index=pd.Index(HC_BUDGET_MONTHS, name="Month"))
+    has = np.isfinite(typed) & np.isfinite(m1)
+    avg = {c: (float(bud[c][has].mean()) if has.any() else np.nan)
+           if "budget" in c or c == "Budget HC" else float(np.nanmean(bud[c]))
+           for c in SCENARIO_BUDGET_COLS}
+    bud.loc["Year avg"] = avg
+    over = [(HC_BUDGET_MONTHS[i], float(m1[i] - typed[i])) for i in range(12)
+            if has[i] and m1[i] - typed[i] > SCENARIO_OVER_EPS]
+    over0 = [HC_BUDGET_MONTHS[i] for i in range(12)
+             if has[i] and m0[i] - typed[i] > SCENARIO_OVER_EPS]
+    notes = []
+    if not np.isfinite(typed).any():
+        status = "none"
+        budget_line = (f"No headcount budget is typed for {lob} in {plan_year()} — enter one on "
+                       "the Budget page to compare. Plan and scenario headcount are shown "
+                       "without it.")
+    else:
+        status = "over" if over else "ok"
+        if over:
+            pk = max(over, key=lambda x: x[1])
+            budget_line = (f"**Over budget** in {len(over)} month(s): "
+                           + ", ".join(m for m, _v in over)
+                           + f" — most in {pk[0]} ({pk[1]:+.1f})."
+                           + (f" The plan as it stands is already over in {len(over0)}."
+                              if over0 else " The plan as it stands is within budget."))
+        else:
+            budget_line = ("**Within budget** in every month that has one."
+                           + (f" The plan as it stands is over in {len(over0)} month(s)."
+                              if over0 else ""))
+        if not np.isfinite(typed).all():
+            notes.append("Some months have no budget typed; they show no difference.")
+        if lob in hc_budget_leads(None, lobs):
+            notes.append("This line's budget is marked on the Budget page as including leads. "
+                         "The figures here count agents and trainees only, so they sit below "
+                         "that budget by about the number of leads.")
+    return {
+        "lob": lob, "title": HIRING_SCENARIOS_PAGE, "intro": HIRING_SCENARIOS_INTRO,
+        "classes": scen, "changed": changed, "skipped": _incomplete_classes(scen),
+        "headline": headline, "facts": facts,
+        "gaps_note": (f"{gaps} week(s) have forecast contacts but no AHT, so their requirement "
+                      "is unknown; they are left out of the staffing figures."
+                      if gaps else ""),
+        "weekly": weekly, "weekly_formats": SCENARIO_WEEKLY_FORMATS,
+        "chart": {"weeks": weeks, "required": req, "staffed_plan": st0,
+                  "staffed_scenario": st1},
+        "budget": bud.round(2), "budget_formats": SCENARIO_BUDGET_FORMATS,
+        "budget_status": status, "budget_line": budget_line, "budget_notes": notes,
+        "over_months": [m for m, _v in over], "definition": SCENARIO_HC_DEFINITION,
+    }
+
+
+def apply_hiring_scenario(lob: str, classes: pd.DataFrame, lobs: dict | None = None) -> str:
+    """Replace one line's classes with the scenario's (working plan only).
+    Returns what to say; '' when the scenario is the plan already."""
+    lobs = lobs if lobs is not None else _S().lobs
+    if lob not in lobs:
+        return ""
+    scen = _scenario_clean(classes, lobs[lob]["nh"].columns)
+    if scenario_classes(lob, lobs).equals(scen):
+        return ""
+    weeks = lobs[lob]["demand"]["Week"].astype(str).tolist()
+    lobs[lob]["nh"] = scen
+    return (f"Scenario applied to {lob}: {len(scen)} class(es), "
+            f"{_scenario_seats(scen, weeks):,.0f} seat(s) — review on the Capacity Plan page, "
+            "then publish.")
+
+
 UNMAPPED_LOB = "— unmapped —"
 
 

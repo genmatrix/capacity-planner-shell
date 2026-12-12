@@ -1111,7 +1111,7 @@ if "lobs" not in st.session_state:
 # visiting Real Data must never be a per-session prerequisite (2026-07-15).
 autoload_feeds()
 
-ALL_PAGES = ["Executive View", "Capacity Plan", "Hiring Advisor",
+ALL_PAGES = ["Executive View", "Capacity Plan", engine.HIRING_SCENARIOS_PAGE, "Hiring Advisor",
              "Budget", "Real Data", "ACD Shrinkage", "Change log", "Guide"]
 
 # ---- Decommissioned pages: hidden from the product, kept in the code --------
@@ -1137,8 +1137,13 @@ ALL_PAGES = ["Executive View", "Capacity Plan", "Hiring Advisor",
 # reached its phase). The set stays as the mechanism for any future hide;
 # the check that kept the page proven while hidden ran green the whole time,
 # which is exactly why revival is one line.
+#
+# Hiring Advisor HIDDEN AGAIN 2026-12-12 (user decision): the page became
+# "Hiring Scenarios" — a planner tries class changes and reads the effect, with
+# no solver recommending anything. The solver, its page and its four cadence
+# controls are hidden by this set, not deleted, and their checks still run.
 HIDDEN_PAGES = (frozenset() if os.environ.get("CP_SHOW_ALL_PAGES")
-                else frozenset())
+                else frozenset({"Hiring Advisor"}))
 
 PAGES = [p for p in ALL_PAGES if p not in HIDDEN_PAGES]
 
@@ -2169,6 +2174,21 @@ from Customer Support. The app prices this honestly:
 4. For a **permanent** backfill, enter it by hand instead: +1 on the specialty
    line's Productive Transfers, −1 on MS, same week.
 """),
+    ("Trying a hiring scenario", """
+1. Open **Hiring Scenarios** and pick a line of business. The table is a
+   **copy** of that line's classes — nothing you do here touches the plan.
+2. Change it: make a class bigger or smaller, move its start week, add a
+   class, or use *Add to every class that has not started* to add the same
+   number of seats across the board.
+3. Read the result. **Staffing** shows the first short week, the worst week
+   and the number of weeks short, for the plan as it stands and for your
+   scenario. **Headcount against budget** shows monthly headcount for both
+   beside the typed budget — agents in production plus new hires in training
+   or nesting; leads and supervisors are not counted.
+4. Happy with it? **Apply scenario to the working plan** (needs edit control
+   or a Sandbox), review the classes on Capacity Plan, then publish. Not
+   happy? **Reset to the plan's classes**.
+"""),
     ("Planning hiring classes", """
 1. Open **Hiring Advisor**. The class plan section reads the current plan
    and answers: *when must classes start, and how big, to keep every week
@@ -2357,6 +2377,7 @@ PAGE_HELP = {
                          "Trying a what-if safely", "Pasting from Excel"],
     "Hiring Advisor": ["Covering a specialty shortfall with an interim",
                           "Planning hiring classes"],
+    "Hiring Scenarios": ["Trying a hiring scenario"],
     # Only recipes for the task you do ON this page — pairing Budget with the
     # Executive View's reading guide was an authoring slip, not a design.
     "Budget": ["Building next year's budget", "Once a year — rolling into the new year",
@@ -2376,6 +2397,7 @@ RECIPE_PAGE = {
     "Answering \"who changed this, and why?\"": "Change log",
     "Covering a specialty shortfall with an interim": "Hiring Advisor",
     "Planning hiring classes": "Hiring Advisor",
+    "Trying a hiring scenario": "Hiring Scenarios",
     "Reading the Executive View": "Executive View",
     "Data health warnings": "Real Data",
     "Pasting from Excel": "Capacity Plan",
@@ -2961,6 +2983,141 @@ def render_advisor_page(ro: bool):
         st.caption(av["none"])
 
 
+def _hs_keys(lob: str) -> tuple[str, str]:
+    # 'as_' so a plan load drops them (`_purge_assumption_widgets`): a scenario
+    # started on one plan is not carried onto another.
+    return f"as_hs_scen_{lob}", f"as_hs_seed_{lob}"
+
+
+def _hs_act(lob: str, what: str) -> None:
+    """A scenario shortcut, run as a button callback: it changes the scenario
+    copy before the script draws, so the grid re-seeds from it this run."""
+    ss = st.session_state
+    k_scen, _k = _hs_keys(lob)
+    if what == "add":
+        ss[k_scen], ss["_hs_said"] = engine.scenario_add_seats(
+            ss[k_scen], ss.get("hs_seats", 0), lob)
+    elif what == "new":
+        ss[k_scen] = engine.scenario_new_class(ss[k_scen], lob)
+        ss["_hs_said"] = "Class added at the bottom of the table — set its start week and size."
+    elif what == "reset":
+        ss[k_scen] = engine.scenario_classes(lob)
+        ss["_hs_said"] = "Scenario reset to the plan's classes."
+
+
+def render_scenarios_page(ro: bool):
+    """Draws `engine.hiring_scenario_view` — the desktop page draws the same dict.
+
+    The class table here is a private COPY, so it stays editable for a viewer;
+    only Apply changes the plan, and only Apply is gated on `ro`."""
+    import altair as alt
+    ss = st.session_state
+    st.header(engine.HIRING_SCENARIOS_PAGE)
+    page_help(engine.HIRING_SCENARIOS_PAGE)
+    st.caption(engine.HIRING_SCENARIOS_INTRO)
+    names = list(ss.lobs)
+    if not names:
+        return
+    lob = st.selectbox("Line of business", names, index=names.index(_default_lob(names)),
+                       key="hs_lob")
+    k_scen, k_seed = _hs_keys(lob)
+    plan_now = engine.scenario_classes(lob)
+    if k_scen not in ss or k_seed not in ss:
+        ss[k_scen], ss[k_seed] = plan_now.copy(), plan_now.copy()
+    elif not ss[k_seed].equals(plan_now):
+        # The plan's own classes moved under the scenario (an edit on Capacity
+        # Plan, an apply, a colleague's version): start again from them.
+        was_edited = not engine._scenario_clean(ss[k_scen], plan_now.columns).equals(ss[k_seed]) \
+            and not engine._scenario_clean(ss[k_scen], plan_now.columns).equals(plan_now)
+        ss[k_scen], ss[k_seed] = plan_now.copy(), plan_now.copy()
+        if was_edited:
+            st.info("The plan's classes changed, so the scenario was reset to them.")
+    if ss.get("_hs_said"):
+        st.success(ss.pop("_hs_said"))
+
+    st.subheader(f"Classes — {lob}")
+    st.caption(engine.SCENARIO_CLASSES_NOTE)
+    c1, c2, c3, c4 = st.columns([1.2, 1.6, 1, 1.4], vertical_alignment="bottom")
+    c1.number_input("Seats", -500, 500, 0, 1, key="hs_seats", help=engine.SCENARIO_ADD_HELP)
+    c2.button(engine.SCENARIO_ADD_LABEL, key="hs_add", on_click=_hs_act, args=(lob, "add"))
+    c3.button(engine.SCENARIO_NEW_CLASS_LABEL, key="hs_new", on_click=_hs_act, args=(lob, "new"))
+    c4.button(engine.SCENARIO_RESET_LABEL, key="hs_reset", on_click=_hs_act,
+              args=(lob, "reset"))
+    ss[k_scen] = stable_editor(
+        ss[k_scen], state_key=f"hs_{lob}", width="stretch", num_rows="dynamic",
+        hide_index=True,
+        column_config={
+            "Class Start Week": st.column_config.SelectboxColumn(
+                options=ss.lobs[lob]["demand"]["Week"].tolist()),
+            "Class Size": st.column_config.NumberColumn(min_value=0.0, format="%.0f"),
+            "Training Wks": st.column_config.NumberColumn(min_value=0.0, format="%.0f"),
+            "Coaching Wks": st.column_config.NumberColumn(min_value=0.0, format="%.0f"),
+            "Training Attr %": st.column_config.NumberColumn(
+                min_value=0.0, max_value=100.0, format="%.1f"),
+            "Coaching Attr %": st.column_config.NumberColumn(
+                min_value=0.0, max_value=100.0, format="%.1f"),
+            "Actual Grads": st.column_config.NumberColumn(min_value=0.0, format="%.1f"),
+        })
+    sv = engine.hiring_scenario_view(lob, ss[k_scen])
+    for why in sv["skipped"]:
+        st.warning(why)
+
+    st.subheader("Staffing")
+    st.markdown(sv["headline"])
+    if sv["gaps_note"]:
+        st.warning(sv["gaps_note"])
+    st.dataframe(sv["facts"], hide_index=True, width="stretch", key="hs_facts")
+    ch = sv["chart"]
+    long = pd.concat([
+        pd.DataFrame({"Week": ch["weeks"], "FTE": ch["required"], "Series": "Required FTE"}),
+        pd.DataFrame({"Week": ch["weeks"], "FTE": ch["staffed_plan"],
+                      "Series": "Staffed FTE — plan now"}),
+        pd.DataFrame({"Week": ch["weeks"], "FTE": ch["staffed_scenario"],
+                      "Series": "Staffed FTE — scenario"})], ignore_index=True)
+    long["Week"] = pd.to_datetime(long["Week"])
+    order = ["Required FTE", "Staffed FTE — plan now", "Staffed FTE — scenario"]
+    brand.chart(
+        alt.Chart(long).mark_line(strokeWidth=2).encode(
+            x=alt.X("Week:T", title=None),
+            y=alt.Y("FTE:Q", title="FTE", scale=alt.Scale(zero=False)),
+            color=alt.Color("Series:N", sort=order, title=None,
+                            scale=alt.Scale(domain=order,
+                                            range=[brand.DEMAND, brand.MUTED, brand.SUPPLY]),
+                            legend=alt.Legend(orient="top")),
+            strokeDash=alt.StrokeDash("Series:N", sort=order, legend=None,
+                                      scale=alt.Scale(domain=order,
+                                                      range=[[1, 0], [5, 4], [1, 0]])),
+            tooltip=[alt.Tooltip("Week:T", format="%b %d"), "Series:N",
+                     alt.Tooltip("FTE:Q", format=",.1f")]),
+        height=280)
+
+    st.subheader("Headcount against budget")
+    st.markdown(sv["budget_line"])
+    for n in sv["budget_notes"]:
+        st.caption(n)
+    over = set(sv["over_months"])
+
+    def _amber(row):
+        return [f"color:{brand.AMBER_LT};font-weight:600"
+                if (c == "Scenario − budget" and row.name in over) else "" for c in row.index]
+    st.dataframe(sv["budget"].style.format(sv["budget_formats"], na_rep="—")
+                 .apply(_amber, axis=1), width="stretch", key="hs_budget")
+    st.caption(sv["definition"])
+    with st.expander("Week by week"):
+        st.dataframe(sv["weekly"].style.format(sv["weekly_formats"], na_rep="—"),
+                     hide_index=True, width="stretch", key="hs_weekly")
+
+    if st.button(engine.SCENARIO_APPLY_LABEL, key="hs_apply", type="primary",
+                 disabled=ro or not sv["changed"]):
+        msg = engine.apply_hiring_scenario(lob, ss[k_scen])
+        if msg:
+            ss["_hs_said"] = msg
+        st.rerun()
+    if ro:
+        st.caption("Applying needs edit control or a Sandbox; the scenario itself is yours to "
+                   "change either way.")
+
+
 def _impact_table(imp: dict, key: str) -> None:
     """A staffing-impact frame, printed with the engine's formats."""
     f = imp["frame"]
@@ -3046,6 +3203,8 @@ if page == "Executive View":
     render_executive_view()
 elif page == "Hiring Advisor":
     render_advisor_page(RO)
+elif page == engine.HIRING_SCENARIOS_PAGE:
+    render_scenarios_page(RO)
 elif page == "Budget":
     render_budget_page()
 elif page == "Guide":
