@@ -143,7 +143,8 @@ class _BudgetModel(FmtModel):
 
 
 class ScenarioPage(QScrollArea):
-    def __init__(self, session, *, say, on_change, on_line=None, export=None, parent=None):
+    def __init__(self, session, *, say, on_change, on_line=None, export=None, ask=None,
+                 parent=None):
         super().__init__(parent)
         self.session, self.say, self._on_change = session, say, on_change
         self._on_line = on_line              # tells the window which line this page is on
@@ -157,6 +158,10 @@ class ScenarioPage(QScrollArea):
         # only, and never dropped when the plan's own classes move
         self.saved: dict[tuple, list] = {}
         self._export, self.cmp = export, None
+        # (year, line) -> {"name", "base"}: the saved scenario the class table
+        # was LOADED from, with the plan classes it was saved against
+        self.loaded: dict[tuple, dict] = {}
+        self._ask, self.review = ask or (lambda text: False), None
         self.setWidgetResizable(True)
         body = QWidget()
         self.setWidget(body)
@@ -234,6 +239,13 @@ class ScenarioPage(QScrollArea):
         self.apply_note = _note()
         arow.addWidget(self.apply_note, 1)
         lay.addLayout(arow)
+        # shown only for a scenario saved against OLDER plan classes
+        self.review_text = _text()
+        self.review_text.setObjectName("warn")
+        lay.addWidget(self.review_text)
+        self.review_model = FmtModel()
+        self.review_table = _table(self.review_model)
+        lay.addWidget(self.review_table)
 
         # ---- named alternatives, side by side ---------------------------------------------
         lay.addWidget(_section(engine.SCENARIO_COMPARE_TITLE))
@@ -362,7 +374,8 @@ class ScenarioPage(QScrollArea):
         lob = self.lob()
         # only a TYPED name: an empty box never overwrites the one selected
         name = self.name_edit.text()
-        new, said, ok = engine.scenario_save(self.saved_list(lob), name, self.scen_frame(lob))
+        new, said, ok = engine.scenario_save(self.saved_list(lob), name, self.scen_frame(lob),
+                                             base=engine.scenario_classes(lob))
         if ok:
             self.saved[self._key(lob)] = new
             self.name_edit.clear()
@@ -377,6 +390,7 @@ class ScenarioPage(QScrollArea):
         sc = next((s for s in self.saved_list(lob) if s["name"] == name), None)
         if sc is None:
             return
+        self.loaded[self._key(lob)] = {"name": name, "base": sc.get("base")}
         # a COPY: editing the table afterwards never changes what was saved
         self._replace(lob, sc["classes"].copy(),
                       f"'{name}' loaded into the class table — nothing is applied yet.")
@@ -440,6 +454,7 @@ class ScenarioPage(QScrollArea):
         lost = k in self.scen and not self.scen[k].equals(self.seed[k]) \
             and not self.scen[k].equals(plan_now)
         self.scen[k], self.seed[k] = plan_now.copy(), plan_now.copy()
+        self.loaded.pop(k, None)             # the table is the plan's again
         if lost:
             self._say_here("The plan's classes changed, so the scenario was reset to them.")
         return True
@@ -508,6 +523,15 @@ class ScenarioPage(QScrollArea):
             "Not applied yet — the plan is unchanged until you apply." if sv["changed"] else "")
         self.reset_btn.setEnabled(sv["changed"])
         self.remove_btn.setEnabled(len(self.scen_frame(lob)) > 0)
+        ld = self.loaded.get(self._key(lob))
+        rv = self.review = engine.scenario_apply_review(
+            lob, self.scen_frame(lob), ld["base"] if ld else None)
+        show = rv["needs_confirm"] and sv["changed"]
+        self.review_text.setText(rich(rv["text"]))
+        self.review_model.set_table(rv["frame"])
+        self.review_table.setFixedHeight(24 * min(max(len(rv["frame"]), 1), 8) + 30)
+        self.review_text.setVisible(show)
+        self.review_table.setVisible(show)
         self._draw_compare(lob)
 
     # ---- actions on the scenario copy ----------------------------------------------------
@@ -571,12 +595,25 @@ class ScenarioPage(QScrollArea):
 
     def reset(self) -> None:
         lob = self.lob()
+        self.loaded.pop(self._key(lob), None)
         self._replace(lob, engine.scenario_classes(lob), "Scenario reset to the plan's classes.")
 
     def apply(self) -> bool:
         lob = self.lob()
-        res = self.session.apply_hiring_scenario(lob, self.scen_frame(lob))
+        ld = self.loaded.get(self._key(lob))
+        base = ld["base"] if ld else None
+        res = self.session.apply_hiring_scenario(lob, self.scen_frame(lob), base=base)
+        if res.get("needs_confirm"):
+            # the review is on the page; the question repeats its headline
+            rv = res["review"]
+            if not self._ask(rv["text"].replace("**", "") + "\n\nReplace the plan's classes "
+                             "with this scenario?"):
+                self._say_here("Not applied — the plan's classes are unchanged.")
+                return False
+            res = self.session.apply_hiring_scenario(lob, self.scen_frame(lob), base=base,
+                                                     confirmed=True)
         if res["ok"]:
+            self.loaded.pop(self._key(lob), None)
             self._on_change()             # recompute; the page restarts from the new plan
         self._say_here(res["message"])
         return res["ok"]

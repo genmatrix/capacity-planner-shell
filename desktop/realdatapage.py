@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox,
-                               QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton,
+                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QPlainTextEdit, QPushButton,
                                QScrollArea, QTableWidget, QTableWidgetItem, QTabWidget,
                                QVBoxLayout, QWidget)
 
@@ -38,9 +39,10 @@ def _scroll_tab() -> tuple[QScrollArea, QVBoxLayout]:
 
 
 class RealDataPage(QWidget):
-    def __init__(self, session, *, say, on_change, parent=None):
+    def __init__(self, session, *, say, on_change, current_lob=None, parent=None):
         super().__init__(parent)
         self.session, self.say, self._on_change = session, say, on_change
+        self._current_lob = current_lob or (lambda: "")
         self.stale, self.rv, self.pv = True, None, None
         self.map_tables: dict[str, QTableWidget] = {}
         top = QVBoxLayout(self)
@@ -180,10 +182,23 @@ class RealDataPage(QWidget):
         lay.addWidget(self.shrink_note)
         row = QHBoxLayout()
         self.range_labels = [QLabel(t) for t in engine.APPLY_RANGE_LABELS]
-        self.lines_box, self.start_box, self.end_box = QComboBox(), QComboBox(), QComboBox()
-        for lab, box in zip(self.range_labels, (self.lines_box, self.start_box, self.end_box)):
-            row.addWidget(lab)
-            row.addWidget(box)
+        # Lines are TICKED, one or several — the same multi-select as the
+        # browser app. Only the line the window is on starts ticked: applying
+        # to every line at once is a choice, never the default (2026-12-12).
+        self.lines_list = QListWidget()
+        self.lines_list.setFixedHeight(24 * 4 + 6)
+        self.lines_list.setMaximumWidth(260)
+        self.all_lines_btn = QPushButton(engine.APPLY_ALL_LINES_LABEL)
+        self.start_box, self.end_box = QComboBox(), QComboBox()
+        col = QVBoxLayout()
+        col.addWidget(self.range_labels[0])
+        col.addWidget(self.lines_list)
+        col.addWidget(self.all_lines_btn)
+        row.addLayout(col)
+        row.addSpacing(16)
+        for lab, box in zip(self.range_labels[1:], (self.start_box, self.end_box)):
+            row.addWidget(lab, 0, Qt.AlignTop)
+            row.addWidget(box, 0, Qt.AlignTop)
             row.addSpacing(12)
         row.addStretch(1)
         lay.addLayout(row)
@@ -214,11 +229,29 @@ class RealDataPage(QWidget):
         self.create_btn.clicked.connect(self.create_lobs)
         self.apply_btn.clicked.connect(self.apply_measured)
         self.period_box.activated.connect(self._period_picked)
-        for box in (self.lines_box, self.start_box, self.end_box):
+        for box in (self.start_box, self.end_box):
             box.activated.connect(lambda _i: self._draw_preview())
+        self.lines_list.itemChanged.connect(self._line_ticked)
+        self.all_lines_btn.clicked.connect(lambda: self.set_lines(None))
         self.shrink_box.toggled.connect(lambda _on: self._draw_preview())
 
-    ALL_LINES = "All measured lines"
+    def checked_lines(self) -> list[str]:
+        return [self.lines_list.item(i).text() for i in range(self.lines_list.count())
+                if self.lines_list.item(i).checkState() == Qt.Checked]
+
+    def _line_ticked(self, _item) -> None:
+        self._lines_touched = True           # the planner's own choice from here on
+        self._draw_preview()
+
+    def set_lines(self, names) -> None:
+        """Tick exactly these lines (None = every measured line), then redraw."""
+        self._lines_touched = True
+        self.lines_list.blockSignals(True)
+        for i in range(self.lines_list.count()):
+            it = self.lines_list.item(i)
+            it.setCheckState(Qt.Checked if names is None or it.text() in names else Qt.Unchecked)
+        self.lines_list.blockSignals(False)
+        self._draw_preview()
 
     def _period_picked(self, _i: int) -> None:
         self.period = self.period_box.currentData()
@@ -227,21 +260,32 @@ class RealDataPage(QWidget):
     def selection(self) -> dict:
         """What Apply would use: the lines, the week range and the shrink tick."""
         cal = (self.rv or {}).get("calibration") or {}
-        pick = self.lines_box.currentText()
-        return {"lines": list(cal.get("in_model", [])) if pick in ("", self.ALL_LINES) else [pick],
+        return {"lines": [l for l in self.checked_lines() if l in cal.get("in_model", [])],
                 # an unpicked box is "" (no weeks), never None (the whole year)
                 "start_week": self.start_box.currentData() or "",
                 "end_week": self.end_box.currentData() or "",
                 "shrink": self.shrink_box.isChecked()}
 
     def _fill_range(self, cal: dict, aw: dict) -> None:
-        names = [self.ALL_LINES] + list(cal["in_model"])
-        if [self.lines_box.itemText(i) for i in range(self.lines_box.count())] != names:
-            keep = self.lines_box.currentText()
-            self.lines_box.clear()
-            self.lines_box.addItems(names)
-            if keep in names:
-                self.lines_box.setCurrentText(keep)
+        names = list(cal["in_model"])
+        have = [self.lines_list.item(i).text() for i in range(self.lines_list.count())]
+        # Until the planner ticks something, the tick FOLLOWS the line the
+        # window is on (so switching lines never leaves the old one armed).
+        follow = not getattr(self, "_lines_touched", False)
+        if have != names or (follow and self.checked_lines() != [
+                l for l in names if l == self._current_lob()]):
+            keep = set(self.checked_lines())
+            if follow or not keep & set(names):
+                self._lines_touched = False
+                keep = {self._current_lob()}          # the line the window is on, if measured
+            self.lines_list.blockSignals(True)
+            self.lines_list.clear()
+            for n in names:
+                it = QListWidgetItem(n)
+                it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+                it.setCheckState(Qt.Checked if n in keep else Qt.Unchecked)
+                self.lines_list.addItem(it)
+            self.lines_list.blockSignals(False)
         weeks = aw["weeks"]
         if [self.start_box.itemData(i) for i in range(self.start_box.count())] != weeks:
             for box, default in ((self.start_box, aw["start"]), (self.end_box, aw["end"])):
@@ -327,7 +371,8 @@ class RealDataPage(QWidget):
         self.cal_empty.setVisible(cal is None)
         for w in (self.period_label, self.period_box):
             w.setVisible(cal is not None)
-        for w in (self.shrink_box, self.lines_box, self.start_box, self.end_box,
+        for w in (self.shrink_box, self.lines_list, self.all_lines_btn, self.start_box,
+                  self.end_box,
                   self.preview_title, self.preview_summary, self.preview_table,
                   self.preview_caption, *self.range_labels):
             w.setVisible(applies)
@@ -455,8 +500,15 @@ class RealDataPage(QWidget):
             self.say("Sample data cannot be applied to the plan — set your own data locations.")
             return False
         sel = self.selection()
-        msg = self.session.apply_measured(cal["meas"], sel["shrink"], sel["lines"],
-                                          sel["start_week"], sel["end_week"]) if cal else ""
+        # the token of the preview ON SCREEN: if the plan, the data or the
+        # selection moved since it was drawn, the engine refuses
+        msg = self.session.apply_measured(
+            cal["meas"], sel["shrink"], sel["lines"], sel["start_week"], sel["end_week"],
+            token=(self.pv or {}).get("token")) if cal else ""
+        if msg == engine.PREVIEW_STALE:
+            self.refresh(force=True, inputs=False)
+            self.say(msg)
+            return False
         if not msg:
             self.say("Take edit control or use a Sandbox to change the plan.")
             return False

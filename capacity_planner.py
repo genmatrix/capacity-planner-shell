@@ -544,7 +544,8 @@ def render_real_data_page():
     st.caption(engine.REAL_DATA_INTRO)
     if st.session_state.get("_rd_said"):
         _said = st.session_state.pop("_rd_said")
-        (st.warning if "could not be found" in _said else st.success)(_said)
+        (st.warning if "could not be found" in _said or _said.startswith("Not applied")
+         else st.success)(_said)
 
     # 0 — Remembered locations (set once, loads every session) -------------
     saved = load_data_paths()
@@ -773,22 +774,26 @@ def render_real_data_page():
         if cal["in_model"]:
             _aw = engine.apply_weeks()
             _lbl = engine.APPLY_RANGE_LABELS
-            if any(x not in cal["in_model"] for x in ss.get("rd_lines", [])):
-                ss["rd_lines"] = []
+            # Default: the line being viewed, if it is measured — never every
+            # line. Applying to several at once is a choice the planner makes.
+            if "rd_lines" not in ss or any(x not in cal["in_model"] for x in ss["rd_lines"]):
+                _act = ss.get("_lob_view_kept")
+                ss["rd_lines"] = [_act] if _act in cal["in_model"] else []
             for _k, _d in (("rd_from", _aw["start"]), ("rd_to", _aw["end"])):
                 if ss.get(_k) not in _aw["weeks"] and not (_k in ss and ss[_k] is None and not _d):
                     ss[_k] = _d or None         # first draw, or another plan year's calendar
             r1, r2, r3 = st.columns([2, 1, 1])
             _lines = r1.multiselect(_lbl[0], cal["in_model"], key="rd_lines",
-                                    placeholder="All measured lines")
+                                    placeholder="Choose the line(s) to calibrate")
+            r1.button(engine.APPLY_ALL_LINES_LABEL, key="rd_all_lines",
+                      on_click=lambda names=list(cal["in_model"]): ss.__setitem__("rd_lines", names))
             _from = r2.selectbox(_lbl[1], _aw["weeks"], key="rd_from",
                                  format_func=engine.week_words)
             _to = r3.selectbox(_lbl[2], _aw["weeks"], key="rd_to", format_func=engine.week_words)
             # sample data never calibrates a real plan (audit 2026-12-12, 1.6)
             _shr = st.checkbox(cal["shrink_label"], value=False, key="rd_apply_shrink",
                                help=cal["shrink_help"], disabled=_ro or _sample)
-            _sel = dict(lines=_lines or list(cal["in_model"]), start_week=_from or "",
-                        end_week=_to or "")
+            _sel = dict(lines=list(_lines), start_week=_from or "", end_week=_to or "")
             pv = engine.calibration_preview(meas, shrink=_shr, **_sel)
             st.markdown(f"**{pv['title']}** — {pv['summary']}")
             if len(pv["frame"]):
@@ -797,9 +802,16 @@ def render_real_data_page():
             for _n in pv["notes"]:
                 st.warning(_n)
             st.caption(pv["note"])
-            if st.button(cal["apply_label"], disabled=_ro or _sample or not pv["can_apply"]):
-                st.session_state["_rd_said"] = engine.apply_measured(meas, shrink=_shr, **_sel)
+            # The preview the planner SAW is last run's. A click is refused when
+            # this run's differs from it (the plan, the data or the selection
+            # moved in between) — the engine compares the token.
+            _seen = ss.get("_rd_pv_token")
+            if st.button(cal["apply_label"], key="rd_apply",
+                         disabled=_ro or _sample or not pv["can_apply"]):
+                st.session_state["_rd_said"] = engine.apply_measured(
+                    meas, shrink=_shr, token=_seen or pv["token"], **_sel)
                 st.rerun()
+            ss["_rd_pv_token"] = pv["token"]
 
 
 def render_team_status() -> tuple[bool, str]:
@@ -3055,6 +3067,7 @@ def _hs_act(lob: str, what: str) -> None:
     elif what == "new":
         ss[k_scen], ss["_hs_said"] = engine.scenario_new_class(ss[k_scen], lob)
     elif what == "reset":
+        ss.get("_hs_loaded", {}).pop(f"{engine.plan_year()}|{lob}", None)
         ss[k_scen] = engine.scenario_classes(lob)
         ss["_hs_said"] = "Scenario reset to the plan's classes."
     elif what in ("move", "dup"):
@@ -3070,7 +3083,8 @@ def _hs_act(lob: str, what: str) -> None:
         key = f"{engine.plan_year()}|{lob}"
         if what == "save":
             name = ss.get("hs_name") or ""       # typed only: never the one selected
-            new, ss["_hs_said"], ok = engine.scenario_save(saved.get(key, []), name, ss[k_scen])
+            new, ss["_hs_said"], ok = engine.scenario_save(
+                saved.get(key, []), name, ss[k_scen], base=engine.scenario_classes(lob))
             if ok:
                 saved[key] = new
                 ss["hs_name"], ss["hs_pick"] = "", " ".join(str(name).split())
@@ -3078,6 +3092,10 @@ def _hs_act(lob: str, what: str) -> None:
             sc = next((s for s in saved.get(key, []) if s["name"] == ss.get("hs_pick")), None)
             if sc is not None:
                 ss[k_scen] = sc["classes"].copy()    # a copy: edits never change the saved one
+                # which saved scenario the table came from, and the plan classes
+                # it was saved against — Apply checks the plan has not moved on
+                ss.setdefault("_hs_loaded", {})[key] = {"name": sc["name"],
+                                                        "base": sc.get("base")}
                 ss["_hs_said"] = (f"'{sc['name']}' loaded into the class table — nothing is "
                                   "applied yet.")
         else:
@@ -3110,6 +3128,7 @@ def render_scenarios_page(ro: bool):
         was_edited = not engine._scenario_clean(ss[k_scen], plan_now.columns).equals(ss[k_seed]) \
             and not engine._scenario_clean(ss[k_scen], plan_now.columns).equals(plan_now)
         ss[k_scen], ss[k_seed] = plan_now.copy(), plan_now.copy()
+        ss.get("_hs_loaded", {}).pop(f"{engine.plan_year()}|{lob}", None)
         if was_edited:
             st.info("The plan's classes changed, so the scenario was reset to them.")
     if ss.get("_hs_said"):
@@ -3167,9 +3186,26 @@ def render_scenarios_page(ro: bool):
     for why in sv["skipped"]:
         st.warning(why)
     # Apply sits with the table it applies (UX review 2026-12-12)
+    # A scenario saved against OLDER plan classes: show what applying would
+    # replace, and require a tick. The engine refuses without it.
+    _ld = ss.get("_hs_loaded", {}).get(f"{engine.plan_year()}|{lob}")
+    _base = _ld["base"] if _ld else None
+    _rv = engine.scenario_apply_review(lob, ss[k_scen], _base)
+    _need = _rv["needs_confirm"] and sv["changed"]
+    _ck = f"hs_confirm_{_rv['id']}"
+    if _need:
+        st.warning(_rv["text"])
+        st.dataframe(_rv["frame"], hide_index=True, width="stretch", key="hs_review")
+        # keyed to THIS review: a tick for one line or scenario, or for a
+        # review that has since changed, never enables another Apply
+        st.checkbox(_rv["confirm_label"], key=_ck, disabled=ro)
     if st.button(engine.SCENARIO_APPLY_LABEL, key="hs_apply", type="primary",
-                 disabled=ro or not sv["can_apply"]):
-        ss["_hs_said"] = engine.apply_hiring_scenario(lob, ss[k_scen])["message"]
+                 disabled=ro or not sv["can_apply"] or (_need and not ss.get(_ck))):
+        _res = engine.apply_hiring_scenario(lob, ss[k_scen], base=_base,
+                                            confirmed=bool(ss.get(_ck)))
+        ss["_hs_said"] = _res["message"]
+        if _res["ok"]:
+            ss.get("_hs_loaded", {}).pop(f"{engine.plan_year()}|{lob}", None)
         st.rerun()
     if ro:
         st.caption("Applying needs edit control or a Sandbox; the scenario itself is yours to "

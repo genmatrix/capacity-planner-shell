@@ -652,7 +652,7 @@ class Session:
         return msg
 
     def apply_measured(self, meas, shrink: bool = False, lines=None, start_week=None,
-                       end_week=None) -> str:
+                       end_week=None, token: str | None = None) -> str:
         """Measured AHT (and, when asked, the shrinkage seed) onto every
         measured line. One undo step."""
         if not self.editable():
@@ -662,8 +662,8 @@ class Session:
             return ""
         before = self._snapshot(None, whole=names)
         msg = engine.apply_measured(meas, shrink=shrink, lines=names, start_week=start_week,
-                                    end_week=end_week)
-        if msg:
+                                    end_week=end_week, token=token)
+        if msg and msg != engine.PREVIEW_STALE:
             self._did(before, "apply measured values")
         return msg
 
@@ -700,13 +700,13 @@ class Session:
     def hiring_scenario_compare(self, lob: str, saved, current=None, window: str = "auto") -> dict:
         return engine.hiring_scenario_compare(lob, saved, current, window=window)
 
-    def apply_hiring_scenario(self, lob: str, classes) -> dict:
+    def apply_hiring_scenario(self, lob: str, classes, base=None, confirmed: bool = False) -> dict:
         """Put the scenario's classes in the line's class grid. One undo step.
         Returns the engine's {"ok", "message"}; nothing changes on a refusal."""
         if not self.editable() or lob not in self.state.lobs:
             return {"ok": False, "message": "Applying needs edit control or a Sandbox."}
         before = self._snapshot(lob)
-        res = engine.apply_hiring_scenario(lob, classes)
+        res = engine.apply_hiring_scenario(lob, classes, base=base, confirmed=confirmed)
         if res["ok"]:
             self._did(before, "hiring scenario")
         return res

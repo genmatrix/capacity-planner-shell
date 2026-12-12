@@ -3796,6 +3796,12 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
 
     req, st0, st1 = col(p0, "Required FTE"), col(p0, "Staffed FTE"), col(p1, "Staffed FTE")
     n0, n1 = col(p0, "Net FTE"), col(p1, "Net FTE")
+    # A week with forecast contacts and no usable AHT has NO requirement — the
+    # arithmetic returns 0 (Erlang, or AHT typed as 0) and the week then reads
+    # as a surplus. Same rule as Publish and the Executive View (`aht_gap_mask`):
+    # unknown, in every figure here. A zero-demand week stays a real 0.
+    gap = aht_gap_mask(d, p0)
+    req[gap], n0[gap], n1[gap] = np.nan, np.nan, np.nan
     hc0, hc1 = hc_budget_weekly(d0, p0, False), hc_budget_weekly(d1, p1, False)
     pipe1 = nh_pipeline_hc(weeks, calc)
     changed = not base.equals(scen)
@@ -3808,6 +3814,11 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
     kw = [w for w, k in zip(weeks, known) if k]
     a = _position_facts({"weeks": kw, "net": n0[known]})
     b = _position_facts({"weeks": kw, "net": n1[known]})
+    # "moved N weeks" is CALENDAR weeks: positions in the plan's own week list,
+    # not in the list with the unknown weeks taken out.
+    for f in (a, b):
+        if f is not None and f["first"] is not None:
+            f["first_i"] = weeks.index(f["first"])
     moved = float(np.max(np.abs(n1[known] - n0[known]))) if known.any() else 0.0
 
     def first(f):
@@ -3824,8 +3835,12 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
     # left out of it, never counted as covered.
     sh0 = float(np.maximum(-n0[known], 0).sum()) if known.any() else np.nan
     sh1 = float(np.maximum(-n1[known], 0).sum()) if known.any() else np.nan
-    end0 = float(n0[known][-1]) if known.any() else np.nan
-    end1 = float(n1[known][-1]) if known.any() else np.nan
+    # The period's END is its last week. If that week is unknown the position
+    # is unknown — never an earlier week standing in for it.
+    last = win["end"] - 1
+    end_ok = 0 <= last < len(weeks) and bool(known[last])
+    end0 = float(n0[last]) if end_ok else np.nan
+    end1 = float(n1[last]) if end_ok else np.nan
 
     def f1(x, fmt="{:,.1f}"):
         return "—" if not np.isfinite(x) else fmt.format(x)
@@ -3866,6 +3881,8 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
         headline = headline.rstrip(".") + (f". Shortage over the period: {sh0:,.1f} → {sh1:,.1f} FTE-weeks "
                      f"({sh1 - sh0:+,.1f}).")
     gaps = int((in_win & ~(np.isfinite(n0) & np.isfinite(n1))).sum())
+    gap_weeks = [w for w, g, i in zip(weeks, ~(np.isfinite(n0) & np.isfinite(n1)), in_win)
+                 if g and i]
     wsl = slice(win["start"], win["end"])
 
     weekly = pd.DataFrame({
@@ -3937,9 +3954,15 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
         "classes": scen, "changed": changed, "problems": problems, "skipped": problems,
         "can_apply": bool(changed and not problems),
         "headline": headline, "facts": facts,
-        "gaps_note": (f"{gaps} week(s) have forecast contacts but no AHT, so their requirement "
-                      "is unknown; they are left out of the staffing figures."
+        "gaps_note": (f"{gaps} week(s) have forecast contacts but no usable AHT ("
+                      + ", ".join(week_words(w) for w in gap_weeks[:6])
+                      + (", …" if gaps > 6 else "")
+                      + "), so their requirement is unknown. They are left out of every "
+                        "staffing figure here and shown as blanks — not as covered."
+                      + ("" if end_ok or not in_win.any() else
+                         " The period ends on one of them, so its end position is unknown.")
                       if gaps else ""),
+        "gap_weeks": gap_weeks,
         "weekly": weekly, "weekly_formats": SCENARIO_WEEKLY_FORMATS,
         "chart": {"weeks": weeks[wsl], "required": req[wsl], "staffed_plan": st0[wsl],
                   "staffed_scenario": st1[wsl]},
@@ -3973,7 +3996,8 @@ SCENARIO_COMPARE_MEASURES = (
     "Months over budget", "Year-end headcount (agents + trainees)")
 
 
-def scenario_save(saved: list, name, classes: pd.DataFrame) -> tuple[list, str, bool]:
+def scenario_save(saved: list, name, classes: pd.DataFrame,
+                  base: pd.DataFrame | None = None) -> tuple[list, str, bool]:
     """`saved` with the class table kept under `name` → (new list, what
     happened, ok). A name already there is UPDATED; a fifth is refused. Pure:
     the list handed in is not changed, and the table is copied."""
@@ -3985,14 +4009,18 @@ def scenario_save(saved: list, name, classes: pd.DataFrame) -> tuple[list, str, 
                            "measure"):          # every column header of the comparison
         return saved, f"Not saved — '{name}' is the name of a column here; pick another.", False
     df = pd.DataFrame(classes).copy().reset_index(drop=True)
+    # `base`: the plan's own classes at the moment of saving. It is what lets
+    # a later Apply see that the plan has moved on since (2026-12-12).
+    base = None if base is None else pd.DataFrame(base).copy().reset_index(drop=True)
     for i, sc in enumerate(saved):
         if sc["name"].casefold() == name.casefold():
-            saved[i] = {"name": sc["name"], "classes": df}
+            saved[i] = {"name": sc["name"], "classes": df, "base": base}
             return saved, f"'{sc['name']}' updated with the classes on screen.", True
     if len(saved) >= SCENARIO_MAX_SAVED:
         return saved, (f"Not saved — {SCENARIO_MAX_SAVED} scenarios are kept at most. Delete "
                        "one, or save under an existing name to update it."), False
-    return saved + [{"name": name, "classes": df}], f"Scenario '{name}' saved.", True
+    return (saved + [{"name": name, "classes": df, "base": base}],
+            f"Scenario '{name}' saved.", True)
 
 
 def scenario_delete(saved: list, name) -> tuple[list, str]:
@@ -4019,7 +4047,7 @@ def hiring_scenario_compare(lob: str, saved: list, current: pd.DataFrame | None 
         on_screen = SCENARIO_WORKING if cur.equals(base) else (same[0] if same else None)
         if on_screen is None:
             entries.append((SCENARIO_ON_SCREEN, current))
-    table, notes, win = {"Measure": list(SCENARIO_COMPARE_MEASURES)}, [], None
+    table, notes, win, stale_names = {"Measure": list(SCENARIO_COMPARE_MEASURES)}, [], None, []
     for name, classes in entries:
         v = hiring_scenario_view(lob, classes, lobs, window)
         win = v["window"]
@@ -4030,28 +4058,145 @@ def hiring_scenario_compare(lob: str, saved: list, current: pd.DataFrame | None 
         f["Months over budget"] = ("—" if v["budget_status"] == "none"
                                    else str(len(v["over_months"])))
         table[name] = [f.get(m, "—") for m in SCENARIO_COMPARE_MEASURES]
+        sc = next((x for x in (saved or []) if x["name"] == name), None)
+        if sc is not None and sc.get("base") is not None \
+                and not _scenario_clean(sc["base"], cols_of).equals(base):
+            stale_names.append(name)
         if v["problems"] and classes is not None:
             notes.append(f"**{name}** has {len(v['problems'])} class(es) that are incomplete "
                          "or off this plan's calendar; its figures leave them out, and it "
                          "cannot be applied until they are fixed.")
     frame = pd.DataFrame(table)
+    if stale_names:
+        notes.append("The plan's classes have changed since these were saved: **"
+                     + ", ".join(stale_names) + "**. They are still compared against the plan "
+                     "as it is now; loading one and applying it will show what it replaces and "
+                     "ask first.")
     yr = plan_year()
     return {"title": SCENARIO_COMPARE_TITLE, "note": SCENARIO_COMPARE_NOTE, "frame": frame,
             "names": [sc["name"] for sc in (saved or [])], "notes": notes,
             "on_screen": on_screen, "full": len(saved or []) >= SCENARIO_MAX_SAVED,
+            "stale": stale_names, "session_note": SCENARIO_SESSION_NOTE,
             "window_note": (win or {}).get("note", ""),
             "status": (f"On screen: **{on_screen}**." if on_screen else
-                       "On screen: classes that are not saved yet."),
+                       "On screen: classes that are not saved yet.") + " " + SCENARIO_SESSION_NOTE,
             # the line name goes into a FILE name: nothing Windows refuses
             "export": ("hiring_scenarios_{}_{}.csv".format(
                 yr, "".join("_" if ch in ' \\/:*?"<>|' else ch for ch in str(lob))), frame)}
 
 
-def apply_hiring_scenario(lob: str, classes: pd.DataFrame, lobs: dict | None = None) -> dict:
+SCENARIO_REVIEW_TITLE = "The plan's classes changed since this scenario was saved"
+SCENARIO_CONFIRM_LABEL = "I have read the changes above — replace the plan's classes"
+SCENARIO_SESSION_NOTE = ("Saved scenarios are kept for **this session only** — closing the app "
+                         "discards them.")
+
+
+def _class_rows(df: pd.DataFrame) -> dict:
+    """{(start week, nth class that week): row} — how one class is told from
+    another when two tables are compared."""
+    out, seen = {}, {}
+    for _i, r in df.iterrows():
+        w = r["Class Start Week"]
+        w = "" if w is None or (isinstance(w, float) and pd.isna(w)) else str(w)
+        seen[w] = seen.get(w, 0) + 1
+        out[(w, seen[w])] = r
+    return out
+
+
+def _class_same(x, y) -> bool:
+    for c in x.index:
+        a, b = x[c], y[c]
+        an, bn = (a is None or (isinstance(a, float) and pd.isna(a))), \
+                 (b is None or (isinstance(b, float) and pd.isna(b)))
+        if an != bn or (not an and a != b):
+            return False
+    return True
+
+
+def scenario_apply_review(lob: str, classes: pd.DataFrame, base: pd.DataFrame | None = None,
+                          lobs: dict | None = None) -> dict:
+    """What applying `classes` would do to the plan's classes AS THEY ARE NOW,
+    class by class: added, removed, modified. `base` is the plan's classes when
+    the scenario was saved; when the plan has moved since, the scenario is
+    STALE — each row says whether it would undo something the plan gained or
+    changed in the meantime, and Apply needs a confirmation. Classes with
+    recorded graduates, or already started, are named as such. Pure."""
+    lobs = lobs if lobs is not None else _S().lobs
+    cols = lobs[lob]["nh"].columns
+    now = scenario_classes(lob, lobs)
+    scen = _scenario_clean(classes, cols)
+    weeks = lobs[lob]["demand"]["Week"].astype(str).tolist()
+    ahead = set(_weeks_ahead(weeks))
+    stale = base is not None and not _scenario_clean(base, cols).equals(now)
+    P, S = _class_rows(now), _class_rows(scen)
+    B = _class_rows(_scenario_clean(base, cols)) if stale else {}
+
+    def label(k):
+        return (week_words(k[0]) if k[0] else "no start week") + (f" (#{k[1]})" if k[1] > 1 else "")
+
+    def flags(r):
+        f = []
+        if pd.notna(r.get("Actual Grads", np.nan)):
+            f.append("recorded graduates")
+        w = r["Class Start Week"]
+        if w is not None and str(w) in weeks and str(w) not in ahead:
+            f.append("already started")
+        return ", ".join(f)
+
+    def newer(k):                # did the plan gain or change this class since the save?
+        return stale and (k not in B or not _class_same(P[k], B[k]))
+
+    rows = []
+    for k in sorted(set(P) | set(S)):
+        if k in P and k in S:
+            if _class_same(P[k], S[k]):
+                continue
+            what = "; ".join(
+                f"{c} {'—' if pd.isna(P[k][c]) else format(P[k][c], 'g')} → "
+                f"{'—' if pd.isna(S[k][c]) else format(S[k][c], 'g')}"
+                for c in cols if c != "Class Start Week"
+                and not _class_same(P[k][[c]], S[k][[c]]))
+            rows.append(["Modified", label(k), what, flags(P[k]),
+                         "yes" if newer(k) else ""])
+        elif k in P:
+            sz = P[k]["Class Size"]
+            rows.append(["Removed", label(k),
+                         "a class with no size leaves the plan" if pd.isna(sz)
+                         else f"{sz:g} seat(s) leave the plan",
+                         flags(P[k]), "yes" if newer(k) else ""])
+        else:
+            sz = S[k]["Class Size"]
+            rows.append(["Added", label(k), f"{0 if pd.isna(sz) else sz:g} seat(s)", "", ""])
+    frame = pd.DataFrame(rows, columns=["Change", "Class", "What", "In the plan this class has",
+                                        "Changed in the plan since saving"])
+    undo = int((frame["Changed in the plan since saving"] == "yes").sum())
+    touched = int((frame["In the plan this class has"] != "").sum())
+    if not stale:
+        text = ""
+    else:
+        text = (f"**{SCENARIO_REVIEW_TITLE}.** Applying replaces the plan's classes for {lob} "
+                f"with the scenario's: {len(frame)} class(es) would be added, removed or "
+                f"modified"
+                + (f", **{undo} of them changed in the plan after the scenario was saved** — "
+                   "that newer work would be overwritten" if undo else "")
+                + (f"; {touched} involve a class that has recorded graduates or has already "
+                   "started" if touched else "") + ". Undo reverses an apply.")
+    import hashlib
+    # identifies THIS review (line + every row): a confirmation given for one
+    # review is never a confirmation of another line's or another scenario's
+    rid = hashlib.sha1(repr((lob, frame.values.tolist())).encode()).hexdigest()[:10]
+    return {"stale": bool(stale), "frame": frame, "text": text, "newer": undo, "id": rid,
+            "touched": touched, "title": SCENARIO_REVIEW_TITLE,
+            "confirm_label": SCENARIO_CONFIRM_LABEL, "needs_confirm": bool(stale and len(frame))}
+
+
+def apply_hiring_scenario(lob: str, classes: pd.DataFrame, lobs: dict | None = None,
+                          base: pd.DataFrame | None = None, confirmed: bool = False) -> dict:
     """Replace one line's classes with the scenario's (working plan only).
     Returns {"ok", "message"}. Refused — nothing changes — while any class is
     incomplete or off this plan's calendar (`scenario_problems`): a scenario
-    built on one plan year must never land in another."""
+    built on one plan year must never land in another. A scenario saved against
+    OLDER plan classes (`base`) is refused until `confirmed`."""
     lobs = lobs if lobs is not None else _S().lobs
     if lob not in lobs:
         return {"ok": False, "message": f"{lob} is not a line of this plan."}
@@ -4063,6 +4208,11 @@ def apply_hiring_scenario(lob: str, classes: pd.DataFrame, lobs: dict | None = N
     if scenario_classes(lob, lobs).equals(scen):
         return {"ok": False, "message": "The scenario matches the plan's classes — nothing "
                                         "to apply."}
+    review = scenario_apply_review(lob, scen, base, lobs)
+    if review["needs_confirm"] and not confirmed:
+        return {"ok": False, "needs_confirm": True, "review": review,
+                "message": "Not applied — the plan's classes changed since this scenario was "
+                           "saved. Read what applying would replace, then confirm."}
     weeks = lobs[lob]["demand"]["Week"].astype(str).tolist()
     lobs[lob]["nh"] = scen
     return {"ok": True,
@@ -6734,6 +6884,7 @@ PREVIEW_TITLE = "What applying would change"
 PREVIEW_NOTE = ("Computed by the planning engine on a copy of the plan — nothing changes until "
                 "you apply. Required and Net FTE are over the weeks you are applying to.")
 APPLY_RANGE_LABELS = ("Lines", "From week", "Through week")
+APPLY_ALL_LINES_LABEL = "Tick every measured line"
 
 
 def _period_rows(full: pd.DataFrame, period: str) -> pd.DataFrame:
@@ -6748,11 +6899,61 @@ def _period_rows(full: pd.DataFrame, period: str) -> pd.DataFrame:
     return pd.concat(keep) if keep else full
 
 
+def _usable_weeks(g: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+    """Which rows of one line can feed a measured AHT, and which a measured
+    shrink — two SEPARATE tests. A week with staffed time and no answered
+    contacts measures shrinkage and says nothing about AHT (2026-12-12: eight
+    such weeks made a one-week AHT read as settled)."""
+    def num(c):
+        return pd.to_numeric(g[c], errors="coerce") if c in g else pd.Series(np.nan, index=g.index)
+
+    ans, aht, handle = num("Answered Contacts"), num("Actual AHT (sec)"), num("Handle Sec")
+    ok = ans.notna() & (ans > 0) & (handle.notna() if handle.notna().any() else aht.notna())
+    if not ans.notna().any():
+        ok = aht.notna()                 # an export with AHT and no counts at all
+    hrs, aux, shr = num("Staffed Hrs"), num("AUX Hrs"), num("In-Office Shrink %")
+    oks = hrs.notna() & (hrs > 0) & (aux.notna() if aux.notna().any() else shr.notna())
+    if not hrs.notna().any():
+        oks = shr.notna()
+    return ok, oks
+
+
+COVERAGE_MIN_WEEKS = 4
+
+
+def coverage_norm(comb: pd.DataFrame) -> dict:
+    """Per line: the normal operating week the completeness test relies on
+    (modal Days Covered) and whether it can be TRUSTED. With under
+    `COVERAGE_MIN_WEEKS` weeks loaded, or no clear mode, a "complete" week is a
+    guess: a single 2-day export makes 2 days the norm."""
+    out = {}
+    if comb is None or comb.empty or "Days Covered" not in comb:
+        return out
+    for lob, g in comb.groupby("LOB"):
+        dc = pd.to_numeric(g["Days Covered"], errors="coerce").dropna()
+        n = int(g["Week"].nunique())
+        if dc.empty:
+            out[lob] = {"days": np.nan, "weeks": n, "certain": False,
+                        "why": "no days-covered figure in the export"}
+            continue
+        mode = float(dc.mode().max())
+        share = float((dc == mode).mean())
+        why = (f"only {n} week(s) loaded" if n < COVERAGE_MIN_WEEKS else
+               f"only {share:.0%} of weeks have the usual {mode:g} days" if share < 0.5 else "")
+        out[lob] = {"days": mode, "weeks": n, "certain": not why, "why": why}
+    return out
+
+
+def _confidence(n: int) -> str:
+    return ("None" if n <= 0 else "Thin" if n < CALIBRATION_MIN_WEEKS else "Reliable")
+
+
 def data_quality_view(comb: pd.DataFrame, sample: bool = False) -> dict:
     """What the loaded actuals can support, per line: the weeks covered, how
     many are complete, and one status WORD. Nothing here is estimated — a
     figure that cannot be known from the export is left out, not shown as 0."""
     full = _drop_partial_weeks(comb)
+    norms = coverage_norm(comb)
     rows = []
     for lob, g in comb.groupby("LOB"):
         f = full[full["LOB"] == lob]
@@ -6760,29 +6961,49 @@ def data_quality_view(comb: pd.DataFrame, sample: bool = False) -> dict:
         n_full, n_all = int(f["Week"].nunique()), len(wk)
         ans = pd.to_numeric(f["Answered Contacts"], errors="coerce").sum(min_count=1) \
             if "Answered Contacts" in f else np.nan
+        ok, oks = _usable_weeks(f)
+        n_aht = int(f.loc[ok, "Week"].nunique()) if len(f) else 0
+        n_shr = int(f.loc[oks, "Week"].nunique()) if len(f) else 0
+        cov = norms.get(lob, {"days": np.nan, "certain": False})
+        # the status is about AHT — the figure Apply writes by default. Shrink
+        # history never makes a thin AHT read as ready.
         status = ("Sample data" if sample else "No complete week" if n_full == 0 else
-                  "Insufficient history" if n_full < CALIBRATION_MIN_WEEKS else "Ready")
+                  "Coverage uncertain" if not cov["certain"] else
+                  "No usable AHT" if n_aht == 0 else
+                  "Insufficient AHT history" if n_aht < CALIBRATION_MIN_WEEKS else "Ready")
         rows.append({"LOB": lob, "Earliest week": week_words(wk[0]),
-                     "Latest week": week_words(wk[-1]), "Complete weeks": n_full,
-                     "Partial weeks": n_all - n_full, "Answered (complete weeks)": ans,
+                     "Latest week": week_words(wk[-1]), "Normal week (days)": cov["days"],
+                     "Complete weeks": n_full,
+                     "Partial weeks": n_all - n_full, "Weeks with AHT": n_aht,
+                     "Weeks with shrink": n_shr, "Answered (complete weeks)": ans,
                      "Status": status})
-    frame = pd.DataFrame(rows, columns=["LOB", "Earliest week", "Latest week", "Complete weeks",
-                                        "Partial weeks", "Answered (complete weeks)",
-                                        "Status"])
+    frame = pd.DataFrame(rows, columns=["LOB", "Earliest week", "Latest week",
+                                        "Normal week (days)", "Complete weeks",
+                                        "Partial weeks", "Weeks with AHT", "Weeks with shrink",
+                                        "Answered (complete weeks)", "Status"])
     ready = int((frame["Status"] == "Ready").sum()) if len(frame) else 0
     if sample:
         line = "**Sample data** — not your team's actuals; nothing here can be applied."
     elif not len(frame):
         line = "**No usable data** — nothing was loaded."
     elif ready == len(frame):
-        line = f"**Ready** — all {len(frame)} line(s) have {CALIBRATION_MIN_WEEKS}+ complete weeks."
+        line = (f"**Ready** — all {len(frame)} line(s) have {CALIBRATION_MIN_WEEKS}+ complete "
+                "weeks with a usable AHT.")
     else:
         line = (f"**Review** — {ready} of {len(frame)} line(s) have {CALIBRATION_MIN_WEEKS}+ "
-                "complete weeks; the others are a first read, not a settled figure.")
+                "complete weeks with a usable AHT; the others are a first read, not a settled "
+                "figure.")
+    unsure = [f"{l} ({norms[l]['why']})" for l in frame["LOB"]
+              if l in norms and not norms[l]["certain"]] if len(frame) and not sample else []
+    if unsure:
+        line += (" **Coverage uncertain** for " + ", ".join(unsure) + ": which weeks count as "
+                 "complete rests on too little history to trust.")
     if len(frame) and len(full):
         line += f" Latest complete week: {week_words(str(full['Week'].astype(str).max()))}."
     return {"title": DATA_QUALITY_TITLE, "frame": frame, "line": line,
             "formats": {"Complete weeks": "{:,.0f}", "Partial weeks": "{:,.0f}",
+                        "Normal week (days)": "{:g}", "Weeks with AHT": "{:,.0f}",
+                        "Weeks with shrink": "{:,.0f}",
                         "Answered (complete weeks)": "{:,.0f}"}}
 
 
@@ -6819,7 +7040,7 @@ def calibration_preview(meas: pd.DataFrame, lines=None, start_week=None, end_wee
     touched."""
     lobs = lobs if lobs is not None else _S().lobs
     names = [l for l in meas.index if l in lobs and (lines is None or l in lines)]
-    rows, notes, weeks_n = [], [], 0
+    rows, notes, weeks_n, sig = [], [], 0, []
     for lob in names:
         d = lobs[lob]
         mask = _apply_mask(d, start_week, end_week)
@@ -6829,6 +7050,13 @@ def calibration_preview(meas: pd.DataFrame, lines=None, start_week=None, end_wee
             continue
         weeks_n = max(weeks_n, int(mask.sum()))
         cur = pd.to_numeric(d["demand"]["AHT (sec)"], errors="coerce").to_numpy(dtype=float)
+        # SELECTED is the range; CHANGED is the weeks whose AHT would actually
+        # be different afterwards. A plan already holding the figure changes 0.
+        differs = mask & ~(np.isfinite(cur) & (np.round(cur, 1) == round(float(m_aht), 1)))
+        seed_now = float(d["assumptions"].get("shrinkage_pct", np.nan))
+        seed_moves = bool(shrink and pd.notna(m_shr) and round(float(m_shr), 1) != seed_now)
+        sig.append((lob, round(float(m_aht), 1), cur[mask].round(4).tolist(),
+                    seed_now, round(float(m_shr), 1) if shrink and pd.notna(m_shr) else None))
         trial = {**d, "demand": d["demand"].copy(), "assumptions": dict(d["assumptions"])}
         trial["demand"].loc[mask, "AHT (sec)"] = round(float(m_aht), 1)
         if shrink and pd.notna(m_shr):
@@ -6848,13 +7076,26 @@ def calibration_preview(meas: pd.DataFrame, lines=None, start_week=None, end_wee
             "Avg Required FTE proposed": over(p1, "Required FTE", np.mean),
             "Worst Net FTE now": over(p0, "Net FTE", np.min),
             "Worst Net FTE proposed": over(p1, "Net FTE", np.min),
-            "Weeks changed": int(mask.sum())})
+            "Weeks selected": int(mask.sum()), "Weeks changed": int(differs.sum()),
+            "_seed": seed_moves})
+        if lob in set(meas.attrs.get("thin_aht", [])):
+            notes.append(f"**{lob}**: the measured AHT rests on fewer than "
+                         f"{CALIBRATION_MIN_WEEKS} usable weeks — a first read.")
         if distinct > 1:
             notes.append(f"**{lob}** has {distinct} different AHT values typed in these weeks; "
                          "applying replaces them all with one figure.")
     frame = pd.DataFrame(rows, columns=[
         "LOB", "AHT now (avg)", "AHT proposed", "Avg Required FTE now", "Avg Required FTE proposed",
-        "Worst Net FTE now", "Worst Net FTE proposed", "Weeks changed"])
+        "Worst Net FTE now", "Worst Net FTE proposed", "Weeks selected", "Weeks changed",
+        "_seed"])
+    seed_any = bool(len(frame) and frame["_seed"].any())
+    changes = bool(len(frame) and (frame["Weeks changed"].sum() > 0 or seed_any))
+    same = [l for l, n, sd in zip(frame["LOB"], frame["Weeks changed"], frame["_seed"])
+            if n == 0 and not sd]
+    frame = frame.drop(columns="_seed")
+    if same and changes:
+        notes.append("Already at the measured figure, so nothing changes for: "
+                     + ", ".join(same) + ".")
     if len(frame):
         frame.insert(3, "AHT change", frame["AHT proposed"] - frame["AHT now (avg)"])
         frame.insert(6, "Required FTE change",
@@ -6879,19 +7120,29 @@ def calibration_preview(meas: pd.DataFrame, lines=None, start_week=None, end_wee
     hi = aw["weeks"][-1] if end_week is None and aw["weeks"] else end_week
     span = (f"{week_words(lo)} through {week_words(hi)} · {weeks_n} week(s)"
             if lo and hi and weeks_n else "no weeks")
+    import hashlib
+    token = hashlib.sha1(repr((sorted(names), start_week, end_week, bool(shrink), sig))
+                         .encode()).hexdigest()[:16]
     return {"title": PREVIEW_TITLE, "note": PREVIEW_NOTE, "frame": frame, "notes": notes,
-            "lines": names, "span": span, "can_apply": bool(len(frame)),
-            "summary": (f"Applying to **{', '.join(frame['LOB'])}** for {span}."
-                        if len(frame) else
+            "lines": names, "span": span, "can_apply": changes, "token": token,
+            "weeks_changed": int(frame["Weeks changed"].sum()) if len(frame) else 0,
+            "summary": (f"Applying to **{', '.join(frame['LOB'])}** for {span}: "
+                        f"{int(frame['Weeks changed'].sum())} week(s) would change."
+                        if changes else
+                        "Nothing would change — the plan already holds the measured figure "
+                        "for every week chosen." if len(frame) else
+                        "No line is chosen — tick the line(s) to calibrate. Applying to several "
+                        "lines at once is a choice you make, never the default."
+                        if lines is not None and not list(lines) else
                         "No plan week is still ahead, so nothing is chosen — pick a From week "
                         "to change weeks that are already over." if start_week == "" else
                         "Nothing to apply — pick a measured line and a week "
                         "range that holds at least one week."),
             "formats": {c: "{:,.1f}" for c in frame.columns
-                        if c not in ("LOB", "Weeks changed")} | {
+                        if c not in ("LOB", "Weeks changed", "Weeks selected")} | {
                 "AHT change": "{:+,.1f}", "Required FTE change": "{:+,.1f}",
                 "Worst Net FTE now": "{:+,.1f}", "Worst Net FTE proposed": "{:+,.1f}",
-                "Weeks changed": "{:,.0f}"}}
+                "Weeks changed": "{:,.0f}", "Weeks selected": "{:,.0f}"}}
 
 
 def calibration_view(comb: pd.DataFrame, mapped_lobs, lobs: dict | None = None,
@@ -6912,42 +7163,66 @@ def calibration_view(comb: pd.DataFrame, mapped_lobs, lobs: dict | None = None,
     def num(g, c):
         return pd.to_numeric(g[c], errors="coerce") if c in g else pd.Series(np.nan, index=g.index)
 
+    def span(g, m):
+        wk = sorted(g.loc[m, "Week"].astype(str))
+        return f"{week_words(wk[0])} – {week_words(wk[-1])}" if wk else "—"
+
     for lob, g in full.groupby("LOB"):
         r = {}
         ans, aht, handle = num(g, "Answered Contacts"), num(g, "Actual AHT (sec)"), num(g, "Handle Sec")
-        ok = ans.notna() & (ans > 0) & (handle.notna() if handle.notna().any() else aht.notna())
+        hrs, aux, shr = num(g, "Staffed Hrs"), num(g, "AUX Hrs"), num(g, "In-Office Shrink %")
+        ok, oks = _usable_weeks(g)
+        n_aht = n_shr = 0
         if ok.any():
             # unrounded handle time when the rollup carried it, else the weekly
             # AHT weighted by ANSWERED contacts (never offered)
             total = handle[ok].sum() if handle.notna().any() else (aht[ok] * ans[ok]).sum()
             r["Measured AHT (sec)"] = float(total / ans[ok].sum())
             r["Answered contacts"] = float(ans[ok].sum())
+            n_aht = int(g.loc[ok, "Week"].nunique())
+            r["AHT range"] = span(g, ok)
         elif aht.notna().any() and not ans.notna().any():
             r["Measured AHT (sec)"] = float(aht.mean())     # no counts in this export
-        hrs, aux, shr = num(g, "Staffed Hrs"), num(g, "AUX Hrs"), num(g, "In-Office Shrink %")
-        oks = hrs.notna() & (hrs > 0) & (aux.notna() if aux.notna().any() else shr.notna())
+            n_aht = int(g.loc[aht.notna(), "Week"].nunique())
+            r["AHT range"] = span(g, aht.notna())
         if oks.any():
             total = aux[oks].sum() if aux.notna().any() else (shr[oks] / 100 * hrs[oks]).sum()
             r["Measured In-Office Shrink %"] = float(total / hrs[oks].sum() * 100)
+            r["Staffed hours"] = float(hrs[oks].sum())
+            n_shr = int(g.loc[oks, "Week"].nunique())
+            r["Shrink range"] = span(g, oks)
         elif shr.notna().any() and not hrs.notna().any():
             r["Measured In-Office Shrink %"] = float(shr.mean())
+            n_shr = int(g.loc[shr.notna(), "Week"].nunique())
+            r["Shrink range"] = span(g, shr.notna())
         if r:
-            fed = (ok | oks) if (ok.any() or oks.any()) else pd.Series(True, index=g.index)
-            r["Weeks used"] = int(g.loc[fed, "Week"].nunique())
-            _wk = sorted(g.loc[fed, "Week"].astype(str))
-            r["From"], r["To"] = week_words(_wk[0]), week_words(_wk[-1])
+            # each figure's OWN evidence: weeks, range, a confidence word
+            r["AHT weeks"], r["AHT confidence"] = n_aht, _confidence(n_aht)
+            r["Shrink weeks"], r["Shrink confidence"] = n_shr, _confidence(n_shr)
             rows[lob] = r
-    cols = [c for c in ("Measured AHT (sec)", "Measured In-Office Shrink %", "Weeks used",
-                        "From", "To", "Answered contacts") if any(c in r for r in rows.values())]
+    cols = [c for c in ("Measured AHT (sec)", "AHT weeks", "AHT range", "AHT confidence",
+                        "Answered contacts", "Measured In-Office Shrink %", "Shrink weeks",
+                        "Shrink range", "Shrink confidence", "Staffed hours")
+            if any(c in r for r in rows.values())]
     meas = pd.DataFrame.from_dict(rows, orient="index").reindex(columns=cols) \
         if rows else pd.DataFrame()
+    for c in ("AHT range", "Shrink range"):
+        if c in meas:
+            meas[c] = meas[c].fillna("—")
     meas = meas.round({"Measured AHT (sec)": 1, "Measured In-Office Shrink %": 1})
     meas.index.name = "LOB"
     left_out = int(len(comb) - len(full_all))
     want = {"last4": 4, "last8": 8, "last13": 13, "last26": 26}.get(period)
     have = full_all.groupby("LOB")["Week"].nunique() if len(full_all) else pd.Series(dtype=int)
     fewer = [l for l in meas.index if want and int(have.get(l, 0)) < want] if len(meas) else []
-    thin = [l for l in meas.index if meas.loc[l, "Weeks used"] < CALIBRATION_MIN_WEEKS] \
+    thin = [l for l in meas.index if "Measured AHT (sec)" in meas
+            and pd.notna(meas.loc[l, "Measured AHT (sec)"])
+            and meas.loc[l, "AHT weeks"] < CALIBRATION_MIN_WEEKS] if len(meas) else []
+    thin_s = [l for l in meas.index if "Measured In-Office Shrink %" in meas
+              and pd.notna(meas.loc[l, "Measured In-Office Shrink %"])
+              and meas.loc[l, "Shrink weeks"] < CALIBRATION_MIN_WEEKS] if len(meas) else []
+    norms = coverage_norm(comb)
+    unsure = [l for l in meas.index if l in norms and not norms[l]["certain"]] \
         if len(meas) else []
     bits = ["Measured over **complete weeks only**: AHT is total handle time ÷ answered "
             "contacts, in-office shrink is AUX time ÷ staffed time."]
@@ -6959,14 +7234,27 @@ def calibration_view(comb: pd.DataFrame, mapped_lobs, lobs: dict | None = None,
                     + ", ".join(f"{l} has {int(have.get(l, 0))}" for l in fewer)
                     + " — the figures use the weeks there are.")
     if thin:
-        bits.append(f"Fewer than {CALIBRATION_MIN_WEEKS} complete weeks for "
-                    + ", ".join(thin) + " — treat as a first read, not a settled figure.")
+        bits.append(f"**AHT** rests on fewer than {CALIBRATION_MIN_WEEKS} usable weeks for "
+                    + ", ".join(f"{l} ({int(meas.loc[l, 'AHT weeks'])})" for l in thin)
+                    + " — treat as a first read, not a settled figure, however much shrinkage "
+                      "history there is.")
+    if thin_s:
+        bits.append(f"**In-office shrink** rests on fewer than {CALIBRATION_MIN_WEEKS} usable "
+                    "weeks for "
+                    + ", ".join(f"{l} ({int(meas.loc[l, 'Shrink weeks'])})" for l in thin_s) + ".")
+    if unsure:
+        bits.append("**Coverage uncertain** for "
+                    + ", ".join(f"{l} ({norms[l]['why']})" for l in unsure)
+                    + " — which weeks count as complete cannot be established reliably.")
     missing = [l for l in mapped_lobs if l not in lobs]
+    meas.attrs["thin_aht"] = list(thin)
     return {"meas": meas, "missing": missing, "basis_note": " ".join(bits),
             "period": period, "period_options": list(MEASURE_PERIODS),
             "period_label": MEASURE_PERIOD_LABEL, "period_help": MEASURE_PERIOD_HELP,
             "formats": {"Measured AHT (sec)": "{:,.1f}", "Measured In-Office Shrink %": "{:,.1f}",
-                        "Weeks used": "{:,.0f}", "Answered contacts": "{:,.0f}"},
+                        "AHT weeks": "{:,.0f}", "Shrink weeks": "{:,.0f}",
+                        "Staffed hours": "{:,.0f}", "Answered contacts": "{:,.0f}"},
+            "thin_aht": thin, "thin_shrink": thin_s, "coverage_uncertain": unsure,
             "shrink_label": APPLY_SHRINK_LABEL, "shrink_help": APPLY_SHRINK_HELP,
             "sample": False,
             "missing_note": (f"These mapped LOBs aren't in the model yet: {', '.join(missing)}"
@@ -6991,15 +7279,26 @@ def create_lobs_from_mapping(missing, meas: pd.DataFrame, lobs: dict | None = No
             "Capacity Plan page." if made else "")
 
 
+PREVIEW_STALE = ("Not applied — the plan, the measured data or your selection changed after "
+                 "this preview was drawn. The preview has been redrawn: read it again, then "
+                 "apply.")
+
+
 def apply_measured(meas: pd.DataFrame, lobs: dict | None = None, shrink: bool = False,
-                   lines=None, start_week=None, end_week=None) -> str:
+                   lines=None, start_week=None, end_week=None, token: str | None = None) -> str:
     """Write measured AHT to every week for each measured line the model has;
     with `shrink`, also the measured in-office shrink as the shrinkage SEED
     (never the weekly cells). Shrinkage is OFF unless asked (2026-12-12): the
     figure is in-office only, and as a total it drops PTO and absence and
     understates Required."""
     lobs = lobs if lobs is not None else _S().lobs
-    applied, ranged = [], bool(start_week or end_week)
+    # `token` is the preview the planner was LOOKING at. If the same arguments
+    # no longer give that preview, what they approved is not what would be
+    # written — refuse, and write nothing.
+    if token is not None and calibration_preview(meas, lines, start_week, end_week, shrink,
+                                                 lobs)["token"] != token:
+        return PREVIEW_STALE
+    applied, ranged, n_changed = [], bool(start_week or end_week), 0
     for lob in [l for l in meas.index if l in lobs and (lines is None or l in lines)]:
         a = lobs[lob]
         mask = _apply_mask(a, start_week, end_week)
@@ -7012,12 +7311,19 @@ def apply_measured(meas: pd.DataFrame, lobs: dict | None = None, shrink: bool = 
         # into an integer editor that rejects decimals. Only the weeks
         # asked for: history keeps the AHT it was planned with.
         col = pd.to_numeric(a["demand"]["AHT (sec)"], errors="coerce").astype(float)
-        col[mask] = round(float(meas.loc[lob, "Measured AHT (sec)"]), 1)
+        new = round(float(meas.loc[lob, "Measured AHT (sec)"]), 1)
+        differs = int((mask & ~(col.notna() & (col.round(1) == new)).to_numpy()).sum())
+        seed = (round(float(meas.loc[lob, "Measured In-Office Shrink %"]), 1)
+                if shrink and "Measured In-Office Shrink %" in meas
+                and pd.notna(meas.loc[lob, "Measured In-Office Shrink %"]) else None)
+        seed_moves = seed is not None and seed != a["assumptions"].get("shrinkage_pct")
+        if not differs and not seed_moves:
+            continue                    # already there: not a change, not reported as one
+        col[mask] = new
         a["demand"]["AHT (sec)"] = col
-        if shrink and "Measured In-Office Shrink %" in meas and pd.notna(
-                meas.loc[lob, "Measured In-Office Shrink %"]):
-            a["assumptions"]["shrinkage_pct"] = round(
-                float(meas.loc[lob, "Measured In-Office Shrink %"]), 1)
+        if seed_moves:
+            a["assumptions"]["shrinkage_pct"] = seed
+        n_changed += differs
         applied.append(lob)
     if not applied:
         return ""
@@ -7025,6 +7331,7 @@ def apply_measured(meas: pd.DataFrame, lobs: dict | None = None, shrink: bool = 
     where = ("every week" if not ranged else
              f"{week_words(start_week or aw['weeks'][0])} through "
              f"{week_words(end_week or aw['weeks'][-1])}")
+    where += f" ({n_changed} week(s) changed)" if ranged else ""
     return (f"Applied measured AHT to {where}"
             + (", and in-office shrinkage as the shrinkage seed (blank weeks only)," if shrink
                else " (shrinkage left as it was)") + f" for: {', '.join(applied)}.")
