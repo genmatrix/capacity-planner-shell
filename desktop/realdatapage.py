@@ -9,7 +9,7 @@ locations; Browse… fills one in."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox,
                                QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton,
                                QScrollArea, QTableWidget, QTableWidgetItem, QTabWidget,
                                QVBoxLayout, QWidget)
@@ -147,8 +147,13 @@ class RealDataPage(QWidget):
         self.meas_table = _table(self.meas_model, stretch=False)
         self.meas_table.setMaximumHeight(220)
         lay.addWidget(self.meas_table)
+        self.basis_note = _note("")
+        lay.addWidget(self.basis_note)
         self.shrink_note = _note(engine.MEASURED_SHRINK_NOTE)
         lay.addWidget(self.shrink_note)
+        self.shrink_box = QCheckBox(engine.APPLY_SHRINK_LABEL)
+        self.shrink_box.setToolTip(engine.APPLY_SHRINK_HELP)
+        lay.addWidget(self.shrink_box)
         row = QHBoxLayout()
         self.apply_btn = QPushButton(engine.APPLY_MEASURED_LABEL)
         row.addWidget(self.apply_btn)
@@ -210,15 +215,19 @@ class RealDataPage(QWidget):
         self.cal_title.setVisible(cal is not None)
         self.missing_note.setVisible(bool(cal and cal["missing"]))
         self.create_btn.setVisible(bool(cal and cal["missing"]))
-        for w in (self.meas_table, self.shrink_note):
+        for w in (self.meas_table, self.shrink_note, self.basis_note):
             w.setVisible(has_meas)
+        self.shrink_box.setVisible(bool(has_meas and cal["in_model"]))
         self.apply_btn.setVisible(bool(has_meas and cal["in_model"]))
         if cal is not None:
             self.missing_note.setText(cal["missing_note"])
             self.create_btn.setText(cal["create_label"])
-            self.create_btn.setEnabled(can)
-            self.apply_btn.setEnabled(can)
-            self.meas_model.set_table(cal["meas"], "{:,.1f}")
+            # sample data never calibrates a real plan (audit 2026-12-12, 1.6)
+            self.create_btn.setEnabled(can and not cal["sample"])
+            self.apply_btn.setEnabled(can and not cal["sample"])
+            self.shrink_box.setEnabled(can and not cal["sample"])
+            self.basis_note.setText(rich(cal["basis_note"]))
+            self.meas_model.set_table(cal["meas"], cal["formats"])
 
     def _draw_mapping(self, cmv: dict) -> None:
         self.broken.setText(rich(cmv["broken"]))
@@ -277,10 +286,16 @@ class RealDataPage(QWidget):
         self.say("Loading actuals from the remembered locations…")
         self.session.save_data_locations({k: e.text() for k, e in self.paths.items()})
         self._on_change(feeds=True)
-        self.refresh(force=True)
-        if self.rv["status"] == "ok":
+        # Each settings section keeps its own typing (audit 2026-12-12, 1.7):
+        # only the section just saved is redrawn from disk. The column mapping
+        # follows the files, so it is redrawn with them.
+        self.refresh(force=True, inputs=False)
+        for key, edit in self.paths.items():
+            edit.setText(self.rv["locations"].get(key, ""))
+        self._draw_mapping(self.rv["columns"])
+        if self.rv["status"] == "ok" and not self.rv["sample"]:
             self.inner.setCurrentWidget(self.actuals_tab)
-        self.say("Saved — these feeds now load automatically every session.")
+        self.say(engine.data_locations_result())
 
     def save_closures(self) -> dict:
         res = self.session.save_closures(self.closure_text.toPlainText(),
@@ -288,17 +303,25 @@ class RealDataPage(QWidget):
         self.closure_result.setText(rich(res["message"]))
         if res["ok"]:
             self._on_change()
-            self.refresh(force=True)
+            self.refresh(force=True, inputs=False)
+            c = self.rv["closures"]
+            self.weekday.setValue(c["weekday"])
+            self.saturday.setValue(c["saturday"])
+            self.closure_text.setPlainText(c["text"])
         return res
 
     def save_mapping(self) -> None:
         self.session.save_column_mapping(self.rv["columns"], self.mapping_picks())
         self._on_change(feeds=True)
-        self.refresh(force=True)
+        self.refresh(force=True, inputs=False)
+        self._draw_mapping(self.rv["columns"])
         self.say("Saved — this export's layout is now remembered.")
 
     def create_lobs(self) -> bool:
         cal = (self.rv or {}).get("calibration")
+        if cal and cal["sample"]:
+            self.say("Sample data cannot be applied to the plan — set your own data locations.")
+            return False
         msg = self.session.create_lobs_from_mapping(cal["missing"], cal["meas"]) if cal else ""
         if not msg:
             self.say("Take edit control or use a Sandbox to change the plan.")
@@ -310,7 +333,10 @@ class RealDataPage(QWidget):
 
     def apply_measured(self) -> bool:
         cal = (self.rv or {}).get("calibration")
-        msg = self.session.apply_measured(cal["meas"]) if cal else ""
+        if cal and cal["sample"]:
+            self.say("Sample data cannot be applied to the plan — set your own data locations.")
+            return False
+        msg = self.session.apply_measured(cal["meas"], self.shrink_box.isChecked()) if cal else ""
         if not msg:
             self.say("Take edit control or use a Sandbox to change the plan.")
             return False

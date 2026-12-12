@@ -3454,7 +3454,8 @@ SCENARIO_APPLY_LABEL = "Apply scenario to the working plan"
 SCENARIO_FACT_COLS = ["Measure", "Plan now", "Scenario", "Change"]
 SCENARIO_BUDGET_COLS = ["Budget HC", "Plan HC", "Scenario HC", "Plan − budget",
                         "Scenario − budget", "Scenario − plan"]
-SCENARIO_BUDGET_FORMATS = {"Budget HC": "{:,.1f}", "Plan HC": "{:,.1f}", "Scenario HC": "{:,.1f}",
+SCENARIO_BUDGET_FORMATS = {"Approved budget": "{:,.1f}", "Leads in budget": "{:,.1f}",
+                           "Budget HC": "{:,.1f}", "Plan HC": "{:,.1f}", "Scenario HC": "{:,.1f}",
                            "Plan − budget": "{:+,.1f}", "Scenario − budget": "{:+,.1f}",
                            "Scenario − plan": "{:+,.1f}"}
 SCENARIO_WEEKLY_FORMATS = {"Required FTE": "{:,.1f}", "Staffed FTE — plan": "{:,.1f}",
@@ -3471,7 +3472,7 @@ def scenario_classes(lob: str, lobs: dict | None = None) -> pd.DataFrame:
     return _scenario_clean(lobs[lob]["nh"], lobs[lob]["nh"].columns)
 
 
-def _scenario_clean(classes: pd.DataFrame, columns) -> pd.DataFrame:
+def _scenario_clean(classes: pd.DataFrame, columns, keep_blank: bool = False) -> pd.DataFrame:
     """An edited class table in the plan's own shape: the plan's columns in
     order, numbers as floats, wholly blank rows dropped, a RangeIndex."""
     df = pd.DataFrame(classes).copy().reindex(columns=list(columns))
@@ -3482,17 +3483,70 @@ def _scenario_clean(classes: pd.DataFrame, columns) -> pd.DataFrame:
             df[c] = df[c].astype("object")
         else:
             df[c] = pd.to_numeric(df[c], errors="coerce").astype(float)
+    if keep_blank:                      # row numbers as the planner sees them
+        return df.reset_index(drop=True)
     return df.dropna(how="all").reset_index(drop=True)
 
 
 def _scenario_open(classes: pd.DataFrame, weeks: list[str]) -> np.ndarray:
     """True for classes a planner can still change the size of: the start week
     is on the calendar and has not passed, and no Actual Grads is typed."""
-    passed = dict(zip(weeks, _weeks_passed(weeks)))
+    # Hiring's OWN rule, not `_weeks_passed`: that one calls a week history
+    # only once its Sunday is behind us, so on a Wednesday the class that
+    # started Monday still read as "not started" (audit 2026-12-12, 1.4).
+    ahead = set(_weeks_ahead(weeks))
     grads = pd.to_numeric(classes.get("Actual Grads"), errors="coerce") \
         if "Actual Grads" in classes else pd.Series(np.nan, index=classes.index)
-    return np.array([(w in passed) and (not passed[w]) and pd.isna(g)
+    return np.array([(w in ahead) and pd.isna(g)
                      for w, g in zip(classes["Class Start Week"], grads)], dtype=bool)
+
+
+def _weeks_ahead(weeks: list[str]) -> list[str]:
+    """Plan weeks whose Monday is AFTER today: the weeks a class can still be
+    scheduled to start in. The week in progress is not one of them."""
+    today = _today()
+    return [w for w in weeks if date.fromisoformat(w) > today]
+
+
+SCENARIO_NUMBER_COLS = ("Class Size", "Training Wks", "Coaching Wks", "Training Attr %",
+                        "Coaching Attr %", "Actual Grads")
+
+
+def scenario_problems(lob: str, classes: pd.DataFrame, lobs: dict | None = None) -> list[str]:
+    """Why a scenario cannot be applied, one sentence per class, by row. A
+    wholly blank row is the add-row and is no problem; any other row must be a
+    class the engine would count: a start week ON this plan's calendar, a size
+    above 0, at least one stage length, and finite numbers. A planner may keep
+    building with problems on screen — only Apply is refused."""
+    lobs = lobs if lobs is not None else _S().lobs
+    weeks = set(lobs[lob]["demand"]["Week"].astype(str))
+    out = []
+    df = _scenario_clean(classes, lobs[lob]["nh"].columns, keep_blank=True)
+    for i, r in df.iterrows():
+        if r.isna().all():
+            continue                    # the add-row
+        why = []
+        wk = r.get("Class Start Week")
+        wk = None if (wk is None or pd.isna(wk) or not str(wk).strip()) else str(wk)
+        nums = {c: pd.to_numeric(r.get(c), errors="coerce") for c in SCENARIO_NUMBER_COLS
+                if c in df.columns}
+        bad = [c for c, v in nums.items() if pd.notna(v) and not np.isfinite(float(v))]
+        if wk is None:
+            why.append("has no start week")
+        elif wk not in weeks:
+            why.append(f"starts {wk}, which is not a week of the {plan_year()} plan")
+        if bad:
+            why.append("has a value that is not a number in " + ", ".join(bad))
+        size = nums.get("Class Size")
+        if "Class Size" not in bad and pd.isna(size):
+            why.append("has no class size")
+        elif "Class Size" not in bad and float(size) < 0:
+            why.append("has a negative class size")
+        if pd.isna(nums.get("Training Wks")) and pd.isna(nums.get("Coaching Wks")):
+            why.append("has no training or coaching weeks")
+        if why:
+            out.append(f"Row {i + 1}: the class " + ", ".join(why) + ".")
+    return out
 
 
 def scenario_add_seats(classes: pd.DataFrame, seats: float, lob: str,
@@ -3508,7 +3562,7 @@ def scenario_add_seats(classes: pd.DataFrame, seats: float, lob: str,
     size = pd.to_numeric(df["Class Size"], errors="coerce")
     hit = is_open & size.notna().to_numpy()
     if not hit.any():
-        return df, ("No class is still ahead of today, so nothing was changed. "
+        return df, ("No class starts after today, so nothing was changed. "
                     f"Use “{SCENARIO_NEW_CLASS_LABEL}” to add one.")
     df.loc[hit, "Class Size"] = np.maximum(size[hit] + seats, 0.0)
     left = int(len(df) - hit.sum())
@@ -3517,19 +3571,26 @@ def scenario_add_seats(classes: pd.DataFrame, seats: float, lob: str,
 
 
 def scenario_new_class(classes: pd.DataFrame, lob: str,
-                       lobs: dict | None = None) -> pd.DataFrame:
-    """The table with one more class: the first week still ahead, the last
-    class's size and stage lengths (the same template the class grid seeds)."""
+                       lobs: dict | None = None) -> tuple[pd.DataFrame, str]:
+    """The table with one more class: the first week still AHEAD (never the
+    week in progress), the last class's size and stage lengths. Returns (the
+    table, what to say); unchanged when no week of the year is still ahead."""
     lobs = lobs if lobs is not None else _S().lobs
     df = _scenario_clean(classes, lobs[lob]["nh"].columns)
     weeks = lobs[lob]["demand"]["Week"].astype(str).tolist()
     tpl = advisor_template(lob, {lob: {**lobs[lob], "nh": df}})
     size = pd.to_numeric(df["Class Size"], errors="coerce").dropna()
-    row = {"Class Start Week": weeks[min(_first_future(weeks), len(weeks) - 1)],
+    ahead = _weeks_ahead(weeks)
+    if not ahead:
+        return df, (f"No week of the {plan_year()} plan is still ahead of today, so no class "
+                    "was added.")
+    row = {"Class Start Week": ahead[0],
            "Class Size": float(size.iloc[-1]) if len(size) else 10.0}
     for f in ADVISOR_TEMPLATE_FIELDS:
         row[f["column"]] = float(tpl[f["key"]])
-    return pd.concat([df, pd.DataFrame([row]).reindex(columns=df.columns)], ignore_index=True)
+    return (pd.concat([df, pd.DataFrame([row]).reindex(columns=df.columns)], ignore_index=True),
+            f"Class added at the bottom of the table, starting the week of "
+            f"{week_words(ahead[0])} — set its start week and size.")
 
 
 def _scenario_seats(classes: pd.DataFrame, weeks: list[str]) -> float:
@@ -3555,7 +3616,13 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
     d = lobs[lob]
     base = scenario_classes(lob, lobs)
     scen = base if classes is None else _scenario_clean(classes, d["nh"].columns)
-    d0, d1 = {**d, "nh": base}, {**d, "nh": scen}
+    problems = scenario_problems(lob, scen if classes is None else classes, lobs)
+    # Compute on finite numbers only: a named problem must not also crash the page.
+    calc = scen.copy()
+    for c in SCENARIO_NUMBER_COLS:
+        if c in calc:
+            calc[c] = calc[c].where(np.isfinite(calc[c]))
+    d0, d1 = {**d, "nh": base}, {**d, "nh": calc}
     p0, p1 = compute_plan(d0), compute_plan(d1)
     weeks = p0["Week"].astype(str).tolist()
 
@@ -3565,7 +3632,7 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
     req, st0, st1 = col(p0, "Required FTE"), col(p0, "Staffed FTE"), col(p1, "Staffed FTE")
     n0, n1 = col(p0, "Net FTE"), col(p1, "Net FTE")
     hc0, hc1 = hc_budget_weekly(d0, p0, False), hc_budget_weekly(d1, p1, False)
-    pipe1 = nh_pipeline_hc(weeks, scen)
+    pipe1 = nh_pipeline_hc(weeks, calc)
     changed = not base.equals(scen)
 
     # ---- staffing: the same three facts the Change log reports ----
@@ -3584,7 +3651,7 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
     def delta(x, y, fmt="{:+,.1f}"):
         return "—" if abs(y - x) < 1e-9 else fmt.format(y - x)
 
-    seats0, seats1 = _scenario_seats(base, weeks), _scenario_seats(scen, weeks)
+    seats0, seats1 = _scenario_seats(base, weeks), _scenario_seats(calc, weeks)
     if a is None or b is None:
         first_chg = "—"
     elif a["first"] == b["first"]:
@@ -3628,16 +3695,27 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
         ser = pd.Series(hc).groupby(month).mean()
         return np.array([float(ser.get(m, np.nan)) for m in range(1, 13)])
 
-    typed = hc_budget_frame(None, lobs)[lob].to_numpy(dtype=float)
+    approved = hc_budget_frame(None, lobs)[lob].to_numpy(dtype=float)
     m0, m1 = monthly(hc0), monthly(hc1)
-    bud = pd.DataFrame({"Budget HC": typed, "Plan HC": m0, "Scenario HC": m1,
+    # A budget typed WITH leads is compared like for like (audit 2026-12-12,
+    # 1.2): take the plan's own leads out of it. Then plan − budget here is the
+    # Budget page's difference exactly — (agents + leads) − budget — and the
+    # two pages cannot give opposite verdicts. Leads/Project only: supervisors
+    # and other support are in neither page's budget figure.
+    with_leads = lob in hc_budget_leads(None, lobs)
+    leads_m = monthly(pd.to_numeric(p0["Leads/Project"], errors="coerce").fillna(0.0)
+                      .to_numpy(dtype=float)) if with_leads and "Leads/Project" in p0 \
+        else np.zeros(12)
+    typed = approved - leads_m
+    cols = {"Approved budget": approved, "Leads in budget": leads_m} if with_leads else {}
+    bud = pd.DataFrame({**cols, "Budget HC": typed, "Plan HC": m0, "Scenario HC": m1,
                         "Plan − budget": m0 - typed, "Scenario − budget": m1 - typed,
                         "Scenario − plan": m1 - m0},
                        index=pd.Index(HC_BUDGET_MONTHS, name="Month"))
     has = np.isfinite(typed) & np.isfinite(m1)
     avg = {c: (float(bud[c][has].mean()) if has.any() else np.nan)
-           if "budget" in c or c == "Budget HC" else float(np.nanmean(bud[c]))
-           for c in SCENARIO_BUDGET_COLS}
+           if "udget" in c else float(np.nanmean(bud[c]))
+           for c in bud.columns}
     bud.loc["Year avg"] = avg
     over = [(HC_BUDGET_MONTHS[i], float(m1[i] - typed[i])) for i in range(12)
             if has[i] and m1[i] - typed[i] > SCENARIO_OVER_EPS]
@@ -3664,13 +3742,14 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
                               if over0 else ""))
         if not np.isfinite(typed).all():
             notes.append("Some months have no budget typed; they show no difference.")
-        if lob in hc_budget_leads(None, lobs):
-            notes.append("This line's budget is marked on the Budget page as including leads. "
-                         "The figures here count agents and trainees only, so they sit below "
-                         "that budget by about the number of leads.")
+        if with_leads:
+            notes.append("This line's approved budget includes leads. **Budget HC** here is "
+                         "what is left for agents and trainees: the approved budget minus the "
+                         "plan's leads that month — so the difference matches the Budget page.")
     return {
         "lob": lob, "title": HIRING_SCENARIOS_PAGE, "intro": HIRING_SCENARIOS_INTRO,
-        "classes": scen, "changed": changed, "skipped": _incomplete_classes(scen),
+        "classes": scen, "changed": changed, "problems": problems, "skipped": problems,
+        "can_apply": bool(changed and not problems),
         "headline": headline, "facts": facts,
         "gaps_note": (f"{gaps} week(s) have forecast contacts but no AHT, so their requirement "
                       "is unknown; they are left out of the staffing figures."
@@ -3684,20 +3763,28 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
     }
 
 
-def apply_hiring_scenario(lob: str, classes: pd.DataFrame, lobs: dict | None = None) -> str:
+def apply_hiring_scenario(lob: str, classes: pd.DataFrame, lobs: dict | None = None) -> dict:
     """Replace one line's classes with the scenario's (working plan only).
-    Returns what to say; '' when the scenario is the plan already."""
+    Returns {"ok", "message"}. Refused — nothing changes — while any class is
+    incomplete or off this plan's calendar (`scenario_problems`): a scenario
+    built on one plan year must never land in another."""
     lobs = lobs if lobs is not None else _S().lobs
     if lob not in lobs:
-        return ""
+        return {"ok": False, "message": f"{lob} is not a line of this plan."}
     scen = _scenario_clean(classes, lobs[lob]["nh"].columns)
+    problems = scenario_problems(lob, scen, lobs)
+    if problems:
+        return {"ok": False, "message": "Not applied — fix or remove these first. "
+                                        + " ".join(problems)}
     if scenario_classes(lob, lobs).equals(scen):
-        return ""
+        return {"ok": False, "message": "The scenario matches the plan's classes — nothing "
+                                        "to apply."}
     weeks = lobs[lob]["demand"]["Week"].astype(str).tolist()
     lobs[lob]["nh"] = scen
-    return (f"Scenario applied to {lob}: {len(scen)} class(es), "
-            f"{_scenario_seats(scen, weeks):,.0f} seat(s) — review on the Capacity Plan page, "
-            "then publish.")
+    return {"ok": True,
+            "message": (f"Scenario applied to {lob}: {len(scen)} class(es), "
+                        f"{_scenario_seats(scen, weeks):,.0f} seat(s) — review on the Capacity "
+                        "Plan page, then publish.")}
 
 
 UNMAPPED_LOB = "— unmapped —"
@@ -3880,13 +3967,42 @@ def _load_split_safe(files, mapping, fmap):
 
 
 def _feed_sources_from_saved(saved: dict) -> tuple:
-    """The page's source precedence WITHOUT uploads: remembered location,
-    else the app-folder sample. (map_files, acd_files)."""
-    m = resolve_data_path("mapping", saved) or \
-        ([_autoload("Skill_Mapping.csv")] if _autoload("Skill_Mapping.csv") else [])
-    c = resolve_data_path("acd", saved) or \
-        ([_autoload("split.csv")] if _autoload("split.csv") else [])
-    return m, c
+    """The page's source precedence WITHOUT uploads: the remembered location;
+    the app-folder sample ONLY when no location is saved for that feed. A
+    saved location that matches no file loads nothing (audit 2026-12-12, 1.6:
+    the sample used to load in its place and the page read as healthy).
+    (map_files, acd_files)."""
+    return _feed_source("mapping", saved)[0], _feed_source("acd", saved)[0]
+
+
+_SAMPLE_FILES = {"mapping": "Skill_Mapping.csv", "acd": "split.csv"}
+
+
+def _feed_source(kind: str, saved: dict) -> tuple[list, str]:
+    """(files, state) for one feed: "configured" (the saved location loaded),
+    "unavailable" (a location is saved and matches no file), "sample" (nothing
+    saved; the app-folder example), or "none"."""
+    found = resolve_data_path(kind, saved)
+    if found:
+        return found, "configured"
+    if str(saved.get(kind) or "").strip():
+        return [], "unavailable"
+    sample = _autoload(_SAMPLE_FILES[kind])
+    return ([sample], "sample") if sample else ([], "none")
+
+
+def data_locations_result(saved: dict | None = None) -> str:
+    """What to say after the data locations are saved: saving is not loading."""
+    saved = load_data_paths() if saved is None else saved
+    lost = [label for key, label in DATA_LOCATION_FIELDS
+            if _feed_source(key, saved)[1] == "unavailable"]
+    if lost:
+        return ("Saved, but " + " and ".join(lost) + " could not be found at the saved "
+                "location — nothing is loaded from there. Check the path, or that the share "
+                "is connected.")
+    if any(_feed_source(key, saved)[1] == "configured" for key, _l in DATA_LOCATION_FIELDS):
+        return "Saved — these feeds now load automatically every session."
+    return "Saved — no location is set, so nothing of your own will load."
 
 
 def _rollup_inputs_sig() -> str:
@@ -6173,7 +6289,7 @@ PLAN_VS_ACTUALS_CAPTION = (
 MEASURED_SHRINK_NOTE = (
     "In-office shrink is AUX ÷ staffed time — it excludes out-of-office "
     "(PTO, absence). Layer OOO on top before trusting it as total shrinkage.")
-APPLY_MEASURED_LABEL = "Apply measured AHT & shrinkage to matching model LOBs"
+APPLY_MEASURED_LABEL = "Apply measured AHT to matching model LOBs"
 
 
 def save_closures(text: str, weekday_hours: float, saturday_hours: float) -> dict:
@@ -6310,18 +6426,76 @@ def plan_vs_actuals(weekly: pd.DataFrame, lobs: dict | None = None) -> dict:
             "caption": PLAN_VS_ACTUALS_CAPTION}
 
 
+CALIBRATION_MIN_WEEKS = 8          # the Adopt buttons' evidence bar; a caution here, not a gate
+APPLY_SHRINK_LABEL = "Also set the shrinkage seed to the measured in-office figure"
+APPLY_SHRINK_HELP = ("Off by default. The measured figure is IN-OFFICE shrinkage only (AUX "
+                     "time): it leaves out PTO, sick time and other out-of-office time, so on "
+                     "its own it is lower than the total shrinkage the plan needs. Tick this "
+                     "only if you will add the out-of-office share back.")
+SAMPLE_DATA_NOTE = ("**Sample data** — this is the app's built-in one-day example, not your "
+                    "team's actuals. Set the data locations to load your own export. Sample "
+                    "figures cannot be applied to the plan.")
+
+
 def calibration_view(comb: pd.DataFrame, mapped_lobs, lobs: dict | None = None) -> dict:
     """Measured AHT and in-office shrink per line, which mapped lines the
     model does not have yet, and which measured lines it does."""
     lobs = lobs if lobs is not None else _S().lobs
-    agg = {}
-    if "Actual AHT (sec)" in comb:
-        agg["Measured AHT (sec)"] = ("Actual AHT (sec)", "mean")
-    if "In-Office Shrink %" in comb:
-        agg["Measured In-Office Shrink %"] = ("In-Office Shrink %", "mean")
-    meas = comb.groupby("LOB").agg(**agg).round(1) if agg else pd.DataFrame()
+    # COMPLETE weeks only, and each figure as a ratio of TOTALS (audit
+    # 2026-12-12, 1.5). It was the plain mean of weekly figures, so a one-day
+    # week of 100 calls weighed as much as a full week of 10,000.
+    full = _drop_partial_weeks(comb)
+    rows = {}
+
+    def num(g, c):
+        return pd.to_numeric(g[c], errors="coerce") if c in g else pd.Series(np.nan, index=g.index)
+
+    for lob, g in full.groupby("LOB"):
+        r = {}
+        ans, aht, handle = num(g, "Answered Contacts"), num(g, "Actual AHT (sec)"), num(g, "Handle Sec")
+        ok = ans.notna() & (ans > 0) & (handle.notna() if handle.notna().any() else aht.notna())
+        if ok.any():
+            # unrounded handle time when the rollup carried it, else the weekly
+            # AHT weighted by ANSWERED contacts (never offered)
+            total = handle[ok].sum() if handle.notna().any() else (aht[ok] * ans[ok]).sum()
+            r["Measured AHT (sec)"] = float(total / ans[ok].sum())
+            r["Answered contacts"] = float(ans[ok].sum())
+        elif aht.notna().any() and not ans.notna().any():
+            r["Measured AHT (sec)"] = float(aht.mean())     # no counts in this export
+        hrs, aux, shr = num(g, "Staffed Hrs"), num(g, "AUX Hrs"), num(g, "In-Office Shrink %")
+        oks = hrs.notna() & (hrs > 0) & (aux.notna() if aux.notna().any() else shr.notna())
+        if oks.any():
+            total = aux[oks].sum() if aux.notna().any() else (shr[oks] / 100 * hrs[oks]).sum()
+            r["Measured In-Office Shrink %"] = float(total / hrs[oks].sum() * 100)
+        elif shr.notna().any() and not hrs.notna().any():
+            r["Measured In-Office Shrink %"] = float(shr.mean())
+        if r:
+            fed = (ok | oks) if (ok.any() or oks.any()) else pd.Series(True, index=g.index)
+            r["Weeks used"] = int(g.loc[fed, "Week"].nunique())
+            rows[lob] = r
+    cols = [c for c in ("Measured AHT (sec)", "Measured In-Office Shrink %", "Weeks used",
+                        "Answered contacts") if any(c in r for r in rows.values())]
+    meas = pd.DataFrame.from_dict(rows, orient="index").reindex(columns=cols) \
+        if rows else pd.DataFrame()
+    meas = meas.round({"Measured AHT (sec)": 1, "Measured In-Office Shrink %": 1})
+    meas.index.name = "LOB"
+    left_out = int(len(comb) - len(full))
+    thin = [l for l in meas.index if meas.loc[l, "Weeks used"] < CALIBRATION_MIN_WEEKS] \
+        if len(meas) else []
+    bits = ["Measured over **complete weeks only**: AHT is total handle time ÷ answered "
+            "contacts, in-office shrink is AUX time ÷ staffed time."]
+    if left_out:
+        bits.append(f"{left_out} partial week row(s) are shown above but left out of these "
+                    "figures.")
+    if thin:
+        bits.append(f"Fewer than {CALIBRATION_MIN_WEEKS} complete weeks for "
+                    + ", ".join(thin) + " — treat as a first read, not a settled figure.")
     missing = [l for l in mapped_lobs if l not in lobs]
-    return {"meas": meas, "missing": missing,
+    return {"meas": meas, "missing": missing, "basis_note": " ".join(bits),
+            "formats": {"Measured AHT (sec)": "{:,.1f}", "Measured In-Office Shrink %": "{:,.1f}",
+                        "Weeks used": "{:,.0f}", "Answered contacts": "{:,.0f}"},
+            "shrink_label": APPLY_SHRINK_LABEL, "shrink_help": APPLY_SHRINK_HELP,
+            "sample": False,
             "missing_note": (f"These mapped LOBs aren't in the model yet: {', '.join(missing)}"
                              if missing else ""),
             "create_label": f"Create {len(missing)} model LOB(s) from mapping",
@@ -6344,11 +6518,12 @@ def create_lobs_from_mapping(missing, meas: pd.DataFrame, lobs: dict | None = No
             "Capacity Plan page." if made else "")
 
 
-def apply_measured(meas: pd.DataFrame, lobs: dict | None = None) -> str:
-    """Write measured AHT to every week, and measured in-office shrink as the
-    shrinkage SEED, for each measured line the model has. The seed, never the
-    weekly cells: the figure is in-office only, and writing it over the weeks
-    would drop out-of-office time and understate Required."""
+def apply_measured(meas: pd.DataFrame, lobs: dict | None = None, shrink: bool = False) -> str:
+    """Write measured AHT to every week for each measured line the model has;
+    with `shrink`, also the measured in-office shrink as the shrinkage SEED
+    (never the weekly cells). Shrinkage is OFF unless asked (2026-12-12): the
+    figure is in-office only, and as a total it drops PTO and absence and
+    understates Required."""
     lobs = lobs if lobs is not None else _S().lobs
     applied = []
     for lob in [l for l in meas.index if l in lobs]:
@@ -6356,16 +6531,17 @@ def apply_measured(meas: pd.DataFrame, lobs: dict | None = None) -> str:
         if "Measured AHT (sec)" in meas and pd.notna(meas.loc[lob, "Measured AHT (sec)"]):
             # float, never int: a whole-number column turns the grid
             # into an integer editor that rejects decimals.
-            a["demand"]["AHT (sec)"] = float(round(float(
-                meas.loc[lob, "Measured AHT (sec)"])))
-        if "Measured In-Office Shrink %" in meas and pd.notna(
+            a["demand"]["AHT (sec)"] = round(float(meas.loc[lob, "Measured AHT (sec)"]), 1)
+        if shrink and "Measured In-Office Shrink %" in meas and pd.notna(
                 meas.loc[lob, "Measured In-Office Shrink %"]):
             a["assumptions"]["shrinkage_pct"] = round(
                 float(meas.loc[lob, "Measured In-Office Shrink %"]), 1)
         applied.append(lob)
-    return (f"Applied measured AHT to every week, and in-office "
-            f"shrinkage as the shrinkage seed (blank weeks only), for: "
-            f"{', '.join(applied)}." if applied else "")
+    if not applied:
+        return ""
+    return ("Applied measured AHT to every week"
+            + (", and in-office shrinkage as the shrinkage seed (blank weeks only)," if shrink
+               else " (shrinkage left as it was)") + f" for: {', '.join(applied)}.")
 
 
 def real_data_view() -> dict:
@@ -6379,8 +6555,11 @@ def real_data_view() -> dict:
     saved = load_data_paths()
     _ensure_closures_loaded()
     wd, sat = load_hours_pattern()
-    m_files, s_files = _feed_sources_from_saved(saved)
+    (m_files, m_state), (s_files, s_state) = _feed_source("mapping", saved), \
+        _feed_source("acd", saved)
     out = {"title": REAL_DATA_TITLE, "intro": REAL_DATA_INTRO, "status": "ok",
+           "source": {"mapping": m_state, "acd": s_state},
+           "sample": "sample" in (m_state, s_state),
            "locations": {k: saved.get(k, "") for k, _ in DATA_LOCATION_FIELDS},
            "closures": {"text": _format_closure_lines(load_closures()),
                         "weekday": float(wd), "saturday": float(sat)},
@@ -6402,8 +6581,10 @@ def real_data_view() -> dict:
                              "(columns: Skill_ID, Line_of_Business, Queue_Name)."))
         out["status"] = "no_mapping"
         return out
+    if out["sample"]:
+        msgs.append(("warning", SAMPLE_DATA_NOTE))
     msgs.append(("note", f"Loaded from remembered location: **{map_cfg[0]}**" if map_cfg
-                 else "Auto-loaded **Skill_Mapping.csv** from the app folder."))
+                 else "Auto-loaded the sample **Skill_Mapping.csv** from the app folder."))
     fmaps = load_field_maps()
     msig = _files_sig(m_files)        # the boot load's key: one parse, shared
     mapping, rep = _cached_mapping(msig, json.dumps(fmaps.get("mapping") or {}))
@@ -6415,11 +6596,12 @@ def real_data_view() -> dict:
     if saved.get("acd") and not s_cfg:
         msgs.append(("warning", f"Remembered ACD location matches no file: `{saved['acd']}`"))
     if not s_files:
-        msgs.append(("info", "No ACD export found — set its location above to continue."))
+        _S()["acd_weekly"] = None        # nothing loaded: no stale actuals left behind
+        msgs.append(("info", "No ACD export is loaded — set its location to continue."))
         out["status"] = "no_feed"
         return out
     msgs.append(("note", f"Loaded **{len(s_cfg)}** ACD file(s) from remembered location."
-                 if s_cfg else "Auto-loaded **split.csv**."))
+                 if s_cfg else "Auto-loaded the sample **split.csv** from the app folder."))
     sdf, r, secs, mb = _cached_feed_raw(
         "acd", _files_sig(s_files), msig, json.dumps(fmaps.get("acd") or {}), mapping,
         json.dumps(fmaps.get("mapping") or {}))
@@ -6453,6 +6635,7 @@ def real_data_view() -> dict:
     if out["table"]["truncated"]:
         msgs.append(("warning", out["table"]["truncated"]))
     out["calibration"] = calibration_view(out["table"]["comb"], mapping.lobs)
+    out["calibration"]["sample"] = out["sample"]
     return out
 
 

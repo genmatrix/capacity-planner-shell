@@ -551,6 +551,7 @@ def split_weekly(df: pd.DataFrame, assumptions: dict | None = None
             "LOB": lob, "Week": week, "Days Covered": days,
             "Actual Staffed FTE": round(staff_hrs / paid, 1) if paid else np.nan,
             "Staffed Hrs": round(staff_hrs, 1),
+            "AUX Hrs": aux_hrs,                 # unrounded: calibration sums it
             "In-Office Shrink %": round(shrink_pct, 1) if pd.notna(shrink_pct) else np.nan,
         }
 
@@ -579,6 +580,7 @@ def split_weekly(df: pd.DataFrame, assumptions: dict | None = None
                 and pd.notna(answered) and answered > 0):
             handle = float(talk) + float(hold) + float(acw)
             row["Actual AHT (sec)"] = round(handle / float(answered), 1)
+            row["Handle Sec"] = handle          # unrounded: calibration sums it
         if pd.notna(accepted) and pd.notna(offered) and offered > 0:
             row["Actual SL %"] = round(float(accepted) / float(offered) * 100, 1)
         if pd.notna(abandoned):

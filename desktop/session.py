@@ -647,15 +647,16 @@ class Session:
             self.autosave()
         return msg
 
-    def apply_measured(self, meas) -> str:
-        """Measured AHT and shrinkage seed onto every measured line. One undo step."""
+    def apply_measured(self, meas, shrink: bool = False) -> str:
+        """Measured AHT (and, when asked, the shrinkage seed) onto every
+        measured line. One undo step."""
         if not self.editable():
             return ""
         names = [l for l in meas.index if l in self.state.lobs]
         if not names:
             return ""
         before = self._snapshot(None, whole=names)
-        msg = engine.apply_measured(meas)
+        msg = engine.apply_measured(meas, shrink=shrink)
         if msg:
             self._did(before, "apply measured values")
         return msg
@@ -690,16 +691,16 @@ class Session:
     def hiring_scenario_view(self, lob: str, classes=None) -> dict:
         return engine.hiring_scenario_view(lob, classes)
 
-    def apply_hiring_scenario(self, lob: str, classes) -> str:
+    def apply_hiring_scenario(self, lob: str, classes) -> dict:
         """Put the scenario's classes in the line's class grid. One undo step.
-        Returns the engine's sentence, '' when nothing changed."""
+        Returns the engine's {"ok", "message"}; nothing changes on a refusal."""
         if not self.editable() or lob not in self.state.lobs:
-            return ""
+            return {"ok": False, "message": "Applying needs edit control or a Sandbox."}
         before = self._snapshot(lob)
-        msg = engine.apply_hiring_scenario(lob, classes)
-        if msg:
+        res = engine.apply_hiring_scenario(lob, classes)
+        if res["ok"]:
             self._did(before, "hiring scenario")
-        return msg
+        return res
 
     def can_undo(self) -> bool:
         return bool(self._undo) and self.editable()

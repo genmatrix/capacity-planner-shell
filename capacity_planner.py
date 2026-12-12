@@ -424,7 +424,8 @@ def render_shrinkage_page():
     saved = load_data_paths()
     mapping = None
     map_cfg = resolve_data_path("mapping", saved)
-    map_src = (map_cfg[0] if map_cfg else None) or _autoload("Skill_Mapping.csv")
+    _mf, _mstate = engine._feed_source("mapping", saved)
+    map_src = _mf[0] if _mf else None       # the sample only when no location is saved
     if map_src is not None:
         mapping, mrep = sx.load_mapping(map_src, load_field_maps().get("mapping"))
         _show_report(mrep)
@@ -441,9 +442,9 @@ def render_shrinkage_page():
         sources = list(s_cfg)
         st.caption(f"Loaded **{len(s_cfg)}** ACD file(s) from the remembered location "
                    "(manage sources on the Real Data page).")
-    elif _autoload("split.csv") is not None:
+    elif engine._feed_source("acd", saved)[1] == "sample":
         sources = [_autoload("split.csv")]
-        st.caption("Auto-loaded **split.csv** from the app folder.")
+        st.warning(engine.SAMPLE_DATA_NOTE)
     else:
         st.info("No ACD export found. Set the remembered data locations on the "
                 "Real Data page (a file, folder, or pattern on the share) — this "
@@ -541,6 +542,9 @@ def render_real_data_page():
     st.header(engine.REAL_DATA_TITLE)
     page_help("Real Data")
     st.caption(engine.REAL_DATA_INTRO)
+    if st.session_state.get("_rd_said"):
+        _said = st.session_state.pop("_rd_said")
+        (st.warning if "could not be found" in _said else st.success)(_said)
 
     # 0 — Remembered locations (set once, loads every session) -------------
     saved = load_data_paths()
@@ -560,7 +564,8 @@ def render_real_data_page():
             # saved path for a feed nothing reads is a trap for whoever next
             # wonders why editing it changes nothing.
             save_data_paths({"mapping": p_map.strip(), "acd": p_acd.strip()})
-            st.success("Saved — these feeds now load automatically every session.")
+            # parked: a message set just before a rerun is never seen
+            st.session_state["_rd_said"] = engine.data_locations_result()
             st.rerun()
 
     # 0c — Holiday closures (field finding 2026-07-16: closed days made
@@ -633,8 +638,15 @@ def render_real_data_page():
     if map_up is None and saved.get("mapping") and not map_cfg:
         st.warning(f"Remembered mapping location matches no file — share offline or "
                    f"path moved? `{saved['mapping']}`")
-    map_src = map_up or (map_cfg[0] if map_cfg else None) or _autoload("Skill_Mapping.csv")
+    _mf, _mstate = engine._feed_source("mapping", saved)
+    _sf, _sstate = engine._feed_source("acd", saved)
+    map_src = map_up or (_mf[0] if _mf else None)   # sample only when nothing is saved
+    _sample = (map_up is None and _mstate == "sample") or \
+        (not st.session_state.get("s_upl") and _sstate == "sample")
+    if _sample and map_src is not None:
+        st.warning(engine.SAMPLE_DATA_NOTE)
     if map_src is None:
+        st.session_state["acd_weekly"] = None   # nothing loaded: no old actuals left behind
         st.info("Upload Skill_Mapping.csv (columns: Skill_ID, Line_of_Business, Queue_Name).")
         return
     if map_up is None:
@@ -659,12 +671,12 @@ def render_real_data_page():
     s_cfg = resolve_data_path("acd", saved)
     if not s_up and saved.get("acd") and not s_cfg:
         st.warning(f"Remembered ACD location matches no file: `{saved['acd']}`")
-    s_src = list(s_up) if s_up else (s_cfg or ([_autoload("split.csv")]
-                                               if _autoload("split.csv") else []))
+    s_src = list(s_up) if s_up else list(_sf)
     if not s_up and s_src:
         st.caption(f"Loaded **{len(s_cfg)}** ACD file(s) from remembered location."
                    if s_cfg else "Auto-loaded **split.csv**.")
     if not s_src:
+        st.session_state["acd_weekly"] = None   # nothing loaded: no old actuals left behind
         st.info("Upload an ACD export to continue.")
         return
 
@@ -732,21 +744,27 @@ def render_real_data_page():
     st.subheader("4 · Calibrate the model from measured data")
     cal = engine.calibration_view(comb, mapping.lobs)
     meas = cal["meas"]
+    _sample = (map_up is None and _mstate == "sample") or (not s_up and _sstate == "sample")
     # Both buttons below change the PLAN, so they follow read-only like every
     # other plan input (audit 2026-10-14 #16).
     _ro = not st.session_state.get("editable", False)
     if cal["missing"]:
         st.caption(cal["missing_note"])
-        if st.button(cal["create_label"], disabled=_ro):
-            st.success(engine.create_lobs_from_mapping(cal["missing"], meas))
+        if st.button(cal["create_label"], disabled=_ro or _sample):
+            st.session_state["_rd_said"] = engine.create_lobs_from_mapping(cal["missing"], meas)
             st.rerun()
 
     if not meas.empty:
-        st.dataframe(meas, width="stretch")
+        st.dataframe(meas.style.format(cal["formats"], na_rep="—"), width="stretch")
+        st.caption(cal["basis_note"])
         st.caption(cal["shrink_note"])
-        if cal["in_model"] and st.button(cal["apply_label"], disabled=_ro):
-            st.success(engine.apply_measured(meas))
-            st.rerun()
+        if cal["in_model"]:
+            # sample data never calibrates a real plan (audit 2026-12-12, 1.6)
+            _shr = st.checkbox(cal["shrink_label"], value=False, key="rd_apply_shrink",
+                               help=cal["shrink_help"], disabled=_ro or _sample)
+            if st.button(cal["apply_label"], disabled=_ro or _sample):
+                st.session_state["_rd_said"] = engine.apply_measured(meas, shrink=_shr)
+                st.rerun()
 
 
 def render_team_status() -> tuple[bool, str]:
@@ -2986,7 +3004,9 @@ def render_advisor_page(ro: bool):
 def _hs_keys(lob: str) -> tuple[str, str]:
     # 'as_' so a plan load drops them (`_purge_assumption_widgets`): a scenario
     # started on one plan is not carried onto another.
-    return f"as_hs_scen_{lob}", f"as_hs_seed_{lob}"
+    # ...and the plan YEAR is in the key: a scenario belongs to one calendar.
+    y = engine.plan_year()
+    return f"as_hs_scen_{y}_{lob}", f"as_hs_seed_{y}_{lob}"
 
 
 def _hs_act(lob: str, what: str) -> None:
@@ -2998,8 +3018,7 @@ def _hs_act(lob: str, what: str) -> None:
         ss[k_scen], ss["_hs_said"] = engine.scenario_add_seats(
             ss[k_scen], ss.get("hs_seats", 0), lob)
     elif what == "new":
-        ss[k_scen] = engine.scenario_new_class(ss[k_scen], lob)
-        ss["_hs_said"] = "Class added at the bottom of the table — set its start week and size."
+        ss[k_scen], ss["_hs_said"] = engine.scenario_new_class(ss[k_scen], lob)
     elif what == "reset":
         ss[k_scen] = engine.scenario_classes(lob)
         ss["_hs_said"] = "Scenario reset to the plan's classes."
@@ -3033,7 +3052,9 @@ def render_scenarios_page(ro: bool):
         if was_edited:
             st.info("The plan's classes changed, so the scenario was reset to them.")
     if ss.get("_hs_said"):
-        st.success(ss.pop("_hs_said"))
+        _said = ss.pop("_hs_said")
+        (st.warning if _said.startswith(("Not applied", "No ", "The scenario matches"))
+         else st.success)(_said)
 
     st.subheader(f"Classes — {lob}")
     st.caption(engine.SCENARIO_CLASSES_NOTE)
@@ -3044,7 +3065,8 @@ def render_scenarios_page(ro: bool):
     c4.button(engine.SCENARIO_RESET_LABEL, key="hs_reset", on_click=_hs_act,
               args=(lob, "reset"))
     ss[k_scen] = stable_editor(
-        ss[k_scen], state_key=f"hs_{lob}", width="stretch", num_rows="dynamic",
+        ss[k_scen], state_key=f"hs_{engine.plan_year()}_{lob}", width="stretch",
+        num_rows="dynamic",
         hide_index=True,
         column_config={
             "Class Start Week": st.column_config.SelectboxColumn(
@@ -3108,14 +3130,16 @@ def render_scenarios_page(ro: bool):
                      hide_index=True, width="stretch", key="hs_weekly")
 
     if st.button(engine.SCENARIO_APPLY_LABEL, key="hs_apply", type="primary",
-                 disabled=ro or not sv["changed"]):
-        msg = engine.apply_hiring_scenario(lob, ss[k_scen])
-        if msg:
-            ss["_hs_said"] = msg
+                 disabled=ro or not sv["can_apply"]):
+        ss["_hs_said"] = engine.apply_hiring_scenario(lob, ss[k_scen])["message"]
         st.rerun()
     if ro:
         st.caption("Applying needs edit control or a Sandbox; the scenario itself is yours to "
                    "change either way.")
+    elif sv["problems"]:
+        st.caption("Fix or remove the classes named above before applying.")
+    elif sv["changed"]:
+        st.caption("Not applied yet — the plan is unchanged until you apply.")
 
 
 def _impact_table(imp: dict, key: str) -> None:

@@ -147,8 +147,11 @@ class ScenarioPage(QScrollArea):
         super().__init__(parent)
         self.session, self.say, self._on_change = session, say, on_change
         self.stale, self.sv = True, None
-        self.scen: dict[str, pd.DataFrame] = {}      # line -> the scenario's classes
-        self.seed: dict[str, pd.DataFrame] = {}      # line -> the plan classes it started from
+        # Keyed by (plan year, line): a scenario belongs to ONE year's calendar
+        # (audit 2026-12-12, 1.1 — keyed by line alone, a 2026 class showed up
+        # in 2027 whenever both years' class tables matched).
+        self.scen: dict[tuple, pd.DataFrame] = {}    # (year, line) -> the scenario's classes
+        self.seed: dict[tuple, pd.DataFrame] = {}    # (year, line) -> the plan classes it began from
         self.setWidgetResizable(True)
         body = QWidget()
         self.setWidget(body)
@@ -282,16 +285,23 @@ class ScenarioPage(QScrollArea):
             self.lob_box.setCurrentText(pick)
         self.lob_box.blockSignals(False)
 
+    def _key(self, lob: str) -> tuple:
+        return (self.session.year, lob)
+
+    def scen_frame(self, lob: str | None = None) -> pd.DataFrame:
+        """The scenario's classes for `lob` (the line on screen) in this plan year."""
+        return self.scen[self._key(lob or self.lob())]
+
     def _sync_seed(self, lob: str) -> bool:
         """The scenario for `lob`, started from the plan's classes — and
         started AGAIN when the plan's own classes moved under it. True when it
         was (re)started."""
-        plan_now = engine.scenario_classes(lob)
-        if lob in self.scen and self.seed[lob].equals(plan_now):
+        plan_now, k = engine.scenario_classes(lob), self._key(lob)
+        if k in self.scen and self.seed[k].equals(plan_now):
             return False
-        lost = lob in self.scen and not self.scen[lob].equals(self.seed[lob]) \
-            and not self.scen[lob].equals(plan_now)
-        self.scen[lob], self.seed[lob] = plan_now.copy(), plan_now.copy()
+        lost = k in self.scen and not self.scen[k].equals(self.seed[k]) \
+            and not self.scen[k].equals(plan_now)
+        self.scen[k], self.seed[k] = plan_now.copy(), plan_now.copy()
         if lost:
             self._say_here("The plan's classes changed, so the scenario was reset to them.")
         return True
@@ -305,25 +315,29 @@ class ScenarioPage(QScrollArea):
         lob = self.lob()
         if not lob or lob not in self.session.state.lobs:
             return
-        for gone in [n for n in self.scen if n not in self.session.state.lobs]:
+        year = self.session.year
+        for gone in [k for k in self.scen
+                     if k[0] == year and k[1] not in self.session.state.lobs]:
             self.scen.pop(gone), self.seed.pop(gone, None)
         restarted = self._sync_seed(lob)
-        if restarted or self.class_model.df is not self.scen[lob]:
+        if restarted or self.class_model.df is not self.scen[self._key(lob)] \
+                or self.class_model.weeks != self._weeks(lob):
             self._load_classes(lob)
         self._draw(lob)
 
     def _load_classes(self, lob: str) -> None:
-        # set_frame keeps the frame it is given, so an edit lands in self.scen[lob]
-        self.scen[lob] = self.scen[lob].reset_index(drop=True)
-        self.class_model.set_frame(self.scen[lob], self._weeks(lob))
-        self.scen[lob] = self.class_model.df
+        # set_frame keeps the frame it is given, so an edit lands in the stored scenario
+        k = self._key(lob)
+        self.scen[k] = self.scen[k].reset_index(drop=True)
+        self.class_model.set_frame(self.scen[k], self._weeks(lob))
+        self.scen[k] = self.class_model.df
 
     def _edited(self) -> None:
         self._say_here("")
         self._draw(self.lob())
 
     def _draw(self, lob: str) -> None:
-        sv = self.sv = self.session.hiring_scenario_view(lob, self.scen[lob])
+        sv = self.sv = self.session.hiring_scenario_view(lob, self.scen_frame(lob))
         self.class_title.setText(f"Classes — {lob}")
         self.skipped.setText(rich("<br>".join(sv["skipped"])))
         self.skipped.setVisible(bool(sv["skipped"]))
@@ -339,29 +353,31 @@ class ScenarioPage(QScrollArea):
         self.budget_model.set_table(sv["budget"], sv["budget_formats"])
         self.weekly_model.set_table(sv["weekly"], sv["weekly_formats"])
         can = self.session.editable()
-        self.apply_btn.setEnabled(can and sv["changed"])
-        self.apply_note.setText("" if can else
-                                "Applying needs edit control or a Sandbox; the scenario itself "
-                                "is yours to change either way.")
+        self.apply_btn.setEnabled(can and sv["can_apply"])
+        self.apply_note.setText(
+            "Applying needs edit control or a Sandbox; the scenario itself is yours to change "
+            "either way." if not can else
+            "Fix or remove the classes named above before applying." if sv["problems"] else
+            "Not applied yet — the plan is unchanged until you apply." if sv["changed"] else "")
         self.reset_btn.setEnabled(sv["changed"])
-        self.remove_btn.setEnabled(len(self.scen[lob]) > 0)
+        self.remove_btn.setEnabled(len(self.scen_frame(lob)) > 0)
 
     # ---- actions on the scenario copy ----------------------------------------------------
     def _replace(self, lob: str, df: pd.DataFrame, said: str = "") -> None:
-        self.scen[lob] = df
+        self.scen[self._key(lob)] = df
         self._load_classes(lob)
         self._say_here(said)
         self._draw(lob)
 
     def add_seats(self) -> None:
         lob = self.lob()
-        df, said = engine.scenario_add_seats(self.scen[lob], self.seats.value(), lob)
+        df, said = engine.scenario_add_seats(self.scen_frame(lob), self.seats.value(), lob)
         self._replace(lob, df, said)
 
     def new_class(self) -> None:
         lob = self.lob()
-        self._replace(lob, engine.scenario_new_class(self.scen[lob], lob),
-                      "Class added at the bottom of the table — set its start week and size.")
+        df, said = engine.scenario_new_class(self.scen_frame(lob), lob)
+        self._replace(lob, df, said)
 
     def remove_class(self) -> None:
         lob = self.lob()
@@ -369,7 +385,7 @@ class ScenarioPage(QScrollArea):
         if not rows:
             self._say_here("Select a class in the table first, then remove it.")
             return
-        self._replace(lob, self.scen[lob].drop(index=rows).reset_index(drop=True),
+        self._replace(lob, self.scen_frame(lob).drop(index=rows).reset_index(drop=True),
                       f"{len(rows)} class(es) removed from the scenario.")
 
     def reset(self) -> None:
@@ -378,9 +394,8 @@ class ScenarioPage(QScrollArea):
 
     def apply(self) -> bool:
         lob = self.lob()
-        msg = self.session.apply_hiring_scenario(lob, self.scen[lob])
-        if not msg:
-            return False
-        self._on_change()                 # recompute; the page restarts from the new plan
-        self._say_here(msg)
-        return True
+        res = self.session.apply_hiring_scenario(lob, self.scen_frame(lob))
+        if res["ok"]:
+            self._on_change()             # recompute; the page restarts from the new plan
+        self._say_here(res["message"])
+        return res["ok"]
