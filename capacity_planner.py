@@ -3065,6 +3065,24 @@ def _hs_act(lob: str, what: str) -> None:
         else:
             ss[k_scen], ss["_hs_said"] = engine.scenario_duplicate(ss[k_scen], rows, lob)
         ss["hs_rows"] = []
+    elif what in ("save", "load", "delete"):
+        saved = ss.setdefault("_hs_saved", {})
+        key = f"{engine.plan_year()}|{lob}"
+        if what == "save":
+            name = ss.get("hs_name") or ""       # typed only: never the one selected
+            new, ss["_hs_said"], ok = engine.scenario_save(saved.get(key, []), name, ss[k_scen])
+            if ok:
+                saved[key] = new
+                ss["hs_name"], ss["hs_pick"] = "", " ".join(str(name).split())
+        elif what == "load":
+            sc = next((s for s in saved.get(key, []) if s["name"] == ss.get("hs_pick")), None)
+            if sc is not None:
+                ss[k_scen] = sc["classes"].copy()    # a copy: edits never change the saved one
+                ss["_hs_said"] = (f"'{sc['name']}' loaded into the class table — nothing is "
+                                  "applied yet.")
+        else:
+            saved[key], ss["_hs_said"] = engine.scenario_delete(saved.get(key, []),
+                                                                ss.get("hs_pick"))
 
 
 def render_scenarios_page(ro: bool):
@@ -3096,7 +3114,8 @@ def render_scenarios_page(ro: bool):
             st.info("The plan's classes changed, so the scenario was reset to them.")
     if ss.get("_hs_said"):
         _said = ss.pop("_hs_said")
-        (st.warning if _said.startswith(("Not applied", "No ", "The scenario matches"))
+        (st.warning if _said.startswith(("Not applied", "Not saved", "No ",
+                                         "The scenario matches"))
          else st.success)(_said)
 
     st.subheader(f"Classes — {lob}")
@@ -3159,6 +3178,32 @@ def render_scenarios_page(ro: bool):
         st.caption("Fix or remove the classes named above before applying.")
     elif sv["changed"]:
         st.caption("Not applied yet — the plan is unchanged until you apply.")
+
+    # ---- named alternatives, side by side (session only; NOT 'as_' keyed, so
+    # a plan reload keeps them — they are class tables, compared with whatever
+    # the working plan is now) ----
+    st.subheader(engine.SCENARIO_COMPARE_TITLE)
+    st.caption(engine.SCENARIO_COMPARE_NOTE)
+    _saved = ss.get("_hs_saved", {}).get(f"{engine.plan_year()}|{lob}", [])
+    _names = [sc["name"] for sc in _saved]
+    if ss.get("hs_pick") not in _names:
+        ss["hs_pick"] = _names[0] if _names else None
+    s1, s2, s3, s4, s5 = st.columns([2, 1, 2, 1, 1], vertical_alignment="bottom")
+    s1.text_input(engine.SCENARIO_NAME_LABEL, key="hs_name", max_chars=engine.SCENARIO_NAME_MAX)
+    s2.button(engine.SCENARIO_SAVE_LABEL, key="hs_save", on_click=_hs_act, args=(lob, "save"))
+    if _names:
+        s3.selectbox("Saved scenarios", _names, key="hs_pick")
+        s4.button(engine.SCENARIO_LOAD_LABEL, key="hs_load", on_click=_hs_act,
+                  args=(lob, "load"))
+        s5.button(engine.SCENARIO_DELETE_LABEL, key="hs_delete", on_click=_hs_act,
+                  args=(lob, "delete"))
+        cmp = engine.hiring_scenario_compare(lob, _saved, ss[k_scen], window=ss["hs_window"])
+        st.markdown(f"{cmp['status']} {cmp['window_note']}")
+        st.dataframe(cmp["frame"], hide_index=True, width="stretch", key="hs_compare")
+        for _n in cmp["notes"]:
+            st.warning(_n)
+        st.download_button("Export CSV", engine.csv_bytes(cmp["export"][1]),
+                           file_name=cmp["export"][0], mime="text/csv", key="hs_cmp_csv")
 
     st.subheader("Staffing")
     st.selectbox(engine.SCENARIO_WINDOW_LABEL, _wkeys, key="hs_window",

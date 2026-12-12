@@ -697,6 +697,9 @@ class Session:
     def hiring_scenario_view(self, lob: str, classes=None, window: str = "auto") -> dict:
         return engine.hiring_scenario_view(lob, classes, window=window)
 
+    def hiring_scenario_compare(self, lob: str, saved, current=None, window: str = "auto") -> dict:
+        return engine.hiring_scenario_compare(lob, saved, current, window=window)
+
     def apply_hiring_scenario(self, lob: str, classes) -> dict:
         """Put the scenario's classes in the line's class grid. One undo step.
         Returns the engine's {"ok", "message"}; nothing changes on a refusal."""

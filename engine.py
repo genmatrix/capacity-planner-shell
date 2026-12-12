@@ -3954,6 +3954,99 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
     }
 
 
+SCENARIO_MAX_SAVED = 4
+SCENARIO_NAME_MAX = 40
+SCENARIO_WORKING = "Working plan"
+SCENARIO_ON_SCREEN = "On screen (not saved)"
+SCENARIO_COMPARE_TITLE = "Compare saved scenarios"
+SCENARIO_COMPARE_NOTE = (
+    f"Keep up to {SCENARIO_MAX_SAVED} named alternatives for this line and read them side by "
+    "side. Every column is computed against the working plan **as it is now**, over the "
+    "reporting window chosen above — so the alternatives differ only in their classes. They "
+    "are private and last until you close the app; nothing changes in the plan until you load "
+    "one and apply it.")
+SCENARIO_SAVE_LABEL, SCENARIO_LOAD_LABEL, SCENARIO_DELETE_LABEL = "Save as", "Load", "Delete"
+SCENARIO_NAME_LABEL = "Scenario name (an existing name is updated)"
+SCENARIO_COMPARE_MEASURES = (
+    "Seats in classes", "Expected graduates", "First short week", "Worst Net FTE",
+    "Weeks short", "Shortage (FTE-weeks)", "Net FTE at the end of the period",
+    "Months over budget", "Year-end headcount (agents + trainees)")
+
+
+def scenario_save(saved: list, name, classes: pd.DataFrame) -> tuple[list, str, bool]:
+    """`saved` with the class table kept under `name` → (new list, what
+    happened, ok). A name already there is UPDATED; a fifth is refused. Pure:
+    the list handed in is not changed, and the table is copied."""
+    saved = list(saved or [])
+    name = " ".join(str(name or "").split())[:SCENARIO_NAME_MAX]
+    if not name:
+        return saved, "Not saved — give the scenario a name first.", False
+    if name.casefold() in (SCENARIO_WORKING.casefold(), SCENARIO_ON_SCREEN.casefold(),
+                           "measure"):          # every column header of the comparison
+        return saved, f"Not saved — '{name}' is the name of a column here; pick another.", False
+    df = pd.DataFrame(classes).copy().reset_index(drop=True)
+    for i, sc in enumerate(saved):
+        if sc["name"].casefold() == name.casefold():
+            saved[i] = {"name": sc["name"], "classes": df}
+            return saved, f"'{sc['name']}' updated with the classes on screen.", True
+    if len(saved) >= SCENARIO_MAX_SAVED:
+        return saved, (f"Not saved — {SCENARIO_MAX_SAVED} scenarios are kept at most. Delete "
+                       "one, or save under an existing name to update it."), False
+    return saved + [{"name": name, "classes": df}], f"Scenario '{name}' saved.", True
+
+
+def scenario_delete(saved: list, name) -> tuple[list, str]:
+    keep = [sc for sc in (saved or []) if sc["name"] != name]
+    return keep, (f"Scenario '{name}' deleted." if len(keep) < len(saved or [])
+                  else "No saved scenario is selected.")
+
+
+def hiring_scenario_compare(lob: str, saved: list, current: pd.DataFrame | None = None,
+                            lobs: dict | None = None, window: str = "auto") -> dict:
+    """The saved alternatives for one line side by side: one column per
+    scenario, the working plan first, and the table on screen when it is
+    neither the plan nor one of the saved. Each column is `hiring_scenario_view`
+    for that class table against the SAME working plan and window — a common
+    baseline, so nothing here is a second calculation. Pure."""
+    lobs = lobs if lobs is not None else _S().lobs
+    cols_of = lobs[lob]["nh"].columns
+    base = scenario_classes(lob, lobs)
+    entries = [(SCENARIO_WORKING, None)] + [(sc["name"], sc["classes"]) for sc in (saved or [])]
+    on_screen = None
+    if current is not None:
+        cur = _scenario_clean(current, cols_of)
+        same = [n for n, c in entries[1:] if _scenario_clean(c, cols_of).equals(cur)]
+        on_screen = SCENARIO_WORKING if cur.equals(base) else (same[0] if same else None)
+        if on_screen is None:
+            entries.append((SCENARIO_ON_SCREEN, current))
+    table, notes, win = {"Measure": list(SCENARIO_COMPARE_MEASURES)}, [], None
+    for name, classes in entries:
+        v = hiring_scenario_view(lob, classes, lobs, window)
+        win = v["window"]
+        f = dict(zip(v["facts"]["Measure"], v["facts"]["Scenario"]))
+        grads = pd.to_numeric(v["timeline"]["Graduates"], errors="coerce") \
+            if len(v["timeline"]) else pd.Series(dtype=float)
+        f["Expected graduates"] = f"{float(grads.sum()):,.1f}" if grads.notna().any() else "0.0"
+        f["Months over budget"] = ("—" if v["budget_status"] == "none"
+                                   else str(len(v["over_months"])))
+        table[name] = [f.get(m, "—") for m in SCENARIO_COMPARE_MEASURES]
+        if v["problems"] and classes is not None:
+            notes.append(f"**{name}** has {len(v['problems'])} class(es) that are incomplete "
+                         "or off this plan's calendar; its figures leave them out, and it "
+                         "cannot be applied until they are fixed.")
+    frame = pd.DataFrame(table)
+    yr = plan_year()
+    return {"title": SCENARIO_COMPARE_TITLE, "note": SCENARIO_COMPARE_NOTE, "frame": frame,
+            "names": [sc["name"] for sc in (saved or [])], "notes": notes,
+            "on_screen": on_screen, "full": len(saved or []) >= SCENARIO_MAX_SAVED,
+            "window_note": (win or {}).get("note", ""),
+            "status": (f"On screen: **{on_screen}**." if on_screen else
+                       "On screen: classes that are not saved yet."),
+            # the line name goes into a FILE name: nothing Windows refuses
+            "export": ("hiring_scenarios_{}_{}.csv".format(
+                yr, "".join("_" if ch in ' \\/:*?"<>|' else ch for ch in str(lob))), frame)}
+
+
 def apply_hiring_scenario(lob: str, classes: pd.DataFrame, lobs: dict | None = None) -> dict:
     """Replace one line's classes with the scenario's (working plan only).
     Returns {"ok", "message"}. Refused — nothing changes — while any class is

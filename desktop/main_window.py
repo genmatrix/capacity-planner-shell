@@ -526,7 +526,7 @@ class MainWindow(QMainWindow):
                                         on_change=self._advisor_changed)
         self.scenario_page = ScenarioPage(self.session, say=self.say,
                                           on_change=self._scenario_changed,
-                                          on_line=self._scenario_line)
+                                          on_line=self._scenario_line, export=self._export)
         self.pages.insertTab(2, self.scenario_page, engine.HIRING_SCENARIOS_PAGE)
         # The Hiring Advisor is HIDDEN (the browser app's HIDDEN_PAGES): its
         # page is built and its checks run, but it is a tab only when asked.

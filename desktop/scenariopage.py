@@ -11,7 +11,7 @@ import pandas as pd
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLabel,
-                               QPushButton, QScrollArea, QSpinBox, QStyledItemDelegate,
+                               QLineEdit, QPushButton, QScrollArea, QSpinBox, QStyledItemDelegate,
                                QTableView, QVBoxLayout, QWidget)
 
 import engine
@@ -143,7 +143,7 @@ class _BudgetModel(FmtModel):
 
 
 class ScenarioPage(QScrollArea):
-    def __init__(self, session, *, say, on_change, on_line=None, parent=None):
+    def __init__(self, session, *, say, on_change, on_line=None, export=None, parent=None):
         super().__init__(parent)
         self.session, self.say, self._on_change = session, say, on_change
         self._on_line = on_line              # tells the window which line this page is on
@@ -153,6 +153,10 @@ class ScenarioPage(QScrollArea):
         # in 2027 whenever both years' class tables matched).
         self.scen: dict[tuple, pd.DataFrame] = {}    # (year, line) -> the scenario's classes
         self.seed: dict[tuple, pd.DataFrame] = {}    # (year, line) -> the plan classes it began from
+        # (year, line) -> up to four named alternatives; kept for the session
+        # only, and never dropped when the plan's own classes move
+        self.saved: dict[tuple, list] = {}
+        self._export, self.cmp = export, None
         self.setWidgetResizable(True)
         body = QWidget()
         self.setWidget(body)
@@ -231,6 +235,38 @@ class ScenarioPage(QScrollArea):
         arow.addWidget(self.apply_note, 1)
         lay.addLayout(arow)
 
+        # ---- named alternatives, side by side ---------------------------------------------
+        lay.addWidget(_section(engine.SCENARIO_COMPARE_TITLE))
+        lay.addWidget(_note(engine.SCENARIO_COMPARE_NOTE))
+        srow = QHBoxLayout()
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText(engine.SCENARIO_NAME_LABEL)
+        self.name_edit.setMaxLength(engine.SCENARIO_NAME_MAX)
+        self.name_edit.setMaximumWidth(220)
+        srow.addWidget(self.name_edit)
+        self.save_btn = QPushButton(engine.SCENARIO_SAVE_LABEL)
+        srow.addWidget(self.save_btn)
+        srow.addSpacing(16)
+        self.saved_box = QComboBox()
+        self.saved_box.setMinimumWidth(180)
+        srow.addWidget(self.saved_box)
+        self.load_btn = QPushButton(engine.SCENARIO_LOAD_LABEL)
+        self.delete_btn = QPushButton(engine.SCENARIO_DELETE_LABEL)
+        self.cmp_export_btn = QPushButton("Export CSV…")
+        for b in (self.load_btn, self.delete_btn, self.cmp_export_btn):
+            srow.addWidget(b)
+        srow.addStretch(1)
+        lay.addLayout(srow)
+        self.cmp_status = _text()
+        lay.addWidget(self.cmp_status)
+        self.cmp_model = FmtModel()
+        self.cmp_table = _table(self.cmp_model)
+        self.cmp_table.setFixedHeight(24 * len(engine.SCENARIO_COMPARE_MEASURES) + 30)
+        lay.addWidget(self.cmp_table)
+        self.cmp_notes = _text()
+        self.cmp_notes.setObjectName("warn")
+        lay.addWidget(self.cmp_notes)
+
         # ---- staffing ------------------------------------------------------------------
         lay.addWidget(_section("Staffing"))
         self.headline = _text()
@@ -289,6 +325,73 @@ class ScenarioPage(QScrollArea):
         self.remove_btn.clicked.connect(self.remove_class)
         self.reset_btn.clicked.connect(self.reset)
         self.apply_btn.clicked.connect(self.apply)
+        self.save_btn.clicked.connect(self.save_scenario)
+        self.name_edit.returnPressed.connect(self.save_scenario)
+        self.load_btn.clicked.connect(self.load_scenario)
+        self.delete_btn.clicked.connect(self.delete_scenario)
+        self.cmp_export_btn.clicked.connect(lambda: self.export_compare())
+
+    # ---- named alternatives ------------------------------------------------------------------
+    def saved_list(self, lob: str | None = None) -> list:
+        return self.saved.get(self._key(lob or self.lob()), [])
+
+    def _draw_compare(self, lob: str) -> None:
+        saved = self.saved_list(lob)
+        names = [sc["name"] for sc in saved]
+        if [self.saved_box.itemText(i) for i in range(self.saved_box.count())] != names:
+            keep = self.saved_box.currentText()
+            self.saved_box.clear()
+            self.saved_box.addItems(names)
+            if keep in names:
+                self.saved_box.setCurrentText(keep)
+        for w in (self.saved_box, self.load_btn, self.delete_btn, self.cmp_export_btn,
+                  self.cmp_status, self.cmp_table):
+            w.setVisible(bool(saved))
+        if not saved:
+            self.cmp = None
+            self.cmp_notes.setVisible(False)
+            return
+        cmp = self.cmp = self.session.hiring_scenario_compare(
+            lob, saved, self.scen_frame(lob), self.window_key)
+        self.cmp_status.setText(rich(cmp["status"] + " " + cmp["window_note"]))
+        self.cmp_model.set_table(cmp["frame"])
+        self.cmp_notes.setText(rich("<br>".join(cmp["notes"])))
+        self.cmp_notes.setVisible(bool(cmp["notes"]))
+
+    def save_scenario(self) -> bool:
+        lob = self.lob()
+        # only a TYPED name: an empty box never overwrites the one selected
+        name = self.name_edit.text()
+        new, said, ok = engine.scenario_save(self.saved_list(lob), name, self.scen_frame(lob))
+        if ok:
+            self.saved[self._key(lob)] = new
+            self.name_edit.clear()
+        self._say_here(said)
+        self._draw_compare(lob)
+        if ok:
+            self.saved_box.setCurrentText(" ".join(name.split()))
+        return ok
+
+    def load_scenario(self) -> None:
+        lob, name = self.lob(), self.saved_box.currentText()
+        sc = next((s for s in self.saved_list(lob) if s["name"] == name), None)
+        if sc is None:
+            return
+        # a COPY: editing the table afterwards never changes what was saved
+        self._replace(lob, sc["classes"].copy(),
+                      f"'{name}' loaded into the class table — nothing is applied yet.")
+
+    def delete_scenario(self) -> None:
+        lob = self.lob()
+        self.saved[self._key(lob)], said = engine.scenario_delete(
+            self.saved_list(lob), self.saved_box.currentText())
+        self._say_here(said)
+        self._draw_compare(lob)
+
+    def export_compare(self, path: str | None = None):
+        if self._export is None:
+            return None
+        return self._export(self.cmp["export"] if self.cmp else None, path)
 
     # ---- state -------------------------------------------------------------------------
     def mark_stale(self) -> None:
@@ -405,6 +508,7 @@ class ScenarioPage(QScrollArea):
             "Not applied yet — the plan is unchanged until you apply." if sv["changed"] else "")
         self.reset_btn.setEnabled(sv["changed"])
         self.remove_btn.setEnabled(len(self.scen_frame(lob)) > 0)
+        self._draw_compare(lob)
 
     # ---- actions on the scenario copy ----------------------------------------------------
     def _replace(self, lob: str, df: pd.DataFrame, said: str = "") -> None:
