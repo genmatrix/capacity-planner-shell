@@ -3245,6 +3245,189 @@ def apply_interim(spec_lob: str, donor_lob: str, start_i: int, end_i: int,
         ros["Transfers +/-"] = t
 
 
+# ---- the Hiring Advisor PAGE: data and wording for both apps -------------------
+ADVISOR_INTRO = (
+    "Answers two questions from the current working plan. **Specialty queues:** "
+    "cover a shortfall (often an LOA) with an **interim pulled from the donor "
+    "LOB** — shown with what the pull does to the donor, because interims "
+    "aren't free. **Donor LOB:** when must classes start, and how big, to keep "
+    "every week green — accounting for training + coaching lead time, stage "
+    "attrition, and the ramp (a class is sized so even week-one grads cover "
+    "the hole). Apply buttons only touch the working plan.")
+# The engine grew two supply inputs while this page was hidden — the solver
+# sizes against the Net FTE they produce, but two judgment calls stay with
+# the planner, so the page says them rather than let them surprise.
+ADVISOR_CAVEATS = (
+    "ℹ️ Two things the solver deliberately leaves to you: a shortfall "
+    "caused by **Mentors** weeks is a bounded coaching window — cover it "
+    "with an interim, not a permanent class. And if a recommended class "
+    "will also be typed into **NH Lab HC** while nesting, remember the "
+    "lab column already adds partial capacity for those weeks — sizing "
+    "was computed without it, so keep the two in view together.")
+ADVISOR_DONOR_LABEL = "Donor / hiring LOB"
+ADVISOR_DONOR_HELP = "Interims transfer out of here; new-hire classes are planned here."
+ADVISOR_CLASS_NOTE = ("Recommendations reflect the plan as it stands — apply interims "
+                      "first and these update to cover the backfill too.")
+# The class template: (key, label, min, max, step, fallback, the class-grid
+# column whose last typed value seeds it).
+ADVISOR_TEMPLATE_FIELDS = [
+    dict(key="training_wks", label="Training wks", kind="int", min=1, max=20, step=1,
+         default=6, column="Training Wks"),
+    dict(key="coaching_wks", label="Coaching wks", kind="int", min=0, max=20, step=1,
+         default=2, column="Coaching Wks"),
+    dict(key="training_attr", label="Training attr %", kind="float", min=0.0, max=50.0,
+         step=1.0, default=10.0, column="Training Attr %"),
+    dict(key="coaching_attr", label="Coaching attr %", kind="float", min=0.0, max=50.0,
+         step=1.0, default=5.0, column="Coaching Attr %"),
+]
+_REC_ONLY_KEYS = ("covers", "lands", "carries_to", "_nh_i")
+
+
+def advisor_template(donor: str, lobs: dict | None = None) -> dict:
+    """The class template the page opens with: the donor's LAST typed class
+    for each field, else the fallback — clamped to the field's range."""
+    lobs = lobs if lobs is not None else _S().lobs
+    nh = lobs[donor]["nh"]
+    out = {}
+    for f in ADVISOR_TEMPLATE_FIELDS:
+        v = (pd.to_numeric(nh[f["column"]], errors="coerce").dropna()
+             if f["column"] in nh else [])
+        val = float(v.iloc[-1]) if len(v) else float(f["default"])
+        val = min(max(val, f["min"]), f["max"])
+        out[f["key"]] = int(val) if f["kind"] == "int" else val
+    return out
+
+
+def advisor_view(donor: str | None = None, template: dict | None = None,
+                 lobs: dict | None = None) -> dict:
+    """Everything the Hiring Advisor page shows, for one donor line: interim
+    proposals with what each pull does to the donor, and the class plan with
+    every reason a short week could not be covered. Both apps draw this;
+    neither words or computes any of it. Pure — nothing in the plan changes."""
+    lobs = lobs if lobs is not None else _S().lobs
+    names = list(lobs)
+    if not names:
+        return {"status": "empty", "message": "There are no lines of business in this plan."}
+    if donor not in lobs:
+        donor = _default_lob(names)
+    tmpl = dict(advisor_template(donor, lobs))
+    tmpl.update({k: v for k, v in (template or {}).items() if k in tmpl})
+
+    # ---- interims for the specialty queues ------------------------------------
+    interims, past_short = [], []
+    for name in names:
+        if name == donor:
+            continue
+        # Elapsed short weeks are history — named, never proposed for an
+        # interim (user 2026-09-04: "interims for dates that already passed").
+        pl = compute_plan(lobs[name])
+        n_past = int(((pl["Net FTE"].to_numpy() < -0.05)
+                      & _weeks_passed(pl["Week"].tolist())).sum())
+        if n_past:
+            past_short.append(f"{name} ({n_past})")
+        for w, win in enumerate(shortfall_windows(lobs[name])):
+            donor_worst = donor_after_pull(lobs[donor], win["start_i"],
+                                           win["end_i"], win["agents"])
+            ok = donor_worst >= 0
+            tag = " · overlaps LOA" if win["loa_linked"] else ""
+            interims.append({
+                "lob": name, "n": w, "start_i": win["start_i"], "end_i": win["end_i"],
+                "agents": win["agents"], "affordable": ok, "donor_worst": donor_worst,
+                "text": (f"**{name}** — short **{win['depth']}** FTE, {win['start'][5:]} → "
+                         f"{win['end'][5:]}{tag}. Interim: **{win['agents']} agent(s)** from "
+                         f"{donor} for the window → {donor} worst-week Net becomes "
+                         f"**{donor_worst:+.1f}** "
+                         + ("(pull is affordable at the current plan)." if ok else
+                            f"(**{donor} goes short** — pair the pull with the class "
+                            "plan below).")),
+                "button": (f"Apply interim: {win['agents']} → {name} "
+                           f"({win['start'][5:]}–{win['end'][5:]})")})
+
+    # ---- class plan for the donor LOB ---------------------------------------------
+    da = lobs[donor]["assumptions"]
+    gap = int(da.get("class_gap_weeks", 4) or 0)
+    min_sz = int(da.get("class_min_size", 1) or 1)
+    max_sz = int(da.get("class_max_size", 12) or 12)
+    one_att = bool(da.get("one_class_at_a_time", False))
+    lead = int(tmpl["training_wks"]) + int(tmpl["coaching_wks"])
+    eff_sp = max(gap, lead) if one_att else gap
+    cadence = f"≥ {gap} weeks between class starts" if gap else "unconstrained"
+    cadence_text = (
+        f"Hiring cadence: **{cadence}**"
+        + (f" · **one class at a time** (pipeline {lead} wks, so starts "
+           f"effectively ≥ {eff_sp} apart)" if one_att else "")
+        + f" · **class size {min_sz}–{max_sz} seats**"
+        + " — set per LOB in the assumptions (external-hire pipelines and short "
+        "internal ramp-ups run on different calendars). Each class is sized "
+        "to carry every red week until the next slot can land grads; "
+        "sub-minimum needs fold into the previous class or wait for a "
+        "justifiable cohort.")
+    recs, uncoverable = recommend_classes(lobs[donor], tmpl)
+
+    def _weeks(why):
+        return ", ".join(f"{u['week'][5:]} ({u['short']} FTE)"
+                         for u in uncoverable if u.get("why") == why)
+
+    n_past_u = sum(u.get("why") == "past" for u in uncoverable)
+    warnings = []
+    if _weeks("lead"):
+        warnings.append("Shortfalls **inside the pipeline lead time from today** — a "
+                        "class would have had to start already; cover with interims/OT: "
+                        + _weeks("lead"))
+    if _weeks("cadence"):
+        warnings.append(f"Shortfalls **between cadence slots** — at ≥ {eff_sp} weeks "
+                        "between class starts"
+                        + (" (one class at a time)" if one_att else "")
+                        + ", no class can land grads in time; cover with interims/OT "
+                        "(or shorten the cadence in the assumptions): " + _weeks("cadence"))
+    if _weeks("min"):
+        warnings.append(f"Shortfalls **below the minimum class size** ({min_sz} seats) "
+                        "— not enough need for a cohort yet (slivers fold into an "
+                        "earlier class when the max allows); cover with interims/OT, "
+                        "or lower the minimum in the assumptions: " + _weeks("min"))
+    frame = pd.DataFrame([{
+        "Start": r["Class Start Week"], "Size": r["Class Size"],
+        "Grads land": r.get("lands", r["covers"]),
+        "First red covered": r["covers"][5:],
+        "Carries through": r.get("carries_to", r["covers"])[5:],
+    } for r in recs])
+    total = sum(r["Class Size"] for r in recs)
+    return {
+        "status": "ok", "title": "Hiring Advisor", "intro": ADVISOR_INTRO,
+        "caveats": ADVISOR_CAVEATS, "donor": donor, "donor_options": names,
+        "interim_title": "Interim coverage — specialty queues",
+        "interims": interims,
+        "interims_none": ("" if interims else
+                          "No upcoming specialty shortfalls — nothing to cover."),
+        "past_short": ("Short weeks already elapsed — history, not planned here: "
+                       + ", ".join(past_short) + "." if past_short else ""),
+        "class_title": f"New-hire class plan — {donor}", "class_note": ADVISOR_CLASS_NOTE,
+        "template": tmpl, "cadence": cadence_text,
+        "past_note": (f"{n_past_u} short week(s) already elapsed — history, not "
+                      "planned here (classes are only recommended from this week on)."
+                      if n_past_u else ""),
+        "warnings": warnings, "frame": frame, "recs": recs, "uncoverable": uncoverable,
+        "summary": (f"**{len(recs)} class(es), {total:.0f} seats** "
+                    f"(lead time {lead} wks + ramp priced in)." if recs else ""),
+        "apply_label": f"Apply class plan to {donor}",
+        "none": ("" if recs else f"{donor} stays green for the rest of the horizon — "
+                                 "no classes needed."),
+    }
+
+
+def apply_class_plan(donor: str, recs: list, lobs: dict | None = None) -> str:
+    """Add the recommended classes to the donor's class grid (working plan
+    only). Returns what to say; '' when there was nothing to add."""
+    lobs = lobs if lobs is not None else _S().lobs
+    if not recs or donor not in lobs:
+        return ""
+    rows = pd.DataFrame([{k: v for k, v in r.items() if k not in _REC_ONLY_KEYS}
+                         for r in recs])
+    lobs[donor]["nh"] = pd.concat([lobs[donor]["nh"], rows], ignore_index=True)
+    return (f"{len(recs)} class(es) added to {donor} — review on the "
+            "Capacity Plan page, then publish.")
+
+
 UNMAPPED_LOB = "— unmapped —"
 
 

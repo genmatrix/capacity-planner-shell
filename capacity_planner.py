@@ -3075,161 +3075,61 @@ def render_guide_page():
 
 
 def render_advisor_page(ro: bool):
+    """Draws `engine.advisor_view` — the desktop page draws the same dict."""
     st.header("Hiring Advisor")
     page_help("Hiring Advisor")
-    st.caption(
-        "Answers two questions from the current working plan. **Specialty queues:** "
-        "cover a shortfall (often an LOA) with an **interim pulled from the donor "
-        "LOB** — shown with what the pull does to the donor, because interims "
-        "aren't free. **Donor LOB:** when must classes start, and how big, to keep "
-        "every week green — accounting for training + coaching lead time, stage "
-        "attrition, and the ramp (a class is sized so even week-one grads cover "
-        "the hole). Apply buttons only touch the working plan.")
-    # The engine grew two supply inputs while this page was hidden — the
-    # solver sizes against the Net FTE they produce, but two judgment calls
-    # stay with the planner, so say them here rather than let them surprise.
-    st.caption(
-        "ℹ️ Two things the solver deliberately leaves to you: a shortfall "
-        "caused by **Mentors** weeks is a bounded coaching window — cover it "
-        "with an interim, not a permanent class. And if a recommended class "
-        "will also be typed into **NH Lab HC** while nesting, remember the "
-        "lab column already adds partial capacity for those weeks — sizing "
-        "was computed without it, so keep the two in view together.")
+    st.caption(engine.ADVISOR_INTRO)
+    st.caption(engine.ADVISOR_CAVEATS)
     lobs = st.session_state.lobs
     names = list(lobs)
     donor = st.selectbox(
-        "Donor / hiring LOB", names,
+        engine.ADVISOR_DONOR_LABEL, names,
         index=names.index(_default_lob(names)) if names else 0,
-        key="advisor_donor",
-        help="Interims transfer out of here; new-hire classes are planned here.")
-
-    # ---- interims for the specialty queues -----------------------------
-    st.subheader("Interim coverage — specialty queues")
-    any_short = False
-    _past_short = []
-    for name in names:
-        if name == donor:
-            continue
-        # Elapsed short weeks are history — named, never proposed for an
-        # interim (user 2026-09-04: "interims for dates that already passed").
-        _pl = compute_plan(lobs[name])
-        _n_past = int(((_pl["Net FTE"].to_numpy() < -0.05)
-                       & _weeks_passed(_pl["Week"].tolist())).sum())
-        if _n_past:
-            _past_short.append(f"{name} ({_n_past})")
-        for w, win in enumerate(shortfall_windows(lobs[name])):
-            any_short = True
-            tag = " · overlaps LOA" if win["loa_linked"] else ""
-            donor_worst = donor_after_pull(lobs[donor], win["start_i"],
-                                           win["end_i"], win["agents"])
-            ok = donor_worst >= 0
-            st.markdown(
-                f"**{name}** — short **{win['depth']}** FTE, {win['start'][5:]} → "
-                f"{win['end'][5:]}{tag}. Interim: **{win['agents']} agent(s)** from "
-                f"{donor} for the window → {donor} worst-week Net becomes "
-                f"**{donor_worst:+.1f}** "
-                + ("(pull is affordable at the current plan)." if ok else
-                   f"(**{donor} goes short** — pair the pull with the class plan below)."))
-            if st.button(f"Apply interim: {win['agents']} → {name} "
-                         f"({win['start'][5:]}–{win['end'][5:]})",
-                         key=f"int_{name}_{w}", disabled=ro):
-                apply_interim(name, donor, win["start_i"], win["end_i"], win["agents"])
-                st.rerun()
-    if not any_short:
-        st.caption("No upcoming specialty shortfalls — nothing to cover.")
-    if _past_short:
-        st.caption("Short weeks already elapsed — history, not planned here: "
-                   + ", ".join(_past_short) + ".")
-
-    # ---- class plan for the donor LOB -----------------------------------
+        key="advisor_donor", help=engine.ADVISOR_DONOR_HELP)
+    if not names:
+        return
+    seed = engine.advisor_template(donor)
+    # Interims first: they do not depend on the class template, and the page
+    # has always shown them above its inputs.
+    slot = st.container()
     st.subheader(f"New-hire class plan — {donor}")
-    st.caption("Recommendations reflect the plan as it stands — apply interims "
-               "first and these update to cover the backfill too.")
-    nh = lobs[donor]["nh"]
-    def _tmpl_default(col, fallback):
-        v = pd.to_numeric(nh[col], errors="coerce").dropna() if col in nh else []
-        return float(v.iloc[-1]) if len(v) else fallback
-    c1, c2, c3, c4 = st.columns(4)
-    template = {
-        "training_wks": c1.number_input("Training wks", 1, 20,
-                                        int(_tmpl_default("Training Wks", 6))),
-        "coaching_wks": c2.number_input("Coaching wks", 0, 20,
-                                        int(_tmpl_default("Coaching Wks", 2))),
-        "training_attr": c3.number_input("Training attr %", 0.0, 50.0,
-                                         _tmpl_default("Training Attr %", 10.0), 1.0),
-        "coaching_attr": c4.number_input("Coaching attr %", 0.0, 50.0,
-                                         _tmpl_default("Coaching Attr %", 5.0), 1.0),
-    }
-    da = lobs[donor]["assumptions"]
-    gap = int(da.get("class_gap_weeks", 4) or 0)
-    min_sz = int(da.get("class_min_size", 1) or 1)
-    max_sz = int(da.get("class_max_size", 12) or 12)
-    one_att = bool(da.get("one_class_at_a_time", False))
-    lead = int(template["training_wks"]) + int(template["coaching_wks"])
-    eff_sp = max(gap, lead) if one_att else gap
-    # Hoisted out of the f-string when production ran Python 3.11 (a multi-line
-    # replacement field is PEP 701, 3.12+, and this line failed the whole app's
-    # parse). Production moved to 3.14 on 2026-09-04, so the constraint is gone;
-    # the hoist is harmless and stays.
-    cadence = f"≥ {gap} weeks between class starts" if gap else "unconstrained"
-    st.caption(f"Hiring cadence: **{cadence}**"
-               + (f" · **one class at a time** (pipeline {lead} wks, so starts "
-                  f"effectively ≥ {eff_sp} apart)" if one_att else "")
-               + f" · **class size {min_sz}–{max_sz} seats**"
-               + " — set per LOB in the sidebar (external-hire pipelines and short "
-               "internal ramp-ups run on different calendars). Each class is sized "
-               "to carry every red week until the next slot can land grads; "
-               "sub-minimum needs fold into the previous class or wait for a "
-               "justifiable cohort.")
-    recs, uncoverable = recommend_classes(lobs[donor], template)
-    lead_u = [u for u in uncoverable if u.get("why") == "lead"]
-    cad_u = [u for u in uncoverable if u.get("why") == "cadence"]
-    min_u = [u for u in uncoverable if u.get("why") == "min"]
-    past_u = [u for u in uncoverable if u.get("why") == "past"]
-    if past_u:
-        st.caption(f"{len(past_u)} short week(s) already elapsed — history, not "
-                   "planned here (classes are only recommended from this week on).")
-    if lead_u:
-        st.warning("Shortfalls **inside the pipeline lead time from today** — a "
-                   "class would have had to start already; cover with interims/OT: "
-                   + ", ".join(f"{u['week'][5:]} ({u['short']} FTE)"
-                               for u in lead_u))
-    if cad_u:
-        st.warning(f"Shortfalls **between cadence slots** — at ≥ {eff_sp} weeks "
-                   "between class starts"
-                   + (" (one class at a time)" if one_att else "")
-                   + ", no class can land grads in time; cover with interims/OT "
-                   "(or shorten the cadence in the sidebar): "
-                   + ", ".join(f"{u['week'][5:]} ({u['short']} FTE)"
-                               for u in cad_u))
-    if min_u:
-        st.warning(f"Shortfalls **below the minimum class size** ({min_sz} seats) "
-                   "— not enough need for a cohort yet (slivers fold into an "
-                   "earlier class when the max allows); cover with interims/OT, "
-                   "or lower the minimum in the sidebar: "
-                   + ", ".join(f"{u['week'][5:]} ({u['short']} FTE)"
-                               for u in min_u))
-    if recs:
-        st.dataframe(pd.DataFrame([{
-            "Start": r["Class Start Week"], "Size": r["Class Size"],
-            "Grads land": r.get("lands", r["covers"]),
-            "First red covered": r["covers"][5:],
-            "Carries through": r.get("carries_to", r["covers"])[5:],
-        } for r in recs]), hide_index=True, width="stretch")
-        total = sum(r["Class Size"] for r in recs)
-        st.markdown(f"**{len(recs)} class(es), {total:.0f} seats** "
-                    f"(lead time {lead} wks + ramp priced in).")
-        if st.button(f"Apply class plan to {donor}", disabled=ro, key="apply_classes"):
-            st.session_state.lobs[donor]["nh"] = pd.concat(
-                [nh, pd.DataFrame([{k: v for k, v in r.items()
-                                    if k not in ("covers", "lands", "carries_to",
-                                                 "_nh_i")}
-                                   for r in recs])], ignore_index=True)
-            st.success(f"{len(recs)} class(es) added to {donor} — review on the "
-                       "Capacity Plan page, then publish.")
+    st.caption(engine.ADVISOR_CLASS_NOTE)
+    template = {}
+    for col, f in zip(st.columns(len(engine.ADVISOR_TEMPLATE_FIELDS)),
+                      engine.ADVISOR_TEMPLATE_FIELDS):
+        if f["kind"] == "int":
+            template[f["key"]] = col.number_input(f["label"], f["min"], f["max"],
+                                                  int(seed[f["key"]]))
+        else:
+            template[f["key"]] = col.number_input(f["label"], f["min"], f["max"],
+                                                  float(seed[f["key"]]), f["step"])
+    av = engine.advisor_view(donor, template)
+
+    with slot:
+        st.subheader(av["interim_title"])
+        for it in av["interims"]:
+            st.markdown(it["text"])
+            if st.button(it["button"], key=f"int_{it['lob']}_{it['n']}", disabled=ro):
+                apply_interim(it["lob"], donor, it["start_i"], it["end_i"], it["agents"])
+                st.rerun()
+        if av["interims_none"]:
+            st.caption(av["interims_none"])
+        if av["past_short"]:
+            st.caption(av["past_short"])
+
+    st.caption(av["cadence"])
+    if av["past_note"]:
+        st.caption(av["past_note"])
+    for w in av["warnings"]:
+        st.warning(w)
+    if av["recs"]:
+        st.dataframe(av["frame"], hide_index=True, width="stretch")
+        st.markdown(av["summary"])
+        if st.button(av["apply_label"], disabled=ro, key="apply_classes"):
+            st.success(engine.apply_class_plan(donor, av["recs"]))
             st.rerun()
     else:
-        st.caption(f"{donor} stays green for the rest of the horizon — no classes needed.")
+        st.caption(av["none"])
 
 
 def _impact_table(imp: dict, key: str) -> None:

@@ -485,15 +485,18 @@ class Session:
     def set_sandbox(self, on: bool) -> None:
         self.state.sandbox = bool(on)
 
-    def _snapshot(self, lob: str | None, others=()) -> dict:
+    def _snapshot(self, lob: str | None, others=(), rosters=()) -> dict:
         """`others`: further LOBs whose demand grid and seasonality source the
-        action also changes (a week-of-month profile applied to every line)."""
+        action also changes (a week-of-month profile applied to every line).
+        `rosters`: further LOBs whose roster it changes (an interim's donor)."""
         s = self.state
         ma = s.get("members_actual")
         snap = {"lob": lob,
                 "others": {o: (s.lobs[o]["demand"].copy(),
                                s.lobs[o]["assumptions"].get(engine.SEAS_SOURCE_KEY, "manual"))
                            for o in others if o != lob and o in s.lobs},
+                "rosters": {o: s.lobs[o]["roster"].copy()
+                            for o in rosters if o != lob and o in s.lobs},
                 "members_start": s.get("members_start"),
                 "members_end": s.get("members_end"),
                 "members_actual": None if ma is None else ma.copy()}
@@ -518,6 +521,9 @@ class Session:
             if o in s.lobs:
                 s.lobs[o]["demand"] = frame.copy()
                 s.lobs[o]["assumptions"][engine.SEAS_SOURCE_KEY] = source
+        for o, frame in snap.get("rosters", {}).items():
+            if o in s.lobs:
+                s.lobs[o]["roster"] = frame.copy()
 
     def _did(self, before: dict, label: str) -> None:
         before["label"] = label
@@ -592,6 +598,32 @@ class Session:
         self._did(before, "week notes")
         return True
 
+    # ---- Hiring Advisor (the engine's solvers and wording) -------------------------
+    def advisor_view(self, donor: str | None = None, template: dict | None = None) -> dict:
+        return engine.advisor_view(donor, template)
+
+    def apply_interim(self, interim: dict, donor: str) -> bool:
+        """Book one proposed interim on both lines' rosters. One undo step."""
+        if not self.editable() or interim["lob"] not in self.state.lobs \
+                or donor not in self.state.lobs:
+            return False
+        before = self._snapshot(interim["lob"], rosters=(donor,))
+        engine.apply_interim(interim["lob"], donor, interim["start_i"], interim["end_i"],
+                             interim["agents"])
+        self._did(before, "interim")
+        return True
+
+    def apply_class_plan(self, donor: str, recs: list) -> str:
+        """Add the recommended classes to the donor's grid. One undo step.
+        Returns the engine's sentence, '' when nothing was added."""
+        if not self.editable() or not recs or donor not in self.state.lobs:
+            return ""
+        before = self._snapshot(donor)
+        msg = engine.apply_class_plan(donor, recs)
+        if msg:
+            self._did(before, "class plan")
+        return msg
+
     def can_undo(self) -> bool:
         return bool(self._undo) and self.editable()
 
@@ -602,7 +634,7 @@ class Session:
         if not src or not self.editable():
             return None
         snap = src.pop()
-        now = self._snapshot(snap["lob"], snap.get("others", ()))
+        now = self._snapshot(snap["lob"], snap.get("others", ()), snap.get("rosters", ()))
         now["label"] = snap["label"]
         dst.append(now)
         self._restore(snap)

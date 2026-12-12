@@ -28,6 +28,7 @@ import palette
 from . import startup, theme, wheelguard
 from .assumptions import AssumptionsPanel
 from .budgetpage import BudgetPage, FmtModel
+from .advisorpage import AdvisorPage
 from .changelogpage import ChangeLogPage
 from .charts import AttritionTrendChart, DemandSupplyChart, MonthBarsChart, basis_note
 from .execview import ExecView
@@ -518,6 +519,10 @@ class MainWindow(QMainWindow):
         self.budget_page = BudgetPage(self.session, say=self.say, export=self._export,
                                       on_change=self._budget_changed)
         self.budget_view = self.budget_page.hc          # the typed headcount budget
+        # Same order as the browser app's navigation.
+        self.advisor_page = AdvisorPage(self.session, say=self.say,
+                                        on_change=self._advisor_changed)
+        self.pages.insertTab(2, self.advisor_page, "Hiring Advisor")
         self.pages.addTab(self.budget_page, "Budget")
         self.changelog_page = ChangeLogPage(self.session, say=self.say, export=self._export)
         self.pages.addTab(self.changelog_page, "Change log")
@@ -1143,12 +1148,20 @@ class MainWindow(QMainWindow):
         self.refresh_exec()
         self.budget_page.mark_stale()
         self.changelog_page.mark_stale()
+        self.advisor_page.mark_stale()
         self.refresh_budget()
+
+    def _advisor_changed(self) -> None:
+        """The Hiring Advisor booked an interim or a class plan."""
+        self.after_edit()
+        self.advisor_page.refresh(force=True)
 
     def refresh_budget(self) -> None:
         """The Budget page, only while it is the page on screen."""
         if self.pages.currentWidget() is self.budget_page:
             self.budget_page.refresh()
+        if self.pages.currentWidget() is self.advisor_page:
+            self.advisor_page.refresh()
         if self.pages.currentWidget() is self.changelog_page:
             self.changelog_page.refresh()
 
