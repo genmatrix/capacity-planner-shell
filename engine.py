@@ -2337,13 +2337,78 @@ def compute_plan(lob_data: dict, closures=None) -> pd.DataFrame:
     )
 
 
-def consolidated_plan(lobs: dict) -> pd.DataFrame:
-    plans = {lob: compute_plan(d) for lob, d in lobs.items()}
+# Rows of one line's plan that are NOT a count of contacts, hours or people and
+# so cannot be added across lines. The two ratios are worked out again from
+# the summed counts; hours per FTE has no all-lines meaning and is left out.
+CONSOLIDATED_RATIO_ROWS = {"Supervisor Ratios": "Supervisors",
+                           "Leads/Project Ratios": "Leads/Project"}
+CONSOLIDATED_OMITTED_ROWS = ("Available Hrs/FTE",)
+# Recorded figures: blank means "not recorded", so a week adds up whatever
+# lines did record it and stays blank only when none did.
+CONSOLIDATED_RECORDED_ROWS = ("Attrition (actual)", "PT Attrition (actual)")
+
+
+CONSOLIDATED_NOTE = (
+    "Every line of business added up, row for row. Supervisor and Leads/Project "
+    "ratios are worked out from the totals. Not shown, because they do not add "
+    "across lines: Available Hrs/FTE and the CPM rows — pick a line to see them. "
+    "Actual Offered shows only the weeks the feed covers every line. Pick a line "
+    "of business to edit its inputs.")
+
+
+def consolidated_plan(lobs: dict, plans: dict | None = None) -> pd.DataFrame:
+    """Every line's plan added up, row for row (2026-12-14, the director: the
+    all-lines view showed five rows where one line shows the whole grid).
+    Counts are summed; the two support ratios are recomputed from the summed
+    counts; `Available Hrs/FTE` is a per-line rate and is not shown. A week
+    one line cannot work out (no AHT against a forecast) is blank in the
+    total too — never a partial sum."""
+    plans = plans or {lob: compute_plan(d) for lob, d in lobs.items()}
     first = next(iter(plans.values()))
     out = pd.DataFrame({"Week": first["Week"]})
-    for col in ["Forecast (final)", "Workload (hrs)", "Required FTE", "Staffed FTE", "Net FTE"]:
-        out[col] = sum(p[col].to_numpy() for p in plans.values()).round(1)
+    skip = set(CONSOLIDATED_OMITTED_ROWS) | {"Week"}
+    for col in first.columns:
+        if col in skip or not all(col in p.columns for p in plans.values()):
+            continue
+        if col in CONSOLIDATED_RATIO_ROWS:
+            den = out[CONSOLIDATED_RATIO_ROWS[col]].to_numpy(dtype=float)
+            hc = out["Production HC"].to_numpy(dtype=float)
+            out[col] = np.round(np.where(den > 0, hc / np.where(den > 0, den, 1.0), 0.0), 1)
+            continue
+        stack = np.vstack([pd.to_numeric(p[col], errors="coerce").to_numpy(dtype=float)
+                           for p in plans.values()])
+        if col in CONSOLIDATED_RECORDED_ROWS:
+            tot = np.where(np.isnan(stack).all(axis=0), np.nan, np.nansum(stack, axis=0))
+        else:
+            tot = stack.sum(axis=0)
+        out[col] = np.round(tot, 1)
     return out
+
+
+def consolidated_actual_offered(plans: dict, weeks) -> np.ndarray | None:
+    """Measured contacts for all lines, per plan week. A week counts only when
+    EVERY line that forecasts contacts that week has its actual — a partial
+    sum beside the full forecast would read as a shortfall in demand."""
+    n = len(weeks)
+    tot, ok, seen = np.zeros(n), np.ones(n, dtype=bool), np.zeros(n, dtype=bool)
+    for lob, p in plans.items():
+        a = _bench_series("acd_weekly", "Actual Contacts", lob, weeks)
+        av = np.full(n, np.nan) if a is None else a.to_numpy(dtype=float)
+        has = ~np.isnan(av)
+        fc = pd.to_numeric(p["Forecast (final)"], errors="coerce").fillna(0).to_numpy()
+        ok &= has | ~(fc > 0)
+        seen |= has
+        tot += np.where(has, av, 0.0)
+    out = np.where(ok & seen, tot, np.nan)
+    return None if np.isnan(out).all() else out
+
+
+def consolidated_view(lobs: dict, plans: dict | None = None) -> pd.DataFrame:
+    """The all-lines plan as the Capacity Plan page shows it: the summed grid
+    plus measured contacts where the feed covers every line. CPM rows are a
+    single line's (each line has its own rate) and are not shown."""
+    plans = plans or {lob: compute_plan(d) for lob, d in lobs.items()}
+    return plan_with_demand_benchmarks(consolidated_plan(lobs, plans), None, plans)
 
 
 def measured_nh_washout(nh: pd.DataFrame) -> tuple[float, float, int, float] | None:
@@ -5296,7 +5361,8 @@ def _seasonal_factor(lob: str | None, weeks) -> np.ndarray | None:
     return (seas * k).to_numpy(dtype=float)
 
 
-def plan_with_demand_benchmarks(plan: pd.DataFrame, lob: str | None) -> pd.DataFrame:
+def plan_with_demand_benchmarks(plan: pd.DataFrame, lob: str | None,
+                                plans: dict | None = None) -> pd.DataFrame:
     """Append Actual Offered rows (+ variance vs the plan forecast) for weeks
     that overlap the loaded ACD data. Rows are omitted entirely when no weeks
     overlap, so the grid never shows a wall of blanks.
@@ -5312,7 +5378,14 @@ def plan_with_demand_benchmarks(plan: pd.DataFrame, lob: str | None) -> pd.DataF
     df = plan.copy()
     fcst = plan["Forecast (final)"].to_numpy()
 
-    a = _bench_series("acd_weekly", "Actual Contacts", lob, weeks)
+    if lob is None:                       # all lines: complete weeks only, no CPM
+        av = consolidated_actual_offered(plans, weeks) if plans else None
+        if av is not None:
+            df["Actual Offered"] = av
+            df["Actual Variance"] = (av - fcst).round(0)
+        a = None
+    else:
+        a = _bench_series("acd_weekly", "Actual Contacts", lob, weeks)
     if a is not None:
         av = a.to_numpy()
         df["Actual Offered"] = av

@@ -55,7 +55,7 @@ from engine import (  # noqa: F401 — the planning engine, shared with the desk
     SEASONALITY_DERIVE_CAPTION, SEASONALITY_DERIVE_BUTTON,
     seasonality_readout, apply_wom_seasonality, derive_seasonality,
     build_status, SEAS_GEN_COL, seasonality_compare, set_seasonality_source, SL_TARGET_MAX,
-    erlang_c_agents, _weekly_assumption, compute_plan, consolidated_plan,
+    erlang_c_agents, _weekly_assumption, compute_plan, consolidated_plan, consolidated_view,
     measured_nh_washout, HOLIDAYS_FILE_NAME, _holidays_path,
     DEFAULT_WEEKDAY_HOURS, DEFAULT_SATURDAY_HOURS, _parse_holidays_file,
     _parse_closure_lines, _format_closure_lines, _ensure_closures_loaded,
@@ -3442,7 +3442,7 @@ elif page == "Change log":
     render_changelog_page()
 elif view == CONSOLIDATED:
     st.header("Consolidated — all LOBs")
-    plan = consolidated_plan(st.session_state.lobs)
+    plan = consolidated_view(st.session_state.lobs)
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Avg Required FTE", f"{plan['Required FTE'].mean():.1f}")
     c2.metric("Avg Staffed FTE", f"{plan['Staffed FTE'].mean():.1f}")
@@ -3455,7 +3455,7 @@ elif view == CONSOLIDATED:
     for lob, d in st.session_state.lobs.items():
         by_lob[lob] = compute_plan(d)["Net FTE"].to_numpy()
     st.line_chart(by_lob.set_index("Week"))
-    render_plan_grid(plan, "Consolidated totals. Select an LOB in the sidebar to edit its inputs.")
+    render_plan_grid(plan, engine.CONSOLIDATED_NOTE)
     with brand.section("attr_month_all", "Attrition — month over month, all LOBs",
                        "Recorded vs modelled departures, full-time and part-time together, "
                        "summed across every line, each counted through its own last "

@@ -278,7 +278,7 @@ class Session:
         """The plan as the Capacity Plan page shows it: one LOB (with its
         actual rows when the feed overlaps), or the consolidated totals."""
         if lob is None or lob == CONSOLIDATED:
-            return engine.consolidated_plan(self.state.lobs)
+            return engine.consolidated_view(self.state.lobs, self.plans or None)
         return engine.plan_with_demand_benchmarks(self.plans[lob], lob)
 
     # ---- the Capacity Plan view's data (all the engine's) ----------------------------

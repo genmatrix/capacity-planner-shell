@@ -989,7 +989,7 @@ class MainWindow(QMainWindow):
         self.nh_warn.setText("\n".join(s.class_warnings(lob)) if lob else "")
         self.nh_warn.setVisible(bool(self.nh_warn.text()))
         if lob is None and not self.note.text():      # never over a message just shown
-            self.note.setText("Consolidated totals — pick a line of business to edit its inputs.")
+            self.note.setText(engine.CONSOLIDATED_NOTE)
         elif not can and not self.note.text():
             self.note.setText("")
 
