@@ -1207,8 +1207,14 @@ ALL_PAGES = ["Executive View", "Capacity Plan", engine.HIRING_SCENARIOS_PAGE, "H
 # "Hiring Scenarios" — a planner tries class changes and reads the effect, with
 # no solver recommending anything. The solver, its page and its four cadence
 # controls are hidden by this set, not deleted, and their checks still run.
+#
+# Hiring Scenarios HIDDEN 2026-12-14 (user decision: "too busy, hard to work
+# through"). What the planner wanted from it now lives on the Capacity Plan
+# page's New-hire classes tab: a Revised Class Size, an Actual End Date, and
+# the headcount budget beside the classes. Hidden, not deleted — the page, its
+# saved scenarios and its checks stay, behind CP_SHOW_ALL_PAGES=1.
 HIDDEN_PAGES = (frozenset() if os.environ.get("CP_SHOW_ALL_PAGES")
-                else frozenset({"Hiring Advisor"}))
+                else frozenset({"Hiring Advisor", engine.HIRING_SCENARIOS_PAGE}))
 
 PAGES = [p for p in ALL_PAGES if p not in HIDDEN_PAGES]
 
@@ -3686,10 +3692,15 @@ else:
                 "**Actual Grads** records what really came out of a class — a filled cell "
                 "**replaces** the modelled survivor calculation (started 10, graduated 7 → "
                 "7 land in production, whatever the attrition % predicted). Leave blank for "
-                "classes that haven't graduated yet. To add a class, type into the empty "
+                "classes that haven't graduated yet. **Revised Class Size**, when filled, "
+                "is the size the class counts with — the original stays on record beside it. "
+                "**Actual End Date** is for a class that shifted or ran behind: its graduates "
+                "reach production the week after that date instead of after the planned "
+                "training and coaching weeks. To add a class, type into the empty "
                 "bottom row; to remove one, select the row (left edge) and press "
                 "Delete — or the trash icon.")
-            lob["nh"] = stable_editor(
+            _prev_nh = lob["nh"]
+            _nh_ed = stable_editor(
                 lob["nh"], state_key=f"nh_{view}", width="stretch",
                 # num_rows too, not just `disabled`: a dynamic editor keeps its
                 # add-row affordance when disabled, so a viewer could still type
@@ -3704,6 +3715,11 @@ else:
                         min_value=0.0, format="%.0f",
                         help="How many people start the class. A row with no size is "
                              "ignored until you fill it in."),
+                    engine.CLASS_REVISED_COL: st.column_config.NumberColumn(
+                        min_value=0.0, format="%.0f",
+                        help="Fill this when the class size changes. It replaces Class "
+                             "Size in every figure; blank = use Class Size. 0 = the "
+                             "class is cancelled."),
                     "Training Wks": st.column_config.NumberColumn(
                         min_value=0.0, format="%.0f", help="Weeks in training."),
                     "Coaching Wks": st.column_config.NumberColumn(
@@ -3714,11 +3730,32 @@ else:
                     "Coaching Attr %": st.column_config.NumberColumn(
                         min_value=0.0, max_value=100.0, format="%.1f",
                         help="Share of the survivors lost during coaching."),
+                    engine.CLASS_END_COL: st.column_config.TextColumn(
+                        max_chars=10,
+                        help="The date the class really ended, typed as 2026-03-27 or "
+                             "3/27/2026. Its graduates reach production the week after. "
+                             "Blank = start week + training + coaching weeks."),
                     "Actual Grads": st.column_config.NumberColumn(
                         min_value=0.0, format="%.1f",
                         help="People who actually reached production from this class. "
                              "Blank = use the Training/Coaching attrition %."),
                 })
+            # A typed end date is stored as an ISO date; anything that is not a
+            # date is put back and said on the next run (a message set just
+            # before a rerun is never seen).
+            _nh_moved, _nh_bad = engine.class_date_step(_prev_nh, _nh_ed)
+            # a pasted negative gets past the column's own minimum: put it back
+            _nh_neg = reject_step(_prev_nh, _nh_ed, "nh")
+            if _nh_neg:
+                _nh_moved = True
+                _nh_bad = _nh_bad + [f"{c} {v:g} in row {r + 1} ({w})" for r, c, v, w in _nh_neg]
+            lob["nh"] = _nh_ed
+            if _nh_bad:
+                st.session_state[f"_grid_said_{view}"] = (
+                    "**Not kept** — " + "; ".join(_nh_bad[:4])
+                    + ("; …" if len(_nh_bad) > 4 else "") + ".")
+            if _nh_moved:
+                st.rerun()
             # Say which rows the engine is IGNORING. Both skips are correct —
             # a row with no size or no pipeline length is not yet a class — but
             # they were SILENT, and a silently ignored class reads exactly like
@@ -3733,6 +3770,13 @@ else:
                       "graduation week, so counting them in the lab as well "
                       "doubles them. Clear the lab column from the week the "
                       "class graduates.")
+            _dp = engine.class_date_problems(lob["nh"], lob["demand"]["Week"].tolist())
+            if _dp:
+                st.warning(
+                    f"**{len(_dp)} Actual End Date(s) are not being used** — "
+                    + "; ".join(_dp[:4]) + ("; …" if len(_dp) > 4 else "")
+                    + ". Those classes still graduate after their training and "
+                      "coaching weeks.")
             _ig = _incomplete_classes(lob["nh"])
             if _ig:
                 st.warning(
@@ -3752,6 +3796,23 @@ else:
                     f"({_act - _plan:+.1f} pts). Adjust Training/Coaching Attr % on future "
                     "classes if this keeps diverging — the app can't tell which stage lost "
                     "them, only the total.")
+            # The headcount budget beside the classes, for ALL lines added up:
+            # the Budget page's own comparison, so the two cannot disagree.
+            _cb = engine.class_budget_view()
+            st.markdown(f"**{_cb['title']}**")
+            st.markdown(_cb["text"])
+
+            def _cb_tone(v):
+                return "" if (pd.isna(v) or v < 0.05) \
+                    else f"color: {brand.TIGHT}; font-weight: 600"
+            _cb_row = pd.IndexSlice[[_cb["signed_row"]], :]
+            st.dataframe(
+                _cb["table"].style.format("{:,.1f}", na_rep="—")
+                .format("{:+,.1f}", na_rep="—", subset=_cb_row).map(_cb_tone, subset=_cb_row),
+                width="stretch", key=f"nh_budget_{view}",
+                height=35 * (len(_cb["table"]) + 1) + 3)
+            st.caption(_cb["definition"] + (" " + _cb["note"] if _cb["note"] else "")
+                       + " Amber = over budget.")
 
     plan = compute_plan(lob)
     with tab_plan:

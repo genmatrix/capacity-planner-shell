@@ -177,6 +177,22 @@ class DeltaModel(FrameModel):
         return super().headerData(section, orientation, role)
 
 
+class ClassBudgetModel(FrameModel):
+    """The New-hire classes tab's budget strip: three rows (budget, plan,
+    difference), months across. The difference row is signed, and amber
+    where the plan is over budget."""
+    signed_row = ""
+
+    def data(self, index, role=Qt.DisplayRole):
+        v = self.df.iat[index.row(), index.column()]
+        if str(self.df.index[index.row()]) == self.signed_row and v is not None and pd.notna(v):
+            if role == Qt.DisplayRole:
+                return f"{float(v):+,.1f}"
+            if role == Qt.ForegroundRole and float(v) >= 0.05:
+                return QBrush(QColor(palette.TIGHT))
+        return super().data(index, role)
+
+
 class BudgetView(QWidget):
     def __init__(self, session, say=lambda t: None, export=lambda pair, path: None,
                  parent=None):

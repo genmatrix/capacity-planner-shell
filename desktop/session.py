@@ -757,4 +757,15 @@ class Session:
             out.append(f"{len(ig)} class row(s) are not in the plan yet — "
                        + "; ".join(ig[:4]) + ("; …" if len(ig) > 4 else "")
                        + ". Fill the missing cells and they start counting.")
+        dp = engine.class_date_problems(d["nh"], d["demand"]["Week"].tolist())
+        if dp:
+            out.append(f"{len(dp)} Actual End Date(s) are not being used — "
+                       + "; ".join(dp[:4]) + ("; …" if len(dp) > 4 else "")
+                       + ". Those classes still graduate after their training and "
+                         "coaching weeks.")
         return [w.replace("**", "") for w in out]      # the engine's text is Markdown
+
+    def class_budget_view(self) -> dict:
+        """The headcount budget against the working plan, all lines added up
+        (the New-hire classes tab's strip)."""
+        return engine.class_budget_view(self.year, plans=self.plans)

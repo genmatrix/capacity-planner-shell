@@ -172,7 +172,160 @@ def _serialize_lobs() -> dict:
 
 
 # The only genuinely textual grid columns; everything else is a number.
-TEXT_GRID_COLS = ("Week", "Class Start Week")
+# New-hire class columns added 2026-12-14 (user): a revised size that replaces
+# the original when filled, and the date the class really ended.
+CLASS_REVISED_COL = "Revised Class Size"
+CLASS_END_COL = "Actual End Date"
+DATE_GRID_COLS = (CLASS_END_COL,)
+TEXT_GRID_COLS = ("Week", "Class Start Week", CLASS_END_COL)
+NH_COLUMNS = ["Class Start Week", "Class Size", CLASS_REVISED_COL, "Training Wks",
+              "Coaching Wks", "Training Attr %", "Coaching Attr %", CLASS_END_COL,
+              "Actual Grads"]
+_CLASS_DATE_FORMATS = ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y", "%Y/%m/%d", "%m-%d-%Y")
+CLASS_DATE_HINT = "a date such as 2026-03-27 or 3/27/2026"
+
+
+def class_frame(nh: pd.DataFrame) -> pd.DataFrame:
+    """A class table with every column the engine knows, in grid order. A plan
+    saved before a column existed gets it blank; unknown columns stay, last."""
+    if nh is None:
+        return nh
+    out = nh
+    if CLASS_REVISED_COL not in out.columns or CLASS_END_COL not in out.columns \
+            or "Actual Grads" not in out.columns:
+        out = out.copy()
+        for c in (CLASS_REVISED_COL, "Actual Grads"):
+            if c not in out.columns:
+                out[c] = np.nan
+        if CLASS_END_COL not in out.columns:
+            out[CLASS_END_COL] = pd.Series([None] * len(out), index=out.index, dtype="object")
+    # A text column with nothing in it reads back from JSON as NUMBERS. The
+    # browser grid then throws away whatever is picked or typed in it — the
+    # first class on a line that had none lost its start week (found
+    # 2026-12-14, typing in the grid; it predates the new columns).
+    for c in ("Class Start Week", CLASS_END_COL):
+        if c in out.columns and pd.api.types.is_numeric_dtype(out[c].dtype):
+            if out is nh:
+                out = out.copy()
+            out[c] = pd.Series(
+                [None if (v is None or (isinstance(v, float) and np.isnan(v))) else v
+                 for v in out[c].tolist()], index=out.index, dtype="object")
+    order = [c for c in NH_COLUMNS if c in out.columns] \
+        + [c for c in out.columns if c not in NH_COLUMNS]
+    return out if list(out.columns) == order else out[order]
+
+
+def parse_class_date(value) -> tuple[bool, str | None]:
+    """(ok, ISO date or None) for a typed class date. Blank is a valid blank;
+    only the listed formats are read — a date is never guessed."""
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return True, None
+    if isinstance(value, (datetime, date)):
+        return True, (value.date() if isinstance(value, datetime) else value).isoformat()
+    t = str(value).strip()
+    if t.lower() in ("", "—", "-", "nan", "none", "null", "nat"):
+        return True, None
+    for f in _CLASS_DATE_FORMATS:
+        try:
+            return True, datetime.strptime(t[:10] if f == "%Y-%m-%d" else t, f).date().isoformat()
+        except ValueError:
+            continue
+    return False, None
+
+
+def class_size(r) -> float:
+    """The size a class counts with: its Revised Class Size when one is typed
+    (0 included — a cancelled class), otherwise its Class Size. NaN when neither."""
+    rev = pd.to_numeric(r.get(CLASS_REVISED_COL), errors="coerce")
+    if pd.notna(rev) and np.isfinite(rev):
+        return float(rev)
+    x = pd.to_numeric(r.get("Class Size"), errors="coerce")
+    return float(x) if pd.notna(x) and np.isfinite(x) else float("nan")
+
+
+def class_end_week(r, weeks: list[str], idx: dict) -> int | None:
+    """Index of the week a class with a usable Actual End Date reaches
+    production: the first plan week that starts AFTER that date (len(weeks)
+    when it ends after the plan year). None when no date is typed, it cannot
+    be read, or it falls before the class starts — the stage weeks then apply."""
+    ok, iso = parse_class_date(r.get(CLASS_END_COL))
+    start = r.get("Class Start Week")
+    if not ok or iso is None or start not in idx or iso < str(start):
+        return None
+    n = int(sum(1 for w in weeks if str(w) <= iso))
+    if n == len(weeks) and weeks:           # ends after the plan year: keep counting weeks
+        try:
+            n += max(0, (date.fromisoformat(iso) - date.fromisoformat(str(weeks[-1])[:10])).days // 7)
+        except ValueError:
+            pass
+    return n
+
+
+def class_stage_weeks(r, weeks: list[str], idx: dict) -> tuple[int, int, int] | None:
+    """(start, first nesting week, first production week) as week indexes, or
+    None for a row the engine does not count (no start week on the calendar,
+    or both stage lengths blank). An Actual End Date moves the production week
+    and stretches or cuts the stages to meet it."""
+    start = r.get("Class Start Week")
+    if start not in idx:
+        return None
+    tr = pd.to_numeric(r.get("Training Wks"), errors="coerce")
+    co = pd.to_numeric(r.get("Coaching Wks"), errors="coerce")
+    if pd.isna(tr) and pd.isna(co):
+        return None
+    s0 = idx[start]
+    tr_i = int(0 if pd.isna(tr) else tr)
+    grad = s0 + tr_i + int(0 if pd.isna(co) else co)
+    end = class_end_week(r, weeks, idx)
+    if end is not None:
+        grad = end
+    return s0, min(s0 + tr_i, grad), grad
+
+
+def class_date_problems(nh: pd.DataFrame, weeks: list[str]) -> list[str]:
+    """Actual End Dates the engine is NOT using, each with why."""
+    out = []
+    if nh is None or nh.empty or CLASS_END_COL not in nh.columns:
+        return out
+    idx = {w: i for i, w in enumerate(weeks)}
+    for _, r in nh.iterrows():
+        v = r.get(CLASS_END_COL)
+        ok, iso = parse_class_date(v)
+        start = r.get("Class Start Week")
+        if ok and iso is None:
+            continue
+        label = week_words(start) if start in idx else "no start week"
+        if not ok:
+            out.append(f"**{label}** class: \"{v}\" is not {CLASS_DATE_HINT}")
+        elif start in idx and iso < str(start):
+            out.append(f"**{label}** class: {iso} is before the class starts")
+    return out
+
+
+def class_date_step(prev: pd.DataFrame, edited: pd.DataFrame) -> tuple[bool, list[str]]:
+    """The Streamlit class grid's half of the date entry rule (the desktop's
+    is `parse_grid_value`): rewrite each typed Actual End Date as an ISO date,
+    in place, and put back anything that is not a date. (changed, refusals)."""
+    if CLASS_END_COL not in edited.columns:
+        return False, []
+    changed, bad = False, []
+    vals = edited[CLASS_END_COL].astype("object").tolist()
+    old = prev[CLASS_END_COL].astype("object").tolist() \
+        if prev is not None and CLASS_END_COL in prev.columns and len(prev) == len(edited) else None
+    for i, v in enumerate(vals):
+        ok, iso = parse_class_date(v)
+        if not ok:
+            bad.append(f"\"{v}\" (row {i + 1}) is not {CLASS_DATE_HINT}")
+            iso = None
+            if old is not None:
+                _ok, iso = parse_class_date(old[i])
+        same = (v is None and iso is None) or (isinstance(v, str) and v == iso)
+        if not same and not (iso is None and isinstance(v, float) and np.isnan(v)):
+            changed = True
+        vals[i] = iso
+    if changed or bad:
+        edited[CLASS_END_COL] = pd.Series(vals, index=edited.index, dtype="object")
+    return bool(changed or bad), bad
 
 
 def _float_cols(df: pd.DataFrame, keep_text) -> pd.DataFrame:
@@ -214,8 +367,11 @@ def _float_cols(df: pd.DataFrame, keep_text) -> pd.DataFrame:
 #    change old plans are inert to and old code cannot be handed.
 # Both are stamped on every published version and what-if (collab.BUILD_STAMP)
 # so "two people see different FTE" has an answer: `build_status()`.
-MODEL_REV = 2
+MODEL_REV = 3
 MODEL_REV_NOTES = {
+    3: "a new-hire class can carry a Revised Class Size that replaces its "
+       "original size, and an Actual End Date that sets the week it reaches "
+       "production",
     2: "a line can plan on a generated seasonality curve instead of the typed "
        "column, and the Erlang service-level target stops at 99.9%",
 }
@@ -679,8 +835,7 @@ def _parse_lobs(p: dict) -> dict:
             # its size (inline, GRID_ABS_COLS is defined further down)
             ros[_col] = pd.to_numeric(ros[_col], errors="coerce").abs()
         _nh = pd.read_json(StringIO(d["nh"]), orient="split")
-        if "Actual Grads" not in _nh.columns:         # pre-actualized-grads plans
-            _nh["Actual Grads"] = np.nan
+        _nh = class_frame(_nh)       # columns added since the plan was saved
         # JSON round-trips rebuild indexes as Int64/object, NOT RangeIndex. On
         # a num_rows="dynamic" editor that is fatal: Streamlit shows the index
         # as a required editable column and NEVER COMMITS a typed row until it
@@ -699,7 +854,7 @@ def _parse_lobs(p: dict) -> dict:
         lobs[lob] = {
             "demand": _float_cols(dem.reset_index(drop=True), TEXT_GRID_COLS),
             "roster": _float_cols(ros.reset_index(drop=True), TEXT_GRID_COLS),
-            "nh": _float_cols(_nh.reset_index(drop=True), TEXT_GRID_COLS),
+            "nh": class_frame(_float_cols(_nh.reset_index(drop=True), TEXT_GRID_COLS)),
             "assumptions": d["assumptions"],
         }
     return lobs
@@ -837,12 +992,12 @@ def _diff_nh(lob: str, o: pd.DataFrame, n: pd.DataFrame) -> list[dict]:
         orows, nrows = og.get(wk, []), ng.get(wk, [])
         for i in range(max(len(orows), len(nrows))):
             if i >= len(orows):
-                size = _fmt_cell(nrows[i].get("Class Size"))
+                size = _fmt_cell(class_size(nrows[i]))
                 out.append({"LOB": lob, "Area": area, "Field": "Class",
                             "Week": wk, "Was": "", "Now": f"added — {size} seats"})
                 continue
             if i >= len(nrows):
-                size = _fmt_cell(orows[i].get("Class Size"))
+                size = _fmt_cell(class_size(orows[i]))
                 out.append({"LOB": lob, "Area": area, "Field": "Class",
                             "Week": wk, "Was": f"removed — {size} seats", "Now": ""})
                 continue
@@ -1425,10 +1580,12 @@ def make_lob(n_weeks: int, seed: int, members0: float, cpm: float,
         {
             "Class Start Week": [weeks[2]],
             "Class Size": [max(6, round(hc * 0.12))],
+            CLASS_REVISED_COL: [np.nan],
             "Training Wks": [4],
             "Coaching Wks": [2],
             "Training Attr %": [8.0],
             "Coaching Attr %": [4.0],
+            CLASS_END_COL: pd.Series([None], dtype="object"),
             "Actual Grads": [np.nan],   # blank = use stage attrition
         }
     )
@@ -1479,9 +1636,12 @@ def make_blank_lob(n_weeks: int, aht: float = 400.0) -> dict:
          "Supervisors": [0.0] * n_weeks, "Leads/Project": [0.0] * n_weeks})
     nh = pd.DataFrame({
         "Class Start Week": pd.Series(dtype="object"),
-        "Class Size": pd.Series(dtype="float"), "Training Wks": pd.Series(dtype="float"),
+        "Class Size": pd.Series(dtype="float"),
+        CLASS_REVISED_COL: pd.Series(dtype="float"),   # filled = replaces Class Size
+        "Training Wks": pd.Series(dtype="float"),
         "Coaching Wks": pd.Series(dtype="float"), "Training Attr %": pd.Series(dtype="float"),
         "Coaching Attr %": pd.Series(dtype="float"),
+        CLASS_END_COL: pd.Series(dtype="object"),   # filled = when it really ended
         "Actual Grads": pd.Series(dtype="float"),   # blank = use stage attrition
     })
     assumptions = {
@@ -1520,14 +1680,10 @@ def _lab_overlap_weeks(roster: pd.DataFrame, nh: pd.DataFrame,
     idx = {w: i for i, w in enumerate(weeks)}
     grads = []
     for _, r in nh.dropna(subset=["Class Start Week"]).iterrows():
-        if r["Class Start Week"] not in idx:
-            continue
-        tr = pd.to_numeric(r.get("Training Wks"), errors="coerce")
-        co = pd.to_numeric(r.get("Coaching Wks"), errors="coerce")
-        if pd.isna(tr) and pd.isna(co):
+        stg = class_stage_weeks(r, weeks, idx)
+        if stg is None:
             continue                       # incomplete row — flagged elsewhere
-        g = idx[r["Class Start Week"]] + int(0 if pd.isna(tr) else tr) \
-            + int(0 if pd.isna(co) else co)
+        g = stg[2]
         if 0 <= g < len(weeks):
             grads.append(g)
     if not grads:
@@ -1550,10 +1706,12 @@ def _incomplete_classes(nh: pd.DataFrame) -> list[str]:
         wk = r.get("Class Start Week")
         if wk is None or (isinstance(wk, float) and pd.isna(wk)) or str(wk).strip() == "":
             continue                      # a wholly blank row is just the add-row
-        size = pd.to_numeric(r.get("Class Size"), errors="coerce")
+        size = class_size(r)
         tr = pd.to_numeric(r.get("Training Wks"), errors="coerce")
         co = pd.to_numeric(r.get("Coaching Wks"), errors="coerce")
         why = []
+        if pd.notna(pd.to_numeric(r.get(CLASS_REVISED_COL), errors="coerce")) and size == 0:
+            continue                      # revised to 0: a cancelled class, on purpose
         if pd.isna(size) or float(size) <= 0:
             why.append("no class size")
         if pd.isna(tr) and pd.isna(co):
@@ -1582,7 +1740,7 @@ def nh_production_adds(weeks: list[str], nh: pd.DataFrame) -> np.ndarray:
     for _, r in nh.dropna(subset=["Class Start Week"]).iterrows():
         if r["Class Start Week"] not in idx:
             continue
-        size = _num(r.get("Class Size"))
+        size = _num(class_size(r))        # Revised Class Size replaces the original
         if size <= 0:
             continue                      # row not filled in yet — nothing to add
         # A class with NO pipeline length entered is INCOMPLETE, not instant
@@ -1605,9 +1763,9 @@ def nh_production_adds(weeks: list[str], nh: pd.DataFrame) -> np.ndarray:
             survived = (size
                         * (1 - _num(r.get("Training Attr %")) / 100)
                         * (1 - _num(r.get("Coaching Attr %")) / 100))
-        grad_wk = (idx[r["Class Start Week"]]
-                   + int(_num(_tr_raw))
-                   + int(_num(_co_raw)))
+        # An Actual End Date, when typed, says when the class really reached
+        # production; otherwise it is start + training + coaching weeks.
+        grad_wk = class_stage_weeks(r, weeks, idx)[2]
         if 0 <= grad_wk < len(weeks):
             adds[grad_wk] += survived
     return adds
@@ -2201,7 +2359,8 @@ def measured_nh_washout(nh: pd.DataFrame) -> tuple[float, float, int, float] | N
     d = d[act.notna()]
     if d.empty:
         return None
-    size = pd.to_numeric(d["Class Size"], errors="coerce").fillna(0)
+    size = pd.Series([class_size(r) for _, r in d.iterrows()], index=d.index,
+                     dtype=float).fillna(0)
     grads = pd.to_numeric(d["Actual Grads"], errors="coerce").fillna(0)
     tot = float(size.sum())
     if tot <= 0:
@@ -2867,18 +3026,27 @@ def straddling_class_rows(nh: pd.DataFrame, weeks: list[str], new_week0: str) ->
     for _, r in nh.dropna(subset=["Class Start Week"]).iterrows():
         if r["Class Start Week"] not in idx:
             continue
-        if _n(r.get("Class Size")) <= 0:
+        if _n(class_size(r)) <= 0:
             continue                  # half-typed row: nothing to carry
         tr, co = int(_n(r.get("Training Wks"))), int(_n(r.get("Coaching Wks")))
         done = len(idx) - idx[r["Class Start Week"]]  # weeks elapsed by Dec 31
         rem = tr + co - done
+        rem_tr = max(0, tr - done)
+        if pd.isna(pd.to_numeric(r.get("Training Wks"), errors="coerce")) and \
+                pd.isna(pd.to_numeric(r.get("Coaching Wks"), errors="coerce")):
+            continue                      # no stage weeks: not a class this year either
+        end = class_end_week(r, weeks, idx)
+        if end is not None:               # an Actual End Date sets what is left
+            rem = end - len(idx)
+            rem_tr = min(rem_tr, max(rem, 0))
         if rem <= 0:
             continue                      # graduated inside the old year
-        rem_tr = max(0, tr - done)
         rows.append({
             "src_start": str(r["Class Start Week"]),
             "Class Start Week": new_week0,
-            "Class Size": _n(r.get("Class Size")),
+            # the size the class counts with; the remaining weeks already
+            # carry its Actual End Date, so neither new column is carried
+            "Class Size": _n(class_size(r)),
             "Training Wks": float(rem_tr),
             "Coaching Wks": float(rem - rem_tr),
             "Training Attr %": (_n(r.get("Training Attr %")) if rem_tr > 0 else 0.0),
@@ -2896,7 +3064,13 @@ def _stored_rows(rows: list[dict]) -> list[dict]:
 def _row_matches(row, stored: dict) -> bool:
     """A grid row equals a stored carried row on every grid field (blank- and
     float-tolerant). `src_start` is identity, not a grid field."""
-    return all(_cells_equal(row.get(k), v) for k, v in stored.items() if k != "src_start")
+    if not all(_cells_equal(row.get(k), v) for k, v in stored.items() if k != "src_start"):
+        return False
+    # A carried row is stored without the two columns added 2026-12-14; a
+    # value typed in either one makes the row the planner's, not an untouched
+    # carry that sync may replace.
+    return all(_is_blank(row.get(c)) for c in (CLASS_REVISED_COL, CLASS_END_COL)
+               if c not in stored)
 
 
 def roll_over_plan(cpm_seed: dict | None = None) -> None:
@@ -3597,7 +3771,8 @@ def _scenario_seats(classes: pd.DataFrame, weeks: list[str]) -> float:
     """Seats in the classes the engine counts (same skip rules it uses)."""
     if not len(classes):
         return 0.0
-    size = pd.to_numeric(classes["Class Size"], errors="coerce")
+    size = pd.Series([class_size(r) for _, r in classes.iterrows()], index=classes.index,
+                     dtype=float)
     tr = pd.to_numeric(classes["Training Wks"], errors="coerce")
     co = pd.to_numeric(classes["Coaching Wks"], errors="coerce")
     ok = classes["Class Start Week"].isin(weeks) & (size > 0) & ~(tr.isna() & co.isna())
@@ -3670,10 +3845,11 @@ def scenario_timeline(lob: str, classes: pd.DataFrame | None = None,
         w = r.get("Class Start Week")
         tr_raw = pd.to_numeric(r.get("Training Wks"), errors="coerce")
         co_raw = pd.to_numeric(r.get("Coaching Wks"), errors="coerce")
-        size = num(r.get("Class Size"))
+        size = num(class_size(r))
         if w not in idx or size <= 0 or (pd.isna(tr_raw) and pd.isna(co_raw)):
             continue                                  # not a class the engine counts
-        s0, tr, co = idx[w], int(num(tr_raw)), int(num(co_raw))
+        s0, _nest, _grad = class_stage_weeks(r, weeks, idx)
+        tr, co = _nest - s0, _grad - _nest            # stage lengths as they count
         into_nest = size * (1 - num(r.get("Training Attr %")) / 100)
         actual = pd.to_numeric(r.get("Actual Grads"), errors="coerce")
         grads = float(actual) if pd.notna(actual) else into_nest * (1 - num(r.get("Coaching Attr %")) / 100)
@@ -4316,8 +4492,7 @@ def scenario_apply_review(lob: str, classes: pd.DataFrame, base: pd.DataFrame | 
             if _class_same(P[k], S[k]):
                 continue
             what = "; ".join(
-                f"{c} {'—' if pd.isna(P[k][c]) else format(P[k][c], 'g')} → "
-                f"{'—' if pd.isna(S[k][c]) else format(S[k][c], 'g')}"
+                f"{c} {_fmt_cell(P[k][c]) or '—'} → {_fmt_cell(S[k][c]) or '—'}"
                 for c in cols if c != "Class Start Week"
                 and not _class_same(P[k][[c]], S[k][[c]]))
             rows.append(["Modified", label(k), what, flags(P[k]),
@@ -5425,15 +5600,13 @@ def nh_pipeline_hc(weeks: list[str], nh: pd.DataFrame) -> np.ndarray:
     for _, r in nh.dropna(subset=["Class Start Week"]).iterrows():
         if r["Class Start Week"] not in idx:
             continue
-        size = num(r.get("Class Size"))
-        tr_raw = pd.to_numeric(r.get("Training Wks"), errors="coerce")
-        co_raw = pd.to_numeric(r.get("Coaching Wks"), errors="coerce")
-        if size <= 0 or (pd.isna(tr_raw) and pd.isna(co_raw)):
+        size = num(class_size(r))
+        stg = class_stage_weeks(r, weeks, idx)
+        if size <= 0 or stg is None:
             continue
-        start = idx[r["Class Start Week"]]
-        tr, co = int(num(tr_raw)), int(num(co_raw))
-        out[start:start + tr] += size
-        out[start + tr:start + tr + co] += size * (1 - num(r.get("Training Attr %")) / 100)
+        start, nest, grad = stg
+        out[start:nest] += size
+        out[nest:max(nest, grad)] += size * (1 - num(r.get("Training Attr %")) / 100)
     return out
 
 
@@ -5473,7 +5646,8 @@ def hc_budget_leads(year: int | None = None, lobs: dict | None = None) -> list[s
     return [n for n in names if n in inc]
 
 
-def hc_plan_monthly(leads=None, lobs: dict | None = None) -> pd.DataFrame:
+def hc_plan_monthly(leads=None, lobs: dict | None = None,
+                    plans: dict | None = None) -> pd.DataFrame:
     """The plan's monthly average headcount, months down × lines across. A
     week belongs to the month its Wednesday is in (`period_key`); a month with
     no plan week is blank."""
@@ -5482,7 +5656,7 @@ def hc_plan_monthly(leads=None, lobs: dict | None = None) -> pd.DataFrame:
     out = pd.DataFrame(index=pd.Index(HC_BUDGET_MONTHS, name="Month"),
                        columns=list(src.keys()), dtype=float)
     for name, d in src.items():
-        plan = compute_plan(d)
+        plan = plans[name] if plans is not None and name in plans else compute_plan(d)
         month = [week_owner_date(w).month for w in plan["Week"]]
         ser = pd.Series(hc_budget_weekly(d, plan, name in leads)).groupby(month).mean()
         for m, v in ser.items():
@@ -5491,7 +5665,8 @@ def hc_plan_monthly(leads=None, lobs: dict | None = None) -> pd.DataFrame:
 
 
 def hc_budget_compare(budget: pd.DataFrame | None = None, leads=None,
-                      year: int | None = None, lobs: dict | None = None) -> dict:
+                      year: int | None = None, lobs: dict | None = None,
+                      plans: dict | None = None) -> dict:
     """Budget vs. the working plan, month by month. `budget`/`leads` default
     to what is saved; a front end passes its unsaved grid to preview it.
 
@@ -5508,7 +5683,7 @@ def hc_budget_compare(budget: pd.DataFrame | None = None, leads=None,
     if leads is None:
         leads = hc_budget_leads(year, src)
     budget = budget.reindex(index=HC_BUDGET_MONTHS, columns=names).astype(float)
-    plan = hc_plan_monthly(leads, src)
+    plan = hc_plan_monthly(leads, src, plans)
     delta = plan - budget
     b, p, dl = budget.copy(), plan.copy(), delta.copy()
     b[HC_BUDGET_TOTAL] = budget.sum(axis=1, min_count=1)
@@ -5550,6 +5725,49 @@ HC_BUDGET_DEFINITION = (
     "weeks. Lines ticked below also add **Leads/Project**. A week belongs to "
     "the month its Wednesday is in. Difference = plan − budget: positive "
     "means the plan carries more people than budgeted.")
+
+
+CLASS_BUDGET_TITLE = "Headcount against the budget — all lines of business"
+CLASS_BUDGET_ROWS = ("Budget HC", "Plan HC", "Plan minus budget")
+CLASS_BUDGET_NO_BUDGET = ("No headcount budget is saved for {year} yet — type one on the Budget "
+                          "page. Plan HC is shown on its own.")
+
+
+def class_budget_view(year: int | None = None, lobs: dict | None = None,
+                      plans: dict | None = None) -> dict:
+    """The New-hire classes section's budget strip: the saved headcount budget
+    against the working plan for ALL lines added up, months across. It is the
+    Budget page's own comparison (`hc_budget_compare`, Total column), so the
+    two can never disagree, and it moves as classes are added, removed or
+    resized. Returns {"title", "table" (three rows × 12 months + Year avg),
+    "signed_row", "over" (months over budget), "has_budget", "text", "note"}."""
+    yr = plan_year() if year is None else int(year)
+    cmp = hc_budget_compare(year=yr, lobs=lobs, plans=plans)
+    T = HC_BUDGET_TOTAL
+    table = pd.DataFrame({CLASS_BUDGET_ROWS[0]: cmp["budget"][T],
+                          CLASS_BUDGET_ROWS[1]: cmp["plan"][T],
+                          CLASS_BUDGET_ROWS[2]: cmp["delta"][T]}).T.astype(float).round(1)
+    table.columns.name = None
+    has = bool(cmp["budget"][T].drop(index="Year avg").notna().any())
+    d = cmp["delta"][T].drop(index="Year avg")
+    over = [m for m in HC_BUDGET_MONTHS if pd.notna(d.get(m)) and float(d[m]) > 0.05]
+    if not has:
+        text = CLASS_BUDGET_NO_BUDGET.format(year=yr)
+    elif over:
+        worst = max(over, key=lambda m: float(d[m]))
+        text = (f"**Over budget** in {', '.join(over)} — by up to "
+                f"**{float(d[worst]):+,.1f}** in {worst}.")
+    else:
+        room = d.dropna()
+        text = ("**Within budget** every month that has one"
+                + (f" — the tightest is {room.idxmax()} at {float(room.max()):+,.1f}."
+                   if len(room) else "."))
+    return {"title": CLASS_BUDGET_TITLE, "table": table, "signed_row": CLASS_BUDGET_ROWS[2],
+            "over": over, "has_budget": has, "text": text, "note": cmp["note"],
+            "definition": ("Plan HC = agents in production + new hires from the week their "
+                           "class starts, plus leads on the lines whose budget includes them — "
+                           "every line added up, averaged over each month's weeks. It moves as "
+                           "you add, remove or resize a class on any line.")}
 
 
 HC_BUDGET_VIEWS = ["Plan minus budget", "Budget and plan side by side",
@@ -8271,7 +8489,8 @@ GRID_LIMITS = {
                "AHT (sec)": (0.0, None), "Fcst Override": (0.0, None)},
     "roster": {"LOA": (0.0, None), "Mentors": (0.0, None), "NH Lab HC": (0.0, None),
                "Supervisors": (0.0, None), "Leads/Project": (0.0, None)},
-    "nh": {"Class Size": (0.0, None), "Training Wks": (0.0, None),
+    "nh": {"Class Size": (0.0, None), CLASS_REVISED_COL: (0.0, None),
+           "Training Wks": (0.0, None),
            "Coaching Wks": (0.0, None), "Training Attr %": (0.0, 100.0),
            "Coaching Attr %": (0.0, 100.0), "Actual Grads": (0.0, None)},
 }
@@ -8645,6 +8864,9 @@ def parse_grid_value(kind: str, col: str, value, weeks=None):
         return False, None, "read-only column"
     blank = value is None or (isinstance(value, float) and np.isnan(value)) or (
         isinstance(value, str) and value.strip().lower() in _BLANK_CELLS)
+    if col in DATE_GRID_COLS:
+        ok, iso = parse_class_date(None if blank else value)
+        return (True, iso, "") if ok else (False, None, f"not {CLASS_DATE_HINT}")
     if col in TEXT_GRID_COLS:
         if blank:
             return True, None, ""

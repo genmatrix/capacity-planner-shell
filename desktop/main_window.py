@@ -28,6 +28,7 @@ import palette
 from . import startup, theme, wheelguard
 from .assumptions import AssumptionsPanel
 from .budgetpage import BudgetPage, FmtModel, scroll_layout
+from .budgetview import ClassBudgetModel
 from .advisorpage import AdvisorPage
 from .scenariopage import ScenarioPage
 from .changelogpage import ChangeLogPage
@@ -484,13 +485,39 @@ class MainWindow(QMainWindow):
         self.del_class_btn = QPushButton("Delete selected class(es)")
         nh_bar.addWidget(self.del_class_btn)
         nl.addLayout(nh_bar)
-        nl.addWidget(QLabel("Type into the ＋ row to add a class. A class needs a start "
-                            "week, a size and its training/coaching weeks before it counts.",
-                            objectName="caption"))
+        nh_cap = QLabel("Type into the ＋ row to add a class. A class needs a start "
+                        "week, a size and its training/coaching weeks before it counts. "
+                        "Revised Class Size, when filled, replaces Class Size. Actual End "
+                        "Date (2026-03-27 or 3/27/2026) is for a class that shifted or ran "
+                        "behind: its graduates reach production the week after that date.",
+                        objectName="caption")
+        nh_cap.setWordWrap(True)
+        nl.addWidget(nh_cap)
         nl.addWidget(self.views["nh"], 1)
         self.nh_warn = QLabel("", objectName="warn")
         self.nh_warn.setWordWrap(True)
         nl.addWidget(self.nh_warn)
+        # The headcount budget beside the classes, all lines added up: the
+        # Budget page's own comparison, redrawn with every change to the plan.
+        nl.addWidget(QLabel(engine.CLASS_BUDGET_TITLE, objectName="section"))
+        self.cb_text = QLabel("", objectName="caption")
+        self.cb_text.setWordWrap(True)
+        self.cb_text.setTextFormat(Qt.RichText)
+        nl.addWidget(self.cb_text)
+        self.cb_model = ClassBudgetModel(row_names=True)
+        self.cb_view = QTableView()
+        self.cb_view.setModel(self.cb_model)
+        self.cb_view.setEditTriggers(QTableView.NoEditTriggers)
+        self.cb_view.setSelectionMode(QTableView.NoSelection)
+        self.cb_view.setFocusPolicy(Qt.NoFocus)
+        self.cb_view.verticalHeader().setDefaultSectionSize(24)
+        self.cb_view.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.cb_view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.cb_view.setFixedHeight(24 * 3 + 30)
+        nl.addWidget(self.cb_view)
+        self.cb_note = QLabel("", objectName="caption")
+        self.cb_note.setWordWrap(True)
+        nl.addWidget(self.cb_note)
 
         self.tabs = QTabWidget()
         self.tabs.addTab(plan_tab, "Plan")
@@ -528,10 +555,12 @@ class MainWindow(QMainWindow):
                                           on_change=self._scenario_changed,
                                           on_line=self._scenario_line, export=self._export,
                                           ask=lambda text: self.ask(text))
-        self.pages.insertTab(2, self.scenario_page, engine.HIRING_SCENARIOS_PAGE)
-        # The Hiring Advisor is HIDDEN (the browser app's HIDDEN_PAGES): its
-        # page is built and its checks run, but it is a tab only when asked.
+        # Hiring Scenarios and the Hiring Advisor are HIDDEN (the browser app's
+        # HIDDEN_PAGES): the pages are built and their checks run, but each is
+        # a tab only when asked. Scenarios was hidden 2026-12-14 — the classes
+        # tab carries the revised size, end date and budget instead.
         if os.environ.get("CP_SHOW_ALL_PAGES"):
+            self.pages.insertTab(2, self.scenario_page, engine.HIRING_SCENARIOS_PAGE)
             self.pages.insertTab(3, self.advisor_page, "Hiring Advisor")
         self.pages.addTab(self.budget_page, "Budget")
         self.realdata_page = RealDataPage(self.session, say=self.say,
@@ -1167,6 +1196,7 @@ class MainWindow(QMainWindow):
         self.notes_label.setVisible(bool(notes["count"]))
         self.notes_btn.setEnabled(self.edit_lob() is not None)
         self.refresh_capacity_view()
+        self.refresh_class_budget()
         h = self.session.headline(lob)
         self.tiles["avg_required"].setText(f"{h['avg_required']:.1f}")
         self.tiles["avg_staffed"].setText(f"{h['avg_staffed']:.1f}")
@@ -1183,6 +1213,15 @@ class MainWindow(QMainWindow):
         self.scenario_page.mark_stale()
         self.realdata_page.mark_stale()
         self.refresh_budget()
+
+    def refresh_class_budget(self) -> None:
+        """The budget strip under the classes: all lines, months across."""
+        cb = self.session.class_budget_view()
+        self.cb_model.signed_row = cb["signed_row"]
+        self.cb_model.set_frame(cb["table"])
+        self.cb_text.setText(rich(cb["text"]))
+        self.cb_note.setText((cb["definition"] + (" " + cb["note"] if cb["note"] else "")
+                              + " Amber = over budget.").replace("**", ""))
 
     def _realdata_changed(self, feeds: bool = False, lines: bool = False) -> None:
         """The Real Data page saved team config or changed the plan."""
