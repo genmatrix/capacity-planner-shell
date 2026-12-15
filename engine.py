@@ -2757,9 +2757,7 @@ def compute_plan(lob_data: dict, closures=None) -> pd.DataFrame:
     # Ratio is CLAMPED at 1.0. The migration seeds pt hours equal to full-time
     # so existing plans are unchanged, and a later cut to `paid_hours_per_week`
     # must not leave part-timers worth MORE than a full-timer.
-    _paid = float(a.get("paid_hours_per_week", 40.0) or 0.0)
-    _pt_hrs = float(a.get("pt_hours_per_week", _paid) or 0.0)
-    _pt_ratio = min(1.0, _pt_hrs / _paid) if _paid > 0 else 1.0
+    _pt_ratio = pt_fte_ratio(a)
     _available = hc - loa_arr - ment_arr
     pt_discount = pt_hc * (1 - _pt_ratio)
 
@@ -4853,7 +4851,8 @@ def hiring_scenario_view(lob: str, classes: pd.DataFrame | None = None,
     # unknown, in every figure here. A zero-demand week stays a real 0.
     gap = aht_gap_mask(d, p0)
     req[gap], n0[gap], n1[gap] = np.nan, np.nan, np.nan
-    hc0, hc1 = hc_budget_weekly(d0, p0, False), hc_budget_weekly(d1, p1, False)
+    _fte = hc_budget_fte(None)      # same basis as the Budget page, or the two disagree
+    hc0, hc1 = hc_budget_weekly(d0, p0, False, _fte), hc_budget_weekly(d1, p1, False, _fte)
     pipe1 = nh_pipeline_hc(weeks, calc)
     changed = not base.equals(scen)
 
@@ -6497,9 +6496,38 @@ def nh_pipeline_hc(weeks: list[str], nh: pd.DataFrame) -> np.ndarray:
     return out
 
 
-def hc_budget_weekly(lob_data: dict, plan: pd.DataFrame, leads: bool = False) -> np.ndarray:
-    """One line's weekly headcount on the budget's own definition."""
+def pt_fte_ratio(a: dict) -> float:
+    """What one part-time agent is worth beside a full-timer: Part-time
+    hours/week ÷ Paid hours/week, never more than 1.0. The ONE ratio —
+    `compute_plan` discounts Staffed FTE with it and the FTE-basis headcount
+    budget counts part-timers with it."""
+    paid = float(a.get("paid_hours_per_week", 40.0) or 0.0)
+    pt = float(a.get("pt_hours_per_week", paid) or 0.0)
+    return min(1.0, pt / paid) if paid > 0 else 1.0
+
+
+HC_BUDGET_FTE_LABEL = "Budget is in FTE — count part-time agents by their hours"
+HC_BUDGET_FTE_HELP = ("Tick this when the approved figures are FTE, not people. A part-time "
+                      "agent then counts as Part-time hours/week ÷ Paid hours/week (set per "
+                      "line in the assumptions) on the plan side. Full-time agents, new hires "
+                      "in training and leads count 1.0 each either way. Saved with the budget.")
+
+
+def hc_budget_fte(year: int | None = None) -> bool:
+    """True when the year's saved budget is compared on an FTE basis. A file
+    saved before the option existed has no `basis` and reads as headcount."""
+    return (hc_budget_saved(year) or {}).get("basis") == "fte"
+
+
+def hc_budget_weekly(lob_data: dict, plan: pd.DataFrame, leads: bool = False,
+                     fte: bool = False) -> np.ndarray:
+    """One line's weekly headcount on the budget's own definition. `fte`
+    counts each part-time agent as `pt_fte_ratio` of a person; everyone else
+    (full-time, trainees, leads) is 1.0 on either basis."""
     hc = pd.to_numeric(plan["Production HC"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    if fte and "Prod HC — PT" in plan.columns:
+        pt = pd.to_numeric(plan["Prod HC — PT"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        hc = hc - pt * (1.0 - pt_fte_ratio(lob_data.get("assumptions") or {}))
     hc = hc + nh_pipeline_hc(plan["Week"].tolist(), lob_data.get("nh"))
     if leads and "Leads/Project" in plan.columns:
         hc = hc + pd.to_numeric(plan["Leads/Project"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
@@ -6534,10 +6562,10 @@ def hc_budget_leads(year: int | None = None, lobs: dict | None = None) -> list[s
 
 
 def hc_plan_monthly(leads=None, lobs: dict | None = None,
-                    plans: dict | None = None) -> pd.DataFrame:
+                    plans: dict | None = None, fte: bool = False) -> pd.DataFrame:
     """The plan's monthly average headcount, months down × lines across. A
     week belongs to the month its Wednesday is in (`period_key`); a month with
-    no plan week is blank."""
+    no plan week is blank. `fte` counts part-timers by their hours."""
     src = _S().lobs if lobs is None else lobs
     leads = set(leads or [])
     out = pd.DataFrame(index=pd.Index(HC_BUDGET_MONTHS, name="Month"),
@@ -6545,7 +6573,7 @@ def hc_plan_monthly(leads=None, lobs: dict | None = None,
     for name, d in src.items():
         plan = plans[name] if plans is not None and name in plans else compute_plan(d)
         month = [week_owner_date(w).month for w in plan["Week"]]
-        ser = pd.Series(hc_budget_weekly(d, plan, name in leads)).groupby(month).mean()
+        ser = pd.Series(hc_budget_weekly(d, plan, name in leads, fte)).groupby(month).mean()
         for m, v in ser.items():
             out.loc[HC_BUDGET_MONTHS[int(m) - 1], name] = float(v)
     return out
@@ -6553,7 +6581,7 @@ def hc_plan_monthly(leads=None, lobs: dict | None = None,
 
 def hc_budget_compare(budget: pd.DataFrame | None = None, leads=None,
                       year: int | None = None, lobs: dict | None = None,
-                      plans: dict | None = None) -> dict:
+                      plans: dict | None = None, fte: bool | None = None) -> dict:
     """Budget vs. the working plan, month by month. `budget`/`leads` default
     to what is saved; a front end passes its unsaved grid to preview it.
 
@@ -6562,15 +6590,21 @@ def hc_budget_compare(budget: pd.DataFrame | None = None, leads=None,
     export), "missing" (lines with no budget typed) and "note".
     Δ = plan − budget: positive means the plan carries more people than the
     budget allows. A blank budget cell gives a blank Δ, never a 0, and the
-    Total Δ adds up only the lines that HAVE a budget that month."""
+    Total Δ adds up only the lines that HAVE a budget that month.
+
+    `fte` (default: what is saved) compares on an FTE basis: the plan side
+    counts a part-time agent by their hours. "fte" in the result says which."""
     src = _S().lobs if lobs is None else lobs
     names = list(src.keys())
     if budget is None:
         budget = hc_budget_frame(year, src)
     if leads is None:
         leads = hc_budget_leads(year, src)
+    fte = hc_budget_fte(year) if fte is None else bool(fte)
     budget = budget.reindex(index=HC_BUDGET_MONTHS, columns=names).astype(float)
-    plan = hc_plan_monthly(leads, src, plans)
+    plans = {n: (plans[n] if plans is not None and n in plans else compute_plan(d))
+             for n, d in src.items()}
+    plan = hc_plan_monthly(leads, src, plans, fte)
     delta = plan - budget
     b, p, dl = budget.copy(), plan.copy(), delta.copy()
     b[HC_BUDGET_TOTAL] = budget.sum(axis=1, min_count=1)
@@ -6591,7 +6625,8 @@ def hc_budget_compare(budget: pd.DataFrame | None = None, leads=None,
             rows.append({"Month": m, "Line of business": n,
                          "Budget HC": budget.at[m, n], "Plan HC": plan.at[m, n],
                          "Plan minus budget": delta.at[m, n],
-                         "Counts leads": "yes" if n in set(leads) else "no"})
+                         "Counts leads": "yes" if n in set(leads) else "no",
+                         "Basis": "FTE" if fte else "Headcount"})
     missing = [n for n in names if not budget[n].notna().any()]
     partial = [n for n in names if budget[n].notna().any() and not budget[n].notna().all()]
     bits = []
@@ -6602,8 +6637,18 @@ def hc_budget_compare(budget: pd.DataFrame | None = None, leads=None,
     if missing or partial:
         bits.append("The Total difference adds up only the lines that have a budget in that "
                     "month, and the Year avg difference covers only the months that have one.")
+    if fte:
+        # Honest about where the option does nothing: part-timers whose hours
+        # are set equal to full-time (the default) still count 1.0 each.
+        flat = [n for n, d in src.items()
+                if pt_fte_ratio(d.get("assumptions") or {}) >= 1.0 and "Prod HC — PT" in plans[n]
+                and float(pd.to_numeric(plans[n]["Prod HC — PT"], errors="coerce").fillna(0.0).max()) > 0]
+        if flat:
+            bits.append("Part-time agents on " + ", ".join(flat) + " still count 1.0 each: "
+                        "that line's Part-time hours/week equals its Paid hours/week. Set "
+                        "their real hours in the line's assumptions.")
     return {"budget": b, "plan": p, "delta": dl, "long": pd.DataFrame(rows).round(3),
-            "missing": missing, "leads": list(leads), "note": " ".join(bits)}
+            "missing": missing, "leads": list(leads), "fte": fte, "note": " ".join(bits)}
 
 
 HC_BUDGET_DEFINITION = (
@@ -6612,6 +6657,15 @@ HC_BUDGET_DEFINITION = (
     "weeks. Lines ticked below also add **Leads/Project**. A week belongs to "
     "the month its Wednesday is in. Difference = plan − budget: positive "
     "means the plan carries more people than budgeted.")
+HC_BUDGET_DEFINITION_FTE = (
+    " **Compared in FTE:** a part-time agent counts as Part-time hours/week ÷ "
+    "Paid hours/week of a person; full-time agents, new hires in training and "
+    "leads count 1.0 each.")
+
+
+def hc_budget_definition(fte: bool = False) -> str:
+    """The sentence above the budget grid, for the basis in use."""
+    return HC_BUDGET_DEFINITION + (HC_BUDGET_DEFINITION_FTE if fte else "")
 
 
 CLASS_BUDGET_TITLE = "Headcount against the budget — all lines of business"
@@ -6699,7 +6753,9 @@ def class_budget_view(year: int | None = None, lobs: dict | None = None,
             "definition": ("Plan HC = agents in production + new hires from the week their "
                            "class starts, plus leads on the lines whose budget includes them — "
                            "every line added up, averaged over each month's weeks. It moves as "
-                           "you add, remove or resize a class on any line.")}
+                           "you add, remove or resize a class on any line."
+                           + (" Compared in FTE: a part-time agent counts by their hours."
+                              if cmp["fte"] else ""))}
 
 
 HC_BUDGET_VIEWS = ["Plan minus budget", "Budget and plan side by side",
@@ -6745,9 +6801,11 @@ def parse_hc_budget_value(text) -> tuple[bool, float | None]:
     return True, v
 
 
-def save_hc_budget(frame: pd.DataFrame, leads=None) -> tuple[dict | None, str | None]:
+def save_hc_budget(frame: pd.DataFrame, leads=None,
+                   fte: bool | None = None) -> tuple[dict | None, str | None]:
     """Save the typed budget for the plan year. Returns (record, None) or
-    (None, why it was refused). The file is shared by the team, so it needs
+    (None, why it was refused). `fte` sets the comparison basis; None keeps
+    what the file says. The file is shared by the team, so it needs
     edit control of the year — a Sandbox is private and may not write it.
     Lines saved earlier that are not in this plan are kept."""
     year, user = _plan_year(), _S().user
@@ -6769,7 +6827,8 @@ def save_hc_budget(frame: pd.DataFrame, leads=None) -> tuple[dict | None, str | 
     keep = [x for x in (prev.get("include_leads") or []) if x not in names]
     inc = keep + [n for n in names if n in set(leads or [])]
     try:
-        rec = collab.write_hc_budget(_scen(), year, values, inc, user)
+        rec = collab.write_hc_budget(_scen(), year, values, inc, user,
+                                     None if fte is None else ("fte" if fte else "heads"))
     except OSError as exc:
         return None, f"Not saved: {exc}"
     return rec, None

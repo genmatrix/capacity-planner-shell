@@ -626,9 +626,12 @@ def read_hc_budget(d, year):
                  lambda: _read_json_pointer(hc_budget_path(d, year)))
 
 
-def write_hc_budget(d, year, values: dict, include_leads, user: str) -> dict:
+def write_hc_budget(d, year, values: dict, include_leads, user: str,
+                    basis: str | None = None) -> dict:
     """Save `year`'s typed headcount budget. `values` = {LOB: [12 monthly
-    figures, None where blank]}. Only a MISSING file means "no history"; any
+    figures, None where blank]}. `basis` is "heads" or "fte" (how the plan
+    side counts part-time agents); None KEEPS what the file already says, so
+    a caller that knows nothing about it can never flip it. Only a MISSING file means "no history"; any
     other read failure raises rather than erase what was saved before."""
     p = hc_budget_path(_dir(d), int(year))
     try:
@@ -641,8 +644,11 @@ def write_hc_budget(d, year, values: dict, include_leads, user: str) -> dict:
     hist = list(prev.get("history", [])) if prev else []
     if prev:
         hist.append({k: v for k, v in prev.items() if k != "history"})
+    if basis is None:
+        basis = (prev or {}).get("basis")
     rec = {"plan_year": int(year), "values": values,
            "include_leads": sorted(str(x) for x in (include_leads or [])),
+           "basis": "fte" if basis == "fte" else "heads",
            "saved_by": user,
            "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
            "history": hist}

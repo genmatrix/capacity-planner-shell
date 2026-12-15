@@ -80,7 +80,7 @@ from engine import (  # noqa: F401 — the planning engine, shared with the desk
     attrition_by_month_consolidated, _safe_name, plan_export,
     reconciliation_export, csv_bytes, hc_budget_frame, hc_budget_leads,
     hc_budget_saved, hc_budget_compare, hc_budget_export, save_hc_budget,
-    HC_BUDGET_DEFINITION, HC_BUDGET_LIMITS, HC_BUDGET_VIEWS, HC_BUDGET_DELTA,
+    HC_BUDGET_LIMITS, HC_BUDGET_VIEWS, HC_BUDGET_DELTA,
     hc_budget_view, _model_members, _planned_cpm,
     plan_with_demand_benchmarks, build_reconciliation, _org_actual_aht,
     _org_measured_attrition, _compact, period_key, budget_table,
@@ -2363,12 +2363,16 @@ def render_headcount_budget(yr: int):
         # multiselect would come back empty — leads silently out of the
         # comparison, and out of the file on the next save.
         vkey = f"_hcb_leads_val_{yr}"
+        # ...and so is the FTE tick, for the same reason.
+        tkey, tvkey = f"hcb_fte_{yr}", f"_hcb_fte_val_{yr}"
         cur = st.session_state.get(fkey)
         on_file_leads = hc_budget_leads(yr)
+        on_file_fte = engine.hc_budget_fte(yr)
         dirty = (cur is not None and bkey in st.session_state
                  and list(cur.columns) == names
                  and (not cur.equals(st.session_state[bkey])
-                      or list(st.session_state.get(vkey, on_file_leads)) != on_file_leads))
+                      or list(st.session_state.get(vkey, on_file_leads)) != on_file_leads
+                      or bool(st.session_state.get(tvkey, on_file_fte)) != on_file_fte))
         moved = st.session_state.get(skey) != stamp
         if cur is None or (moved and not dirty):
             on_file = hc_budget_frame(yr)
@@ -2376,6 +2380,8 @@ def render_headcount_budget(yr: int):
             st.session_state[bkey] = on_file.copy()
             st.session_state[vkey] = list(on_file_leads)
             st.session_state[lkey] = list(on_file_leads)
+            st.session_state[tvkey] = on_file_fte
+            st.session_state[tkey] = on_file_fte
             st.session_state[skey] = stamp
         elif moved:
             st.warning("The saved budget changed while you were editing "
@@ -2384,8 +2390,10 @@ def render_headcount_budget(yr: int):
         if lkey not in st.session_state:          # the widget was wiped: put it back
             st.session_state[lkey] = [n for n in st.session_state.get(vkey, on_file_leads)
                                       if n in names]
+        if tkey not in st.session_state:
+            st.session_state[tkey] = bool(st.session_state.get(tvkey, on_file_fte))
         can = bool(st.session_state.get("editable")) and not st.session_state.get("sandbox")
-        st.caption(HC_BUDGET_DEFINITION)
+        st.caption(engine.hc_budget_definition(bool(st.session_state[tkey])))
         if not can:
             st.caption(f"Read-only — take edit control of {yr} to change the budget. "
                        "It is one shared file for the team, so a Sandbox cannot save it.")
@@ -2403,12 +2411,15 @@ def render_headcount_budget(yr: int):
             help="For these lines the plan side adds the Leads/Project count "
                  "to its headcount before comparing.")
         st.session_state[vkey] = list(leads)
+        fte = st.checkbox(engine.HC_BUDGET_FTE_LABEL, key=tkey, disabled=not can,
+                          help=engine.HC_BUDGET_FTE_HELP)
+        st.session_state[tvkey] = bool(fte)
         unsaved = ((not cur.equals(st.session_state[bkey]))
-                   or list(leads) != on_file_leads)
+                   or list(leads) != on_file_leads or bool(fte) != on_file_fte)
         c1, c2 = st.columns([1, 4])
         if c1.button("Save budget", key=f"hcb_save_{yr}", type="primary",
                      disabled=not (can and unsaved)):
-            rec, why = save_hc_budget(cur, leads)
+            rec, why = save_hc_budget(cur, leads, fte)
             if why:
                 st.error(why)
             else:
@@ -2425,7 +2436,7 @@ def render_headcount_budget(yr: int):
         else:
             c2.caption("Nothing saved for this year yet.")
 
-        cmp = hc_budget_compare(cur, leads, yr)
+        cmp = hc_budget_compare(cur, leads, yr, fte=fte)
         show = st.radio("Show", HC_BUDGET_VIEWS, horizontal=True, key=f"hcb_show_{yr}")
         view, signed = hc_budget_view(cmp, show)
 

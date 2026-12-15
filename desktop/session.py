@@ -449,11 +449,14 @@ class Session:
     def hc_budget_leads(self) -> list:
         return engine.hc_budget_leads(self.year)
 
-    def hc_budget_compare(self, frame=None, leads=None) -> dict:
-        return engine.hc_budget_compare(frame, leads, self.year)
+    def hc_budget_fte(self) -> bool:
+        return engine.hc_budget_fte(self.year)
 
-    def save_hc_budget(self, frame, leads):
-        return engine.save_hc_budget(frame, leads)
+    def hc_budget_compare(self, frame=None, leads=None, fte=None) -> dict:
+        return engine.hc_budget_compare(frame, leads, self.year, fte=fte)
+
+    def save_hc_budget(self, frame, leads, fte=None):
+        return engine.save_hc_budget(frame, leads, fte)
 
     # ---- the rest of the Budget page: the engine's page data, passed through ----
     def budget_rollup(self, grain: str, metric: str):

@@ -229,6 +229,9 @@ class BudgetView(QWidget):
         self.leads_row.setSpacing(10)
         self.leads_label = QLabel("Budget includes leads for:")
         self.leads_boxes: dict[str, QCheckBox] = {}
+        self.fte_box = QCheckBox(engine.HC_BUDGET_FTE_LABEL)
+        self.fte_box.setToolTip(engine.HC_BUDGET_FTE_HELP)
+        self.fte_box.toggled.connect(self._fte_toggled)
         self.save_btn = QPushButton("Save budget")
         self.save_btn.clicked.connect(self.save)
         self.saved_note = QLabel()
@@ -242,6 +245,7 @@ class BudgetView(QWidget):
         tl.setContentsMargins(0, 0, 0, 0)
         tl.addWidget(self.grid, 1)
         tl.addLayout(self.leads_row)
+        tl.addWidget(self.fte_box)
         tl.addLayout(act)
 
         self.show_box = QComboBox()
@@ -293,8 +297,10 @@ class BudgetView(QWidget):
         if e is None or (e["stamp"] != stamp and not self._dirty(e)):
             f = self.session.hc_budget_frame()
             leads = self.session.hc_budget_leads()
+            fte = self.session.hc_budget_fte()
             e = {"frame": f.copy(), "base": f.copy(), "leads": list(leads),
-                 "base_leads": list(leads), "stamp": stamp, "moved": False}
+                 "base_leads": list(leads), "fte": fte, "base_fte": fte,
+                 "stamp": stamp, "moved": False}
             self._edits[year] = e
         elif e["stamp"] != stamp:
             e["moved"] = True
@@ -302,7 +308,8 @@ class BudgetView(QWidget):
 
     @staticmethod
     def _dirty(e: dict) -> bool:
-        return (not e["frame"].equals(e["base"])) or list(e["leads"]) != list(e["base_leads"])
+        return ((not e["frame"].equals(e["base"])) or list(e["leads"]) != list(e["base_leads"])
+                or bool(e["fte"]) != bool(e["base_fte"]))
 
     def dirty(self) -> bool:
         e = self._edits.get(self.session.year)
@@ -343,6 +350,11 @@ class BudgetView(QWidget):
             box.setChecked(n in e["leads"])
             box.setEnabled(can)
             box.blockSignals(False)
+        self.fte_box.blockSignals(True)
+        self.fte_box.setChecked(bool(e["fte"]))
+        self.fte_box.setEnabled(can)
+        self.fte_box.blockSignals(False)
+        self.definition.setText(rich(engine.hc_budget_definition(bool(e["fte"]))))
         self.state_note.setText(
             "" if can else f"Read-only — take edit control of {s.year} (Team plan) to change "
                            "the budget. It is one shared file for the team, so a Sandbox "
@@ -350,7 +362,7 @@ class BudgetView(QWidget):
         self.state_note.setVisible(not can)
         self._draw_saved(e, can)
         try:
-            self.cmp = s.hc_budget_compare(e["frame"], e["leads"])
+            self.cmp = s.hc_budget_compare(e["frame"], e["leads"], e["fte"])
         except Exception as exc:                     # noqa: BLE001
             self.cmp = None
             self.cmp_note.setText(f"The comparison could not be drawn "
@@ -400,13 +412,18 @@ class BudgetView(QWidget):
         e["leads"] = [n for n, b in self.leads_boxes.items() if b.isChecked()]
         self._edited()
 
+    def _fte_toggled(self, on: bool) -> None:
+        self._entry()["fte"] = bool(on)
+        self._edited()
+
     def save(self) -> bool:
         e = self._entry()
-        rec, why = self.session.save_hc_budget(e["frame"], e["leads"])
+        rec, why = self.session.save_hc_budget(e["frame"], e["leads"], e["fte"])
         if why:
             self.say(why)
             return False
         e["base"], e["base_leads"] = e["frame"].copy(), list(e["leads"])
+        e["base_fte"] = bool(e["fte"])
         e["stamp"], e["moved"] = self._stamp(), False
         self.model.rejected = ""
         self.say(f"Saved the {self.session.year} headcount budget.")
