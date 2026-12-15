@@ -493,7 +493,11 @@ class MainWindow(QMainWindow):
                         objectName="caption")
         nh_cap.setWordWrap(True)
         nl.addWidget(nh_cap)
-        nl.addWidget(self.views["nh"], 1)
+        # The grid is as tall as its classes (plus the ＋ row), not the window:
+        # on a maximised screen it used to stretch and push the budget strip to
+        # the bottom, with a block of empty grid between them (field report
+        # 2026-12-14). Many classes still get all the room there is and scroll.
+        nl.addWidget(self.views["nh"], 100)
         self.nh_warn = QLabel("", objectName="warn")
         self.nh_warn.setWordWrap(True)
         nl.addWidget(self.nh_warn)
@@ -518,6 +522,7 @@ class MainWindow(QMainWindow):
         self.cb_note = QLabel("", objectName="caption")
         self.cb_note.setWordWrap(True)
         nl.addWidget(self.cb_note)
+        nl.addStretch(1)                  # spare height goes BELOW the budget strip
 
         self.tabs = QTabWidget()
         self.tabs.addTab(plan_tab, "Plan")
@@ -1214,7 +1219,17 @@ class MainWindow(QMainWindow):
         self.realdata_page.mark_stale()
         self.refresh_budget()
 
+    def fit_class_grid(self) -> None:
+        """Cap the class grid at the height its rows need."""
+        v = self.views["nh"]
+        rows = max(v.model().rowCount(), 3) if v.model() is not None else 3
+        v.setMaximumHeight(v.horizontalHeader().sizeHint().height()
+                           + rows * v.verticalHeader().defaultSectionSize()
+                           + v.horizontalScrollBar().sizeHint().height()
+                           + 2 * v.frameWidth() + 4)
+
     def refresh_class_budget(self) -> None:
+        self.fit_class_grid()
         """The budget strip under the classes: all lines, months across."""
         cb = self.session.class_budget_view()
         self.cb_model.signed_row = cb["signed_row"]
