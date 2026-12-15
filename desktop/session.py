@@ -621,6 +621,25 @@ class Session:
                             shrink: bool = False) -> dict:
         return engine.calibration_preview(meas, lines, start_week, end_week, shrink)
 
+    def weekly_checklist(self, hidden=()) -> list:
+        return engine.weekly_checklist_items(self.plans or None, hidden)
+
+    # ---- ACD Shrinkage page (all the engine's) ---------------------------------------
+    def shrinkage_view(self) -> dict:
+        return engine.shrinkage_view()
+
+    def shrinkage_figures(self, df) -> dict:
+        return engine.shrinkage_figures(df)
+
+    def acd_map(self, which: str):
+        return self.state.get("split_map" if which == "splits" else "aux_map")
+
+    def set_acd_map_cell(self, which: str, row: int, col: str, value) -> bool:
+        return engine.set_acd_map_cell(which, row, col, value)
+
+    def save_acd_maps(self) -> str:
+        return engine.save_acd_maps()
+
     def reload_feeds(self) -> None:
         """Forget what was loaded and load again from the remembered
         locations (after they, or the column mapping, changed)."""

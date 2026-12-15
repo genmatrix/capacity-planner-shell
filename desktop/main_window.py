@@ -34,6 +34,8 @@ from .advisorpage import AdvisorPage
 from .scenariopage import ScenarioPage
 from .changelogpage import ChangeLogPage
 from .realdatapage import RealDataPage
+from .guidepage import GuidePage
+from .shrinkagepage import ShrinkagePage
 from .charts import AttritionTrendChart, DemandSupplyChart, MonthBarsChart, basis_note
 from .execview import ExecView
 from .frames import FrameModel
@@ -626,8 +628,15 @@ class MainWindow(QMainWindow):
                                           on_change=self._realdata_changed,
                                           current_lob=self.current_lob)
         self.pages.addTab(self.realdata_page, "Real Data")
+        self.shrinkage_page = ShrinkagePage(self.session, say=self.say,
+                                            on_change=self._shrinkage_changed)
+        self.pages.addTab(self.shrinkage_page, "ACD Shrinkage")
         self.changelog_page = ChangeLogPage(self.session, say=self.say, export=self._export)
         self.pages.addTab(self.changelog_page, "Change log")
+        self.guide_page = GuidePage(
+            self.session, goto=self.goto_page,
+            pages=lambda: [self.pages.tabText(i) for i in range(self.pages.count())])
+        self.pages.addTab(self.guide_page, engine.GUIDE_TITLE)
         self.pages.currentChanged.connect(self._page_changed)
         self.side_btn.toggled.connect(self._side_toggled)
         self.edit_team_btn.clicked.connect(self.take_control)
@@ -765,6 +774,10 @@ class MainWindow(QMainWindow):
             self.refresh_all()
         if self.pages.currentWidget() is self.scenario_page and self.current_lob() != CONSOLIDATED:
             self.scenario_page.set_line(self.current_lob())
+        if self.pages.currentWidget() is self.shrinkage_page:
+            self.shrinkage_page.refresh()
+        if self.pages.currentWidget() is self.guide_page:
+            self.guide_page.refresh(force=True)      # a status panel: always current
         self._apply_side()
         self.refresh_exec()
         self.refresh_budget()
@@ -773,7 +786,8 @@ class MainWindow(QMainWindow):
         # Hidden on the two pages that are read, not edited: the Executive View
         # and the Change log (its tables need the width).
         return self.pages.widget(page) not in (self.exec_view, self.changelog_page,
-                                               self.realdata_page, self.scenario_page)
+                                               self.realdata_page, self.scenario_page,
+                                               self.shrinkage_page, self.guide_page)
 
     def _apply_side(self) -> None:
         page = self.pages.currentIndex()
@@ -1305,6 +1319,14 @@ class MainWindow(QMainWindow):
         self.advisor_page.mark_stale()
         self.scenario_page.mark_stale()
         self.realdata_page.mark_stale()
+        # not for its OWN cell edits, which arrive here too: a table must not
+        # be rebuilt from inside its own setData. Anything else (another plan,
+        # a year switch, a line added) redraws it, on screen or not.
+        if not self.shrinkage_page.editing:
+            self.shrinkage_page.mark_stale()
+            if self.pages.currentWidget() is self.shrinkage_page:
+                self.shrinkage_page.refresh()
+        self.guide_page.mark_stale()
         self.refresh_budget()
 
     def fit_class_grid(self) -> None:
@@ -1347,6 +1369,19 @@ class MainWindow(QMainWindow):
         if feeds:
             self._feeds_loaded()
 
+    def goto_page(self, name: str) -> None:
+        """A Guide recipe's "Go to" button: open that page (found by NAME)."""
+        for i in range(self.pages.count()):
+            if self.pages.tabText(i) == name:
+                self.pages.setCurrentIndex(i)
+                return
+
+    def _shrinkage_changed(self, feeds: bool = False) -> None:
+        """ACD Shrinkage changed which splits or AUX codes count: every
+        actuals figure is rolled up again with the new choices."""
+        self.realdata_page.mark_stale()
+        self._feeds_loaded()
+
     def _scenario_changed(self) -> None:
         """Hiring Scenarios applied a scenario to the working plan."""
         self.after_edit()
@@ -1369,6 +1404,8 @@ class MainWindow(QMainWindow):
             self.realdata_page.refresh(inputs=False)
         if self.pages.currentWidget() is self.changelog_page:
             self.changelog_page.refresh()
+        if self.pages.currentWidget() is self.guide_page:
+            self.guide_page.refresh()
 
     def _budget_changed(self, lists: bool = False) -> None:
         """The Budget page locked/cleared the baseline or saved what-ifs: the

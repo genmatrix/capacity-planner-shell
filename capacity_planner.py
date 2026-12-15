@@ -387,131 +387,59 @@ def render_demand_supply_chart(lob_names: list[str], weeks: list[str],
 
 def persist_acd_maps():
     """Write the current mapping tables whenever they differ from what's on
-    disk — renames/toggles in the grids are remembered across sessions (and
-    across the team, once the app runs off the share)."""
-    blob = json.dumps(
-        {"aux": st.session_state.aux_map.to_dict(orient="records"),
-         "splits": st.session_state.split_map.to_dict(orient="records")},
-        indent=2, default=lambda o: o.item() if hasattr(o, "item") else str(o))
-    if st.session_state.get("_acd_maps_blob") != blob:
-        # Share offline / read-only must never take the page down (same rule
-        # as _autosave_draft; audit 2026-07-14 reproduced a page crash on a
-        # read-only dir). Choices still apply this session; the blob stays
-        # unset so the write retries — and the warning clears — once the
-        # share is back.
-        try:
-            collab._atomic_write(_acd_maps_path(), blob)
-            st.session_state["_acd_maps_blob"] = blob
-        except OSError as exc:
-            st.warning(f"Couldn't save the shared mapping config "
-                       f"({exc.__class__.__name__}: {exc}). Your choices still "
-                       "apply in this session and saving will retry — check "
-                       "the share connection/permissions.")
+    disk (the engine's `save_acd_maps`, shared with the desktop page)."""
+    _w = engine.save_acd_maps()
+    if _w:
+        st.warning(_w)
+
+
+def _show_messages(msgs):
+    for tone, text in msgs:
+        {"error": st.error, "warning": st.warning, "info": st.info}.get(tone, st.caption)(text)
 
 
 def render_shrinkage_page():
-    st.header("ACD In-Office Shrinkage")
+    """Draws `engine.shrinkage_view` — the desktop page draws the same dict."""
+    st.header(engine.SHRINKAGE_TITLE)
     page_help("ACD Shrinkage")
-    st.caption(
-        "Drop ACD **hsplit** interval exports here (or point at a folder of them). "
-        "AUX reason-code time ÷ staffed time = measured in-office shrinkage — "
-        "no assumption required. Splits are mapped to LOBs via **Skill_Mapping.csv**."
-    )
-
+    st.caption("Drop ACD **hsplit** interval exports here (or point at a folder of them). "
+               + engine.SHRINKAGE_BASIS)
     # Sources are managed in ONE place — Real Data (remembered locations,
     # plus one-off uploads there). This page just consumes the same sources:
     # remembered location first, app-folder sample as fallback.
-    saved = load_data_paths()
-    mapping = None
-    map_cfg = resolve_data_path("mapping", saved)
-    _mf, _mstate = engine._feed_source("mapping", saved)
-    map_src = _mf[0] if _mf else None       # the sample only when no location is saved
-    if map_src is not None:
-        mapping, mrep = sx.load_mapping(map_src, load_field_maps().get("mapping"))
-        _show_report(mrep)
-        if mapping is not None:
-            st.caption(f"Mapping from remembered location: **{map_cfg[0]}**" if map_cfg
-                       else "Auto-loaded **Skill_Mapping.csv** from the app folder.")
-    else:
-        st.warning("No Skill_Mapping.csv found — splits can't be auto-assigned to LOBs. "
-                   "Set its remembered location on the Real Data page; you can "
-                   "still assign splits by hand below.")
-
-    s_cfg = resolve_data_path("acd", saved)
-    if s_cfg:
-        sources = list(s_cfg)
-        st.caption(f"Loaded **{len(s_cfg)}** ACD file(s) from the remembered location "
-                   "(manage sources on the Real Data page).")
-    elif engine._feed_source("acd", saved)[1] == "sample":
-        sources = [_autoload("split.csv")]
-        st.warning(engine.SAMPLE_DATA_NOTE)
-    else:
-        st.info("No ACD export found. Set the remembered data locations on the "
-                "Real Data page (a file, folder, or pattern on the share) — this "
-                "page will pick them up automatically.")
+    sv = engine.shrinkage_view(figures=False)
+    _show_messages(sv["messages"])
+    if sv["status"] != "ok":
         return
-
-    df, _split_warn = load_acd(sources)
-    if _split_warn:
-        st.warning(_split_warn)
-    ensure_maps(df, mapping)
-
-    # Surface splits present in the data but absent from the mapping (not dropped).
-    if mapping is not None:
-        unmapped = sorted(s for s in df["split"].unique()
-                          if mapping.lob_for_split(s) is None)
-        if unmapped:
-            st.warning(
-                f"⚠️ {len(unmapped)} split(s) not in Skill_Mapping.csv — excluded by "
-                f"default (untick stays off, or assign an LOB below): "
-                f"{', '.join(map(str, unmapped))}. Blend/overhead skills belong here; a "
-                "real LOB split does not.")
-
-    known_lobs = set(st.session_state.lobs) | set(mapping.lobs if mapping else [])
-    lob_options = sorted(known_lobs) + [UNMAPPED_LOB]
-    with st.expander("Split → LOB mapping", expanded=bool(mapping is None)):
-        st.caption(
-            "Auto-seeded from Skill_Mapping.csv. Untick **Include** for blend/duplicate "
-            "skills — a blend split logs the same agents twice and double-counts staffed "
-            "time. (Identical staffed-time totals across two splits is the tell.)")
+    df = sv["df"]
+    with st.expander("Split → LOB mapping", expanded=bool(sv["open_splits"])):
+        st.caption(sv["split_help"])
         st.session_state.split_map = stable_editor(
             st.session_state.split_map, state_key="split_map_ed", hide_index=True,
-            column_config={"LOB": st.column_config.SelectboxColumn(options=lob_options)})
+            column_config={"LOB": st.column_config.SelectboxColumn(options=sv["lob_options"])})
 
     with st.expander("AUX reason code → category mapping", expanded=False):
-        st.caption(
-            "Rename codes to your org's categories (Breaks, Lunch, Coaching, IT Issues, "
-            "Prep/Messaging, Outbound…). Untick codes that shouldn't count as in-office "
-            "shrinkage (e.g. Outbound if it's productive work in your model).")
+        st.caption(sv["aux_help"])
         st.session_state.aux_map = stable_editor(
             st.session_state.aux_map, state_key="aux_map_ed", hide_index=True)
-        st.caption("Renames and toggles here (and in the split mapping above) are "
-                   "**remembered** — saved to `acd_maps.json` next to the app, so "
-                   "they persist across sessions and apply to the whole team on "
-                   "the share.")
+        st.caption(sv["saved_note"])
 
     persist_acd_maps()
 
-    overall, by_lob, cat, intraday = shrinkage_tables(df)
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("In-Office Shrinkage (all included splits)",
-              f"{overall:.1f}%" if pd.notna(overall) else "—")
-    c2.metric("Days loaded", df["row_date"].nunique())
-    c3.metric("Splits included", int(st.session_state.split_map["Include"].sum()))
+    fig = engine.shrinkage_figures(df)             # after the editors: this run's choices
+    for _c, (_label, _value) in zip(st.columns(3), fig["tiles"]):
+        _c.metric(_label, _value)
 
     st.subheader("By LOB")
-    st.dataframe(by_lob.rename("In-Office Shrink %").to_frame().T, width="stretch")
+    st.dataframe(fig["by_lob"], width="stretch")
 
     st.subheader("By category (% of staffed time)")
-    pivot = cat.pivot_table(index="Category", columns="LOB",
-                            values="% of Staffed", aggfunc="sum").fillna(0)
-    st.dataframe(pivot.style.format("{:.2f}"), width="stretch")
-    st.bar_chart(cat.groupby("Category")["sec"].sum() / 3600)
+    st.dataframe(fig["pivot"].style.format("{:.2f}"), width="stretch")
+    st.bar_chart(fig["hours"])
 
     st.subheader("Intraday shape")
     import altair as alt
-    _intra = intraday.rename_axis("Time").reset_index()
+    _intra = fig["intraday"].rename_axis("Time").reset_index()
     brand.chart(
         alt.Chart(_intra).mark_line(strokeWidth=2.5, color=brand.CYAN).encode(
             x=alt.X("Time:O", sort=None,
@@ -519,13 +447,7 @@ def render_shrinkage_page():
             y=alt.Y("In-Office Shrink %:Q", title="In-Office Shrink %"),
             tooltip=["Time", alt.Tooltip("In-Office Shrink %:Q", format=".1f")]),
         height=240)
-    st.caption(
-        "Note: this measures **in-office** shrinkage only — the planner's Shrinkage % "
-        "assumption is total (in-office + out-of-office), so update it with OOO layered "
-        "on top. Split-level data multi-counts multi-skilled agents across splits; "
-        "percentages within a split are sound, but for agent-true LOB totals the ACD "
-        "hagent table is the eventual upgrade."
-    )
+    st.caption(sv["note"])
 
 
 def _show_report(rep):
@@ -2181,263 +2103,7 @@ def render_executive_view():
 # Demo builds replace None with a guided-tour section via the publish pipeline.
 DEMO_TOUR_MD = None
 
-GUIDE_SECTIONS = [
-    ("Every week — the plan review", """
-1. Open **Real Data**. The ACD feed loads from the remembered
-   locations automatically — check the notes at the top for warnings.
-2. Look at **Days Covered** in the table. A week below that queue's normal
-   week (most weeks' Days Covered, less any holiday closures) is partial —
-   don't treat its totals as a full week; the app leaves it out of every
-   comparison.
-3. Go to **Capacity Plan** and open each line of business. The
-   **reconciliation table** at the bottom shows Plan / Actual / Variance for
-   contacts, AHT, SL%, staffing and shrinkage — red variances are where
-   reality disagreed with the plan.
-4. Adjust what the actuals justify: edit **CPM** where volume trended (it
-   carries forward to later weeks on its own), use **Fcst Override** for
-   one-off known events, update **AHT** if it has genuinely moved.
-5. Check **Executive View** — the verdict line and heatmap tell you if the
-   changes created or closed any shortfall.
-6. **Publish** (sidebar) with a one-line note about what changed. That saves
-   a new version everyone sees; nothing is ever overwritten.
-
-*If something looks wrong:* variances that make no sense usually mean a
-partial week (step 2) or an unmapped split — check the Real Data warnings.
-"""),
-    ("Someone goes on LOA", """
-1. **Capacity Plan** → pick the LOB → **roster grid** (below the demand grid).
-2. On the week the leave **starts**, set **LOA** to the number of people out.
-   It carries forward automatically — no retyping every week.
-3. On the **return week**, set it back down. Done.
-4. Check the plan tab: **Net FTE** shows what the absence costs. If it turns
-   a small line red, cover it by hand on the **roster grid**: put `+n` in
-   **Productive Transfers +/-** on the short line for the weeks it needs the help, and
-   `−n` on the line the people come from. Productive Transfers do not carry forward, so
-   enter only the weeks the cover actually runs — and the arriving agents
-   ramp briefly on the new line, which the plan already prices in.
-"""),
-    ("Mentors pulled for a new-hire class", """
-Training a class costs the floor twice: the class isn't taking calls yet, and
-the agents mentoring it aren't either. The first half is already in the model
-(classes only add capacity when they graduate). The second half is this row.
-
-1. Ask **Learning & Development** how many agents they are taking, and for
-   which weeks. That number is theirs to give — the app does not guess it from
-   class size, because how many mentors a class needs varies by class.
-2. **Capacity Plan** → pick the LOB → **roster grid** → **Mentors**. Enter the
-   count on **each week they are off the phones** — this column does not carry
-   forward, so nothing runs on past the class.
-3. Pasting a column from Excel is the fast way to do a whole class at once
-   (click the first week, Ctrl/Cmd-V).
-4. The plan grid gets a **Mentors** row; those FTE come out of **Staffed FTE**
-   but stay in **Production HC** — they are still employed, still attriting.
-"""),
-    ("Covering a specialty shortfall with an interim", """
-When a specialty line runs short (an LOA, a leaver), we backfill by borrowing
-from Customer Support. The app prices this honestly:
-
-1. Open **Hiring Advisor**.
-2. The *Interim coverage* section lists each shortfall window with a
-   recommendation — how many agents, for which weeks, **and what the pull
-   does to Customer Support**. If MS goes short, the class plan below is the
-   other half of the answer.
-3. **Apply** books the move on both rosters: out at the start, back after the
-   window. Arriving agents ramp briefly on the new line (that's priced in).
-4. For a **permanent** backfill, enter it by hand instead: +1 on the specialty
-   line's Productive Transfers, −1 on MS, same week.
-"""),
-    ("Trying a hiring scenario", """
-1. Open **Hiring Scenarios** and pick a line of business. The table is a
-   **copy** of that line's classes — nothing you do here touches the plan.
-2. Change it: make a class bigger or smaller, move its start week, add a
-   class, or use *Add to every class that has not started* to add the same
-   number of seats across the board.
-3. Read the result. **Staffing** shows the first short week, the worst week
-   and the number of weeks short, for the plan as it stands and for your
-   scenario. **Headcount against budget** shows monthly headcount for both
-   beside the typed budget — agents in production plus new hires in training
-   or nesting; leads and supervisors are not counted.
-4. Happy with it? **Apply scenario to the working plan** (needs edit control
-   or a Sandbox), review the classes on Capacity Plan, then publish. Not
-   happy? **Reset to the plan's classes**.
-"""),
-    ("Planning hiring classes", """
-1. Open **Hiring Advisor**. The class plan section reads the current plan
-   and answers: *when must classes start, and how big, to keep every week
-   green* — accounting for training + coaching time, class attrition, and the
-   fact that fresh grads aren't at full speed on day one.
-2. Check the class template numbers above the table (training weeks, attrition
-   %) — they seed from your last class.
-3. Class starts respect the LOB's **hiring cadence** (sidebar: *min weeks
-   between class starts*, *min/max class size*, and *only one class in the
-   pipeline at a time* for a single training team). Set them per LOB — an
-   external-hire pipeline runs one 10–20 seat cohort through training +
-   nesting at a time; a specialty line cross-training 1–2 agents pulled from
-   the main group can turn tiny "classes" around faster. Each class is sized
-   to carry every red week until the next slot can land grads; a need too
-   small for a cohort folds into the previous class or waits until justified.
-4. **Apply** adds the classes to the New-Hire tab; review them there, then
-   publish.
-5. Red weeks flagged *uncoverable* need interims or overtime, not hiring —
-   they're either inside the training lead time (no class can reach them) or
-   between cadence slots (no sustainable class calendar lands grads in time).
-"""),
-    ("Answering \"who changed this, and why?\"", """
-**Change log** page. Nothing has to be recorded for this to work — every
-published version stores the whole plan, so the app works out what moved.
-
-- **What changed**: a field-by-field diff of each version against the one
-  before it — line of business, area, field, week, old value, new value.
-- **Who and when**: stamped on the version at publish. Because only one
-  person can hold edit control at a time, everything between two versions
-  is theirs.
-- **Why**: the note written at publish. That is the only part the app cannot
-  work out, which is why the note is required.
-- **Download as CSV** hands the whole thing to anyone who needs it outside
-  the app.
-- It is complete for versions published *before* the page existed — the
-  diff is computed from the snapshots, not collected as you go.
-
-*Writing a useful note:* say why, not what. "Adopted measured attrition after
-the August reconciliation" beats "updated attrition" — the diff already shows
-the number moved from 6 to 33.
-"""),
-    ("Trying a what-if safely", """
-- **Sandbox** (sidebar) is your private copy. Change anything — nothing the
-  team sees is touched until *you* publish. Save it as a personal what-if to
-  keep it.
-- To look at (or tinker with) an **older version**, open Version history
-  (it lists the year you have selected) and press **Sandbox** on that version —
-  it opens privately, the team plan stays put.
-- **Restore** (editors only) makes an old version the team plan again — as a
-  *new* version, so history stays complete.
-"""),
-    ("Reading the Executive View", """
-- **The verdict** (big box) is the worst week's Net FTE — checked per LOB,
-  because a surplus in one line can't cover a shortage in another.
-- **Stat tiles**: the little curve is the year's shape; the **Δ chip** is the
-  change vs the last published version — "what did our edits do."
-- **Heatmap**: who is short, and when. Red = short, green = covered.
-- The dashed **today** line marks where actuals end and plan begins.
-- **Service table**: SL% and AHT, actuals vs forecast per LOB — actuals are
-  colored against each line's SL target.
-- **Ramp Discount** (plan grid): headcount that exists on paper but isn't at
-  full productivity yet (new grads, arriving transfers).
-- **Closure Discount** (plan grid): the FTE a holiday week loses because the
-  center is closed (or open short hours) — Thanksgiving week on a 64-hour
-  queue is 52/64 of a normal week. Set the dates and hours under Real Data →
-  Holiday closures.
-"""),
-    ("Data health warnings", """
-- **Partial weeks** (Days Covered below the queue's normal week, less holiday
-  closures): totals reflect only the days present. Left out of every
-  plan-vs-actual comparison; not a real weekly number.
-- **Unmapped splits/queues**: surfaced with a warning, excluded by default —
-  never silently dropped. Blend/overhead skills belong excluded; a real LOB
-  split needs a row in the mapping file.
-- **Dead remembered paths** (share offline / folder moved): loud warning, no
-  silent fallback. Fix the path on the Real Data page.
-- AUX codes you untick on the Shrinkage page stop counting as shrinkage
-  **everywhere** — one shrinkage truth on both pages.
-"""),
-    ("Once a year — rolling into the new year", """
-1. Sidebar → **Roll into <next year>** (needs edit control).
-2. It seeds the new year from the current plan: ending headcount becomes
-   starting headcount, year-end members become the new starting members, CPM
-   **the demand drivers start clean**: CPM, AHT and Seasonality reset, so you
-   enter next year's assumptions deliberately instead of inheriting this
-   year's. Supply carries — people on LOA stay out, supervisors and leads
-   carry, mentors reset, and classes still in training graduate into the new
-   year.
-4. Rebuild seasonality in one click with **Derive from ACD actuals** (Capacity
-   Plan) — it now has a full extra year of history to learn from.
-3. Enter the new year-end member forecast, review, then publish.
-4. **As this year's actuals keep landing**, the new year's start drifts from
-   the truth. Sidebar → **Sync start from <this year>** copies the ending walk
-   (FT and PT), the final membership, the final LOA level and the classes
-   still in training on Dec 31 from this year's *published* plan into the new
-   year, with a preview of every delta. Anything you already edited in the
-   new year is kept as you left it, never overwritten or duplicated. The
-   panel and the weekly checklist say when this year has moved to a newer
-   version than the start was synced from, so nothing has to be remembered.
-5. **This year keeps running.** Each year is its own plan with its own versions
-   and its own edit lock, so publishing next year does not disturb this one —
-   and someone else can carry on editing this year while you build next.
-   Switch between them with **Plan year** at the top of the sidebar.
-5. Nothing published is ever lost. Every prior year's versions stay in that
-   year's history — open one in Sandbox any time.
-"""),
-    ("Working on next year while this year runs", """
-Two years can be live at once, each with its own published versions and its own
-edit lock.
-
-1. **Plan year** (top of the sidebar) picks the year you are working in. It only
-   appears once more than one year exists — roll over to create the next one.
-2. Take control of the year you want to change. That leaves the other year
-   untouched: a colleague can be editing it at the same time.
-3. Your unpublished work is kept **per year**, so switching away and back offers
-   your draft for that year — you cannot lose one year's edits by looking at
-   another.
-4. You can hold both years at once and the sidebar will say so. Release a year
-   when you are done with it, otherwise everyone else is read-only on it.
-"""),
-    ("Building next year's budget", """
-The budget answers two questions for leadership: **how many contacts** next year,
-and **how many people** to serve them. It is derived from the plan — never typed
-separately — so it cannot drift from what the team is actually planning.
-
-1. Make sure the drivers are right, because everything else follows from them:
-   **Members** (sidebar — this comes from Finance/org planning, you don't invent
-   it) and **CPM** per LOB (Capacity Plan). Enter **Members (actual)** weekly
-   as you go: it turns CPM from a guess into a measurement.
-2. Roll into the new year (sidebar ). If a LOB has 26+ weeks of measured CPM,
-   the panel shows its **trend** — tick the box to seed next year from the
-   measured drift instead of carrying last year's number flat. You can always
-   overrule any week afterwards.
-3. Set the new **year-end member forecast** in the sidebar.
-4. Open **Budget** → pick Monthly or Quarterly → read the totals, the peak
-   period, and the per-LOB table. Download the CSV for the deck.
-5. For a range (base / conservative / optimistic membership growth), use
-   **Scenario compare** at the bottom of Budget: the builder saves
-   member-growth variants of the working plan as personal what-ifs, and the
-   compare table shows them side by side with Δs against your chosen base.
-   Nothing shared moves — what-ifs are private to you.
-
-*What to tell leadership:* "X contacts in <year> — that's <members> members from
-Finance, times CPM of <cpm>, which is our measured rate <continuing its trend /
-held flat>. It needs an average of N FTE, peaking at M in <period>."
-"""),
-    ("Pasting from Excel", """
-Grids accept multi-cell paste (Ctrl/Cmd-V) — the fast way to load a year of
-CPM or weekly Members (actual).
-
-1. Paste **one column at a time**: click the first target cell, then paste
-   the range. Paste is positional — it will not reorder columns for you.
-2. Paste **raw numbers**: strip thousands separators, %, and $ first. A value
-   that doesn't fit its column is dropped silently (the console may log a
-   scary-looking ValueError — the app is fine; just re-check that cell).
-3. Step-change columns (CPM, AHT, LOA, Supervisors, Leads) carry the LAST
-   pasted value forward through later weeks. **Seasonality, Mentors and
-   Productive Transfers do not** — what you paste is exactly what you get.
-4. New-Hire **Class Start Week** must be the ISO Monday exactly
-   (2026-01-05) — format Excel date cells as text before copying.
-"""),
-    ("Five things worth knowing", """
-1. **Each plan year is its own shared plan**; what you see is the latest
-   published version of the year picked at the top of the sidebar. Next year
-   can be built while this year keeps running.
-2. **Publish = save & share.** Take control first so two people can't edit the
-   same year at once; read-only just means someone else has that year.
-3. **Nothing can be lost.** Every published version is permanent; drafts
-   auto-save your unsaved edits and offer them back next session.
-4. **Step-change columns carry forward** on edit: CPM, AHT, LOA, Supervisors,
-   Leads — set once, holds until you change it. **Seasonality, Mentors and
-   Productive Transfers don't** — a seasonal index is a different number every week, and
-   the other two are bounded events entered for the weeks they cover.
-5. **Supervisors/Leads are informational** — they show span-of-control drift
-   but never change Staffed or Net FTE.
-"""),
-]
+GUIDE_SECTIONS = engine.GUIDE_SECTIONS      # the text is the engine's: both apps show it
 
 
 # Which Guide recipes belong on which page. The recipes themselves live ONCE
@@ -2461,19 +2127,7 @@ PAGE_HELP = {
 
 
 # Recipe → the page where you actually do it (deep-link targets).
-RECIPE_PAGE = {
-    "Building next year's budget": "Budget",
-    "Every week — the plan review": "Real Data",
-    "Someone goes on LOA": "Capacity Plan",
-    "Mentors pulled for a new-hire class": "Capacity Plan",
-    "Answering \"who changed this, and why?\"": "Change log",
-    "Covering a specialty shortfall with an interim": "Hiring Advisor",
-    "Planning hiring classes": "Hiring Advisor",
-    "Trying a hiring scenario": "Hiring Scenarios",
-    "Reading the Executive View": "Executive View",
-    "Data health warnings": "Real Data",
-    "Pasting from Excel": "Capacity Plan",
-}
+RECIPE_PAGE = engine.RECIPE_PAGE
 
 
 def visible_recipes():
@@ -2514,125 +2168,11 @@ def page_help(page: str):
 
 def weekly_checklist(plans: dict | None = None):
     """Self-checking weekly review: every item is COMPUTED from live state, so
-    it cannot go stale. Not documentation — a status panel."""
-    sw = st.session_state.get("acd_weekly")
-    act = collab.read_active(SCENARIO_DIR, _plan_year())
-    lock = collab.read_lock(SCENARIO_DIR, _plan_year())
-    items = []
-
-    # 1 — actuals loaded? One feed carries all of it now (2026-07-31), so
-    # this is one item rather than two.
-    if sw is not None and not sw.empty:
-        wks = sw["Week"].nunique()
-        if "Days Covered" in sw.columns:
-            _n = (sw.groupby("LOB")["Days Covered"].transform(lambda x: x.mode().max())
-                  - _holiday_allowance(sw["Week"]))
-            partial = int(sw[sw["Days Covered"] < _n]["Week"].nunique())
-        else:
-            partial = 0
-        items.append(("✅", f"Actuals loaded — **{wks}** week(s)"
-                      + (f", ⚠️ **{partial}** partial (don't read as full weeks)"
-                         if partial else ", all full weeks")))
-        if "Actual Contacts" not in sw.columns:
-            items.append(("⚠️", "The ACD export has **no volume columns** — measured "
-                                "CPM, seasonality-derive and reconciliation stay off "
-                                "until it includes them (Real Data → Column mapping)"))
-    else:
-        items.append(("⬜", "**Load actuals** — Real Data page "
-                            "(remembered locations load them automatically)"))
-
-    # 2 — does the plan cover the horizon?
-    # A caller that already computed every LOB's plan this run passes it in
-    # (perf 2026-10-28: the Executive View computed each plan three times).
-    if plans is None or set(plans) != set(st.session_state.lobs):
-        plans = {l: compute_plan(d) for l, d in st.session_state.lobs.items()}
-    short = [l for l, p in plans.items()
-             if float(p["Required FTE"].mean()) > 0 and float(p["Net FTE"].min()) < 0]
-    if not any(float(p["Required FTE"].mean()) > 0 for p in plans.values()):
-        items.append(("⬜", "**No demand entered yet** — set Members (sidebar) and "
-                            "CPM per LOB on Capacity Plan"))
-    elif short:
-        # The fix used to be "see Hiring Advisor". With that page hidden the
-        # honest instruction is the one the planner can actually follow.
-        fix = ("— see Hiring Advisor for the fix"
-               if "Hiring Advisor" not in HIDDEN_PAGES
-               else "— add hiring classes or transfers on Capacity Plan")
-        items.append(("⚠️", f"**{len(short)} LOB(s) run short**: {', '.join(short)} "
-                            f"{fix}"))
-    else:
-        items.append(("✅", "Every LOB covered across the horizon"))
-
-    # 2b — past weeks hindcast on facts: blank attrition in an elapsed week is
-    # "nobody left" (0). A recording lapse must be VISIBLE, never a silent
-    # guess — this is the counterweight that makes blank-past=0 honest.
-    assumed = []
-    for l, d in st.session_state.lobs.items():
-        if float(d["assumptions"].get("starting_hc", 0) or 0) <= 0:
-            continue
-        ros = d["roster"]
-        if "Attrition (actual)" not in ros.columns:
-            continue
-        blank = pd.to_numeric(ros["Attrition (actual)"],
-                              errors="coerce").isna().to_numpy()
-        _passed = _weeks_passed(ros["Week"].tolist())
-        n_ass = int((_passed & blank).sum())
-        # The PT walk only GUESSES when it has a rate to guess with: at the
-        # default 0, blank-elapsed = 0 is the model too, so nothing is hidden.
-        if (float(d["assumptions"].get("annual_attrition_pct_pt", 0.0) or 0.0) > 0
-                and "PT Attrition (actual)" in ros.columns):
-            n_ass += int((_passed & pd.to_numeric(ros["PT Attrition (actual)"],
-                                                  errors="coerce").isna().to_numpy()).sum())
-        if n_ass:
-            assumed.append(f"{l} ({n_ass})")
-    # Start-sync staleness (2026-09-15): the prior year was republished since
-    # this plan's start was taken from it — the nudge the button needs.
-    _ss, _sd = start_sync_status(_plan_year(), st.session_state.get("lobs") or {})
-    if _ss == "stale":
-        items.append(("⚠️", f"**{_sd['prior_year']} moved to v{_sd['current_version']}** since "
-                            f"this plan's start was synced from v{_sd['recorded_version']} — "
-                            f"sidebar → *Sync start from {_sd['prior_year']}*"))
-    elif _ss == "never":
-        items.append(("ℹ️", f"Start counts never synced from {_sd['prior_year']}'s published "
-                            f"plan — sidebar → *Sync start from {_sd['prior_year']}*"))
-    if assumed:
-        items.append(("ℹ️", "**Past weeks with no recorded attrition — treated as "
-                            "0 leavers**: " + ", ".join(assumed)
-                            + ". Confirm nobody left, or record the departures "
-                            "(roster grid → *Productive Exits (actual)*)"))
-
-    # 3 — edit control / publishing state
-    user = st.session_state.user
-    if st.session_state.get("sandbox"):
-        items.append(("", "You're in **Sandbox** — nothing you change is shared"))
-    elif lock and lock.get("user") == user:
-        items.append(("", "You hold **edit control** — publish when you're done"))
-    elif lock and not collab.lock_is_stale(lock):
-        items.append(("", f"**{lock.get('user')}** is editing — you're read-only"))
-    else:
-        items.append(("⬜", "**Take control** (sidebar) to edit the team plan"))
-
-    # 4 — unpublished work?
-    if act:
-        lv = st.session_state.get("loaded_version")
-        try:
-            snap = _cached_snapshot(str(SCENARIO_DIR), act["file"]) or {}
-            # Same test the draft offer uses: bytes, then a migration-aware
-            # diff, so a version saved by older code is not "unpublished".
-            dirty = not engine._draft_is_published(_serialize_lobs(), snap)
-        except Exception:  # noqa: BLE001
-            dirty = False
-        if dirty:
-            items.append(("⚠️", f"**Unpublished changes** vs published v{act['version']}"
-                                " — publish (sidebar) to share them"))
-        else:
-            items.append(("✅", f"Working plan matches published "
-                                f"**v{act['version']}** ({act.get('name','')})"))
-    else:
-        items.append(("⬜", "**Nothing published yet** — publish a first version "
-                            "so the team has a shared plan"))
-
-    st.markdown("\n".join(f"- {icon} {txt}" for icon, txt in items))
-    st.caption("Computed from the live plan and feeds — it updates itself.")
+    it cannot go stale. Not documentation — a status panel. The items are the
+    engine's (`weekly_checklist_items`); the desktop Guide shows the same."""
+    st.markdown("\n".join(f"- {icon} {txt}" for icon, txt in
+                          engine.weekly_checklist_items(plans, HIDDEN_PAGES)))
+    st.caption(engine.CHECKLIST_NOTE)
 
 
 def render_scenario_compare(grain: str, metric: str):
