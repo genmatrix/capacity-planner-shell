@@ -1413,8 +1413,7 @@ with st.sidebar:
                 st.success(st.session_state.pop("_sync_report"))
 
     st.subheader("Membership (all LOBs)")
-    st.caption("One org-wide member base — spreads linearly from start (actual) to "
-               "year-end (forecast). Each LOB applies its own CPM to it.")
+    st.caption(engine.MEMBERSHIP_SIDE_NOTE)
     st.session_state.members_start = st.number_input(
         "Members — start (actual)", 0.0, 50_000_000.0,
         float(st.session_state.get("members_start", 0.0) or 0.0), 1000.0, disabled=RO,
@@ -1818,6 +1817,45 @@ def render_plan_grid(plan: pd.DataFrame, note: str, lob: str | None = None):
                  "required, the headcount walk, staffed and net. Rounded to 3 "
                  "decimals rather than the 1 shown above, so a comparison is "
                  "not chasing display rounding.")
+
+
+def render_membership_tab() -> None:
+    """Month-end membership counts, typed or pasted: months down, a forecast
+    and an actual column per base. The table and its rules are the engine's
+    (`membership_view`, `set_membership_cells`); the desktop draws the same."""
+    mv = engine.membership_view()
+    with brand.section("mem", "Membership by month"):
+        st.caption(mv["help"] + " " + mv["own_help"])
+        said = st.session_state.pop("_membership_said", None)
+        if said:
+            st.warning(said)
+        base = mv["frame"].reset_index(names="Month")
+        edited = stable_editor(
+            base, state_key="membership", width="stretch", num_rows="fixed",
+            hide_index=True, disabled=True if RO else ["Month"],
+            column_config={name: st.column_config.NumberColumn(
+                name, format="localized", min_value=0.0, max_value=engine.MEMBERS_MAX)
+                for name, _b, _k in mv["columns"]})
+        for n in mv["notes"]:
+            st.caption(n)
+        if RO:
+            return
+        cells = []
+        for name, key, kind in mv["columns"]:
+            was = pd.to_numeric(base[name], errors="coerce")
+            now = pd.to_numeric(edited[name], errors="coerce")
+            for i in range(12):
+                a, b = was.iloc[i], now.iloc[i]
+                if (pd.isna(a) and pd.isna(b)) or (pd.notna(a) and pd.notna(b)
+                                                   and float(a) == float(b)):
+                    continue
+                cells.append((key, kind, i, None if pd.isna(b) else float(b)))
+        if cells:
+            changed, refused, replaced = engine.set_membership_cells(cells)
+            if refused or replaced:
+                st.session_state["_membership_said"] = engine.membership_refusal(refused, replaced)
+            if changed or refused:
+                st.rerun()      # the grids on the other tabs were drawn before this one
 
 
 def _week_notes_editor(lob: str, notes: dict) -> None:
@@ -3047,7 +3085,8 @@ else:
     # above the tabs so it is seen whichever one is open.
     if st.session_state.get(f"_grid_said_{view}"):
         st.warning(st.session_state.pop(f"_grid_said_{view}"))
-    tab_plan, tab_inputs, tab_nh = st.tabs(["Plan", "Weekly Inputs", "New-Hire Classes"])
+    tab_plan, tab_inputs, tab_nh, tab_mem = st.tabs(
+        ["Plan", "Weekly Inputs", "New-Hire Classes", "Membership"])
 
     with tab_inputs:
         with brand.section("demand", "Demand — weekly drivers"):
@@ -3080,11 +3119,15 @@ else:
                              "actuals. Read-only. Blank until one of them is used."),
                     "Members": st.column_config.NumberColumn(
                         format="localized",
-                        help="Org-wide FORECAST membership (sidebar start → year-end). "
-                             "Read-only here — the same series for every LOB."),
+                        help="FORECAST membership: the month-end counts on the "
+                             "Membership tab, each held for its month's weeks (or the "
+                             "sidebar start → year-end line when no month is typed). "
+                             "Read-only here."),
                     "Members (actual)": st.column_config.NumberColumn(
                         format="localized", min_value=0.0,
-                        help="Measured membership that week. Blank = use the forecast. "
+                        help="Measured membership that week. A month-end actual on the "
+                             "Membership tab fills its month's weeks and wins over a "
+                             "figure typed here. Blank = use the forecast. "
                              "Org-wide: enter it once and every LOB sees it. Filled "
                              "weeks drive the model AND the measured-CPM readout."),
                     "CPM": st.column_config.NumberColumn(min_value=0.0),
@@ -3110,6 +3153,7 @@ else:
             # Refused cells go back to what they held BEFORE the carry-forward
             # below, so a refused value is never carried either.
             _bad = reject_step(prev_demand, edited_demand, "demand")
+            _bad += engine.reject_month_actuals(prev_demand, edited_demand, lob)
             if _bad:
                 st.session_state[f"_grid_said_{view}"] = rejection_notice(
                     _bad, edited_demand["Week"])
@@ -3427,6 +3471,11 @@ else:
                 st.caption(
                     "Load the ACD export on the Real Data page to reconcile plan vs. actuals "
                     "here — one Plan / Actual / Variance row per metric.")
+
+    # LAST in script order: its st.rerun() must sit below every other grid on
+    # the page, or it would wipe their widget state for the next run.
+    with tab_mem:
+        render_membership_tab()
 
 # Staged plan replacements run HERE — after every widget and grid has copied
 # this run's edits into the plan — so their rescue sees those edits.

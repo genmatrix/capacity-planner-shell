@@ -508,7 +508,8 @@ class Session:
                           for o in whole if o != lob and o in s.lobs},
                 "members_start": s.get("members_start"),
                 "members_end": s.get("members_end"),
-                "members_actual": None if ma is None else ma.copy()}
+                "members_actual": None if ma is None else ma.copy(),
+                "members_monthly": copy.deepcopy(s.get(engine.MEMBERS_MONTHLY_KEY))}
         if lob is not None:
             d = s.lobs[lob]
             snap["frames"] = {k: d[k].copy() for k in ("demand", "roster", "nh")}
@@ -519,6 +520,7 @@ class Session:
         s = self.state
         s.members_start, s.members_end = snap["members_start"], snap["members_end"]
         s["members_actual"] = snap["members_actual"]
+        s[engine.MEMBERS_MONTHLY_KEY] = copy.deepcopy(snap.get("members_monthly"))
         if snap["lob"] is not None and snap["lob"] in s.lobs:
             d = s.lobs[snap["lob"]]
             for k, frame in snap["frames"].items():
@@ -594,6 +596,22 @@ class Session:
             a[key] = value
         self._did(before, field["label"])
         return True
+
+    def membership_view(self) -> dict:
+        return engine.membership_view()
+
+    def set_membership_cells(self, cells) -> tuple[int, int, int]:
+        """Month-end membership counts typed or pasted: [(base, kind, month,
+        value)] → (changed, refused, replaced). One undo step however many cells."""
+        if not self.editable():
+            return 0, 0, 0
+        own = [k for k, _label in engine.membership_bases() if k != engine.MEMBERS_ORG]
+        before = self._snapshot(None, whole=own)
+        changed, refused, replaced = engine.set_membership_cells(cells)
+        if changed:
+            self._did(before, "Membership by month")
+            self.recompute()
+        return changed, refused, replaced
 
     def week_notes_view(self, lob: str | None) -> dict:
         """The notes pinned to weeks: one line's, or every line's on the

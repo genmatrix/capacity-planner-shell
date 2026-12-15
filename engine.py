@@ -167,6 +167,7 @@ def _serialize_lobs() -> dict:
         "members_actual": ([None if v is None or (isinstance(v, float) and np.isnan(v))
                             else float(v) for v in _ma]
                            if _ma is not None else None),
+        "members_monthly": _monthly_or_none(_S().get(MEMBERS_MONTHLY_KEY)),
         "lobs": lobs_payload,
     }
 
@@ -449,8 +450,11 @@ def _float_cols(df: pd.DataFrame, keep_text) -> pd.DataFrame:
 #    change old plans are inert to and old code cannot be handed.
 # Both are stamped on every published version and what-if (collab.BUILD_STAMP)
 # so "two people see different FTE" has an answer: `build_status()`.
-MODEL_REV = 3
+MODEL_REV = 4
 MODEL_REV_NOTES = {
+    4: "membership can be forecast and recorded by month (month-end counts, "
+       "held for every week of that month) instead of a straight line from "
+       "start to year-end",
     3: "a new-hire class can carry a Revised Class Size that replaces its "
        "original size, and an Actual End Date that sets the week it reaches "
        "production",
@@ -1095,6 +1099,9 @@ def _diff_assumptions(lob: str, o: dict, n: dict) -> list[dict]:
     out = []
     for k in sorted(set(o) | set(n)):
         a, b = o.get(k), n.get(k)
+        if k == MEMBERS_MONTHLY_OWN:
+            out += _diff_monthly(lob, "Assumptions", a, b)
+            continue
         if k == WEEK_NOTES_KEY:
             was = week_notes({"assumptions": o})
             now = week_notes({"assumptions": n})
@@ -1136,6 +1143,9 @@ def diff_payloads(old: dict, new: dict) -> list[dict]:
         rows.append({"LOB": "(plan)", "Area": "Plan", "Field": "Members (actual)",
                      "Week": "", "Was": "", "Now": f"{moved} week(s) recorded/changed"})
 
+    rows += _diff_monthly("(plan)", "Plan", old.get(MEMBERS_MONTHLY_KEY),
+                          new.get(MEMBERS_MONTHLY_KEY))
+
     old_lobs, new_lobs = _payload_lobs(old), _payload_lobs(new)
     for lob in sorted(set(old_lobs) | set(new_lobs)):
         if lob not in old_lobs:
@@ -1159,7 +1169,7 @@ def diff_payloads(old: dict, new: dict) -> list[dict]:
 # a snapshot copies THIS list — Restore used a hand-written list that predated
 # members_actual and dropped it (audit 2026-10-14).
 PLAN_PAYLOAD_KEYS = ("n_weeks", "plan_year", "members_start", "members_end",
-                     "members_actual", "lobs")
+                     "members_actual", "members_monthly", "lobs")
 
 
 def _members_actual_from_lobs(lobs: dict) -> np.ndarray | None:
@@ -1338,8 +1348,15 @@ def prepare_payload(p: dict) -> dict:
             except Exception:         # noqa: BLE001
                 raise PayloadError("its membership cannot be read from its "
                                    "weekly inputs") from None
+    mm = _clean_monthly(p.get(MEMBERS_MONTHLY_KEY), "its monthly membership")
+    for name, d in lobs.items():
+        a = d.get("assumptions")
+        if isinstance(a, dict) and a.get(MEMBERS_MONTHLY_OWN) is not None:
+            a[MEMBERS_MONTHLY_OWN] = _clean_monthly(
+                a.get(MEMBERS_MONTHLY_OWN), f"{name}'s monthly membership")
     return {"n_weeks": n, "plan_year": year, "members_actual": ma,
-            "members_start": ms, "members_end": me, "lobs": lobs}
+            "members_start": ms, "members_end": me, "members_monthly": mm,
+            "lobs": lobs}
 
 
 def _apply_payload(p: dict):
@@ -1357,6 +1374,7 @@ def _apply_payload(p: dict):
     _S()["members_actual"] = prep["members_actual"]
     _S().members_start = prep["members_start"]
     _S().members_end = prep["members_end"]
+    _S()[MEMBERS_MONTHLY_KEY] = prep["members_monthly"]
     _S().lobs = prep["lobs"]
     _purge_assumption_widgets()
 
@@ -1956,39 +1974,394 @@ def _lob_owns_members(a: dict | None) -> bool:
     return bool((a or {}).get("members_own"))
 
 
+# ---- membership by month (2026-12-15) -------------------------------------------------
+# Membership is handed to the team as MONTH-END counts — a forecast built on
+# marketing's growth initiatives, and later the actual — never weekly. A month's
+# figure is held for every week of that month (the week's Wednesday decides the
+# month, the rule every other monthly figure in the app uses), so weekly calls
+# per member divides by the count the month is expected to land on.
+MEMBERS_MONTHLY_KEY = "members_monthly"          # plan level: the org-wide base
+MEMBERS_MONTHLY_OWN = "members_monthly_own"      # a line with its own base (assumption)
+MEMBERS_ORG = "(org)"
+MEMBERS_ORG_LABEL = "Org-wide"
+MEMBERS_KINDS = ("forecast", "actual")
+MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+MEMBERS_MAX = 50_000_000.0
+
+
+def _blank_monthly() -> dict:
+    return {k: [None] * 12 for k in MEMBERS_KINDS}
+
+
+def _clean_monthly(raw, what: str = "its monthly membership") -> dict | None:
+    """A stored monthly table as {forecast: [12], actual: [12]} of float or
+    None. None when there is none. Text is refused and named, never guessed."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise PayloadError(f"{what} is not a table of months")
+    out = _blank_monthly()
+    for kind in MEMBERS_KINDS:
+        vals = raw.get(kind)
+        if vals is None:
+            continue
+        if not isinstance(vals, (list, tuple)) or len(vals) != 12:
+            raise PayloadError(f"{what} does not hold twelve {kind} months")
+        for i, v in enumerate(vals):
+            if v is None:
+                continue
+            f = _payload_number(v, f"{what} ({kind}, {MONTH_NAMES[i]})")
+            if np.isinf(f):
+                raise PayloadError(f"{what} ({kind}, {MONTH_NAMES[i]}) is not a count")
+            out[kind][i] = None if np.isnan(f) else float(f)
+    return out
+
+
+def _monthly_or_none(raw) -> dict | None:
+    """As the payload stores it: None when no month is filled."""
+    try:
+        m = _clean_monthly(raw)
+    except PayloadError:
+        return None
+    if m is None or not any(v is not None for k in MEMBERS_KINDS for v in m[k]):
+        return None
+    return m
+
+
+def members_monthly(base: str = MEMBERS_ORG) -> dict:
+    """The monthly table of one membership base (a detached copy): the
+    org-wide one, or a line's own."""
+    if base == MEMBERS_ORG:
+        raw = _S().get(MEMBERS_MONTHLY_KEY)
+    else:
+        raw = ((_S().lobs.get(base) or {}).get("assumptions") or {}).get(MEMBERS_MONTHLY_OWN)
+    return _monthly_or_none(raw) or _blank_monthly()
+
+
+def week_months(weeks) -> np.ndarray:
+    """0..11 for each plan week: the month its Wednesday is in."""
+    return np.array([week_owner_date(w).month - 1 for w in weeks], dtype=int)
+
+
+def monthly_forecast_weeks(fc12, start: float, months: np.ndarray) -> np.ndarray | None:
+    """Weekly forecast membership from month-end figures: each week carries
+    its month's figure. A blank month carries the last month typed before it;
+    months before the first one typed carry `start`. None when no month is
+    typed at all (the caller keeps the start → year-end line)."""
+    if fc12 is None or not any(v is not None for v in fc12):
+        return None
+    filled, last = [], float(start or 0.0)
+    for v in fc12:
+        if v is not None:
+            last = float(v)
+        filled.append(last)
+    return np.round(np.asarray(filled, dtype=float)[months], 0)
+
+
+def monthly_actual_weeks(act12, months: np.ndarray, weekly) -> np.ndarray:
+    """The recorded weekly series with each month's recorded month-end count
+    laid over its weeks. Weeks of a month with no monthly actual keep what
+    they held."""
+    out = np.asarray(weekly, dtype=float).copy()
+    if act12 is not None:
+        for m, v in enumerate(act12):
+            if v is not None:
+                out[months == m] = float(v)
+    return out
+
+
+def members_year_end(base: str = MEMBERS_ORG) -> float:
+    """What the plan expects to end the year on: December's forecast when
+    months are typed (the last one typed, carried), else the year-end figure."""
+    if base == MEMBERS_ORG:
+        start, end = _S().get("members_start", 0.0), _S().get("members_end", 0.0)
+    else:
+        a = (_S().lobs.get(base) or {}).get("assumptions") or {}
+        start, end = a.get("members_start_own", 0.0), a.get("members_end_own", 0.0)
+    return _year_end_of(start, end, members_monthly(base))
+
+
+def _year_end_of(start, end, monthly) -> float:
+    """Year-end forecast of any stored base: December's month-end figure when
+    months are typed (the last one typed, carried), else the year-end figure."""
+    m = _monthly_or_none(monthly) or _blank_monthly()
+    w = monthly_forecast_weeks(m["forecast"], float(start or 0.0), np.array([11]))
+    return float(end or 0.0) if w is None else float(w[0])
+
+
+def _diff_monthly(lob: str, area: str, old, new) -> list[dict]:
+    """One change-log row per month whose forecast or recorded count moved."""
+    o = _monthly_or_none(old) or _blank_monthly()
+    n = _monthly_or_none(new) or _blank_monthly()
+    return [{"LOB": lob, "Area": area, "Field": f"Members ({kind}) — {MONTH_NAMES[i]}",
+             "Week": "", "Was": _fmt_cell(o[kind][i]), "Now": _fmt_cell(n[kind][i])}
+            for kind in MEMBERS_KINDS for i in range(12)
+            if not _cells_equal(o[kind][i], n[kind][i])]
+
+
 def apply_global_members() -> None:
-    """Membership is org-wide BY DEFAULT: one start (actual) → year-end
-    (forecast) spread, shared by every LOB, so per-LOB CPM is the only demand
-    differentiator between lines of business.
+    """Membership is org-wide BY DEFAULT: one series shared by every LOB, so
+    per-LOB CPM is the only demand differentiator between lines of business.
+
+    The forecast is the MONTHLY table when any month is typed (month-end
+    counts, each held for its month's weeks — `monthly_forecast_weeks`), else
+    the start (actual) → year-end (forecast) line it always was, so a plan
+    with no monthly figures computes exactly what it did.
 
     A LOB can OPT OUT (`members_own`, 2026-08-24 — SMB runs on its own
-    business-membership count): its Members column spreads from its OWN
-    start/end, and its "Members (actual)" column is its own history — never
-    mirrored in, never mirrored out.
+    business-membership count): its Members column comes from its OWN monthly
+    table or start/end, and its "Members (actual)" column is its own history —
+    never mirrored in, never mirrored out.
 
-    For sharing LOBs, "Members (actual)" — the weekly measured membership —
-    is org-wide too: entered in one LOB's grid and mirrored into every
-    sharing LOB here, so the model always sees ONE membership history."""
+    For sharing LOBs, "Members (actual)" is org-wide too: mirrored into every
+    sharing LOB here, so the model always sees ONE membership history. A
+    month's recorded count is laid over that month's weeks."""
     n = _S().n_weeks
     ms = float(_S().get("members_start", 0.0) or 0.0)
     me = float(_S().get("members_end", 0.0) or 0.0)
-    members = np.round(np.linspace(ms, me, n), 0)
     actual = _S().get("members_actual")
     if actual is None or len(actual) != n:
         actual = np.full(n, np.nan)
+    months = members = None
     for d in _S().lobs.values():
         dem = d["demand"]
         if len(dem) != n:
             continue
+        if months is None:
+            months = week_months(dem["Week"].tolist())
+            org = members_monthly()
+            members = monthly_forecast_weeks(org["forecast"], ms, months)
+            if members is None:
+                members = np.round(np.linspace(ms, me, n), 0)
+            actual = monthly_actual_weeks(org["actual"], months, actual)
         a = d.get("assumptions") or {}
         if _lob_owns_members(a):
-            dem["Members"] = np.round(np.linspace(
-                float(a.get("members_start_own", 0.0) or 0.0),
-                float(a.get("members_end_own", 0.0) or 0.0), n), 0)
+            own = _monthly_or_none(a.get(MEMBERS_MONTHLY_OWN)) or _blank_monthly()
+            os_ = float(a.get("members_start_own", 0.0) or 0.0)
+            w = monthly_forecast_weeks(own["forecast"], os_, months)
+            dem["Members"] = (w if w is not None else np.round(np.linspace(
+                os_, float(a.get("members_end_own", 0.0) or 0.0), n), 0))
+            if "Members (actual)" in dem.columns and any(v is not None for v in own["actual"]):
+                dem["Members (actual)"] = monthly_actual_weeks(
+                    own["actual"], months,
+                    pd.to_numeric(dem["Members (actual)"], errors="coerce").to_numpy(dtype=float))
             continue                       # its actuals column stays ITS OWN
         dem["Members"] = members
         dem["Members (actual)"] = actual
     _S()["members_actual"] = actual
+
+
+MEMBERSHIP_HELP = (
+    "Type or paste the **month-end** membership counts you are given. Each "
+    "figure is used for every week of its month (a week belongs to the month "
+    "its Wednesday is in). **Forecast** drives the plan; an **actual** replaces "
+    "the forecast for its month and is what measured calls per member divides by.")
+MEMBERSHIP_SIDE_NOTE = (
+    "One org-wide member base; each LOB applies its own CPM to it. Month-end "
+    "counts go on Capacity Plan → Membership. These two figures are used only "
+    "where no month is typed: a straight line from start to year-end.")
+MEMBERSHIP_OWN_HELP = (
+    "A line appears here with its own columns when **Own membership base** is "
+    "ticked in its assumptions; every other line uses Org-wide.")
+
+
+def membership_bases() -> list[tuple[str, str]]:
+    """(key, label): the org-wide base, then each line with its own count."""
+    return [(MEMBERS_ORG, MEMBERS_ORG_LABEL)] + [
+        (name, name) for name, d in _S().lobs.items()
+        if _lob_owns_members(d.get("assumptions"))]
+
+
+def membership_view() -> dict:
+    """The Membership table both apps draw: months down, a forecast and an
+    actual column per base. `columns` maps each column to (base, kind)."""
+    cols, data, notes = [], {}, []
+    for key, label in membership_bases():
+        m = members_monthly(key)
+        for kind in MEMBERS_KINDS:
+            name = f"{label} — {kind}"
+            cols.append((name, key, kind))
+            data[name] = [np.nan if v is None else float(v) for v in m[kind]]
+        if key == MEMBERS_ORG:
+            start, end = _S().get("members_start", 0.0), _S().get("members_end", 0.0)
+        else:
+            a = _S().lobs[key]["assumptions"]
+            start, end = a.get("members_start_own", 0.0), a.get("members_end_own", 0.0)
+        start, end = float(start or 0.0), float(end or 0.0)
+        typed = [i for i, v in enumerate(m["forecast"]) if v is not None]
+        if not typed:
+            notes.append(f"**{label}**: no monthly forecast yet — the plan runs a straight "
+                         f"line from the start figure ({start:,.0f}) to the year-end "
+                         f"figure ({end:,.0f}) in the assumptions.")
+        elif len(typed) < 12:
+            bits = []
+            if typed[0] > 0:
+                bits.append(f"the months before {MONTH_NAMES[typed[0]]} use the start "
+                            f"figure ({start:,.0f})")
+            if any(i not in typed for i in range(typed[0], 12)):
+                bits.append("a blank month carries the last month typed before it")
+            notes.append(f"**{label}**: " + "; ".join(bits) + ".")
+    frame = pd.DataFrame(data, index=MONTH_NAMES, dtype=float)
+    return {"frame": frame, "columns": cols, "notes": notes,
+            "help": MEMBERSHIP_HELP, "own_help": MEMBERSHIP_OWN_HELP}
+
+
+def parse_members_value(text) -> tuple[bool, float | None]:
+    """A typed or pasted month-end count → (accepted, value). Blank clears.
+    A negative, text or an impossible size is refused, never turned positive."""
+    if text is None or (isinstance(text, float) and np.isnan(text)):
+        return True, None
+    if isinstance(text, str):
+        t = text.strip().replace(",", "")
+        if t == "":
+            return True, None
+        try:
+            v = float(t)
+        except ValueError:
+            return False, None
+    else:
+        try:
+            v = float(text)
+        except (TypeError, ValueError):
+            return False, None
+    if not np.isfinite(v) or v < 0 or v > MEMBERS_MAX:
+        return False, None
+    return True, v
+
+
+def set_membership_cells(cells) -> tuple[int, int, int]:
+    """[(base, kind, month 0..11, value or text)] → (changed, refused,
+    replaced). The weekly series are rebuilt once. Clearing a month's actual
+    also clears the weeks it had filled, so the forecast is used for them
+    again. `replaced` counts weekly figures (typed on Weekly Inputs before)
+    that a month's actual has just taken the place of — said, never silent."""
+    changed = refused = replaced = 0
+    months = None
+    for base, kind, month, value in cells:
+        ok, v = parse_members_value(value)
+        if not ok or kind not in MEMBERS_KINDS or not (0 <= int(month) < 12):
+            refused += 1
+            continue
+        if base == MEMBERS_ORG:
+            holder, key = _S(), MEMBERS_MONTHLY_KEY
+            cur = _monthly_or_none(holder.get(key)) or _blank_monthly()
+        elif base in _S().lobs:
+            holder, key = _S().lobs[base]["assumptions"], MEMBERS_MONTHLY_OWN
+            cur = _monthly_or_none(holder.get(key)) or _blank_monthly()
+        else:
+            refused += 1
+            continue
+        if _cells_equal(cur[kind][int(month)], v):
+            continue
+        cur[kind][int(month)] = v
+        holder[key] = cur
+        changed += 1
+        if kind == "actual":
+            first = next(iter(_S().lobs.values()), None)
+            if first is None:
+                continue
+            if months is None:
+                months = week_months(first["demand"]["Week"].tolist())
+            hit = months == int(month)
+            if v is not None:
+                held = (_S().get("members_actual") if base == MEMBERS_ORG else
+                        pd.to_numeric(_S().lobs[base]["demand"].get("Members (actual)"),
+                                      errors="coerce").to_numpy(dtype=float)
+                        if "Members (actual)" in _S().lobs[base]["demand"].columns else None)
+                if held is not None and len(held) == len(hit):
+                    h = np.asarray(held, dtype=float)[hit]
+                    replaced += int((~np.isnan(h) & (h != float(v))).sum())
+                continue
+            if base == MEMBERS_ORG:
+                ma = _S().get("members_actual")
+                if ma is not None and len(ma) == len(hit):
+                    ma = np.asarray(ma, dtype=float).copy()
+                    ma[hit] = np.nan
+                    _S()["members_actual"] = ma
+            else:
+                dem = _S().lobs[base]["demand"]
+                if "Members (actual)" in dem.columns and len(dem) == len(hit):
+                    col = pd.to_numeric(dem["Members (actual)"], errors="coerce").to_numpy(dtype=float).copy()
+                    col[hit] = np.nan
+                    dem["Members (actual)"] = col
+    if changed:
+        apply_global_members()
+    return changed, refused, replaced
+
+
+def membership_refusal(refused: int, replaced: int = 0) -> str:
+    """What to tell the planner after a membership edit. "" when nothing."""
+    bits = []
+    if refused:
+        bits.append(f"{refused} cell(s) were not a count between 0 and {MEMBERS_MAX:,.0f} "
+                    "and were left as they were.")
+    if replaced:
+        bits.append(f"The month-end actual took the place of {replaced} weekly figure(s) "
+                    "typed on Weekly Inputs; clearing the month leaves those weeks blank.")
+    return " ".join(bits)
+
+
+MONTH_ACTUAL_WHY = "this month's actual is set on the Membership tab"
+
+
+def month_actual_locked(lob_d: dict) -> np.ndarray:
+    """True for each week whose month has a recorded month-end count in this
+    line's membership base: the monthly figure is the one used there, so a
+    weekly figure cannot be typed over it."""
+    dem = lob_d["demand"]
+    own = _lob_owns_members(lob_d.get("assumptions"))
+    raw = ((lob_d.get("assumptions") or {}).get(MEMBERS_MONTHLY_OWN) if own
+           else _S().get(MEMBERS_MONTHLY_KEY))
+    m = _monthly_or_none(raw)
+    if m is None or not any(v is not None for v in m["actual"]):
+        return np.zeros(len(dem), dtype=bool)
+    months = week_months(dem["Week"].tolist())
+    return np.array([m["actual"][k] is not None for k in months], dtype=bool)
+
+
+def reject_month_actuals(prev: pd.DataFrame, edited: pd.DataFrame, lob_d: dict) -> list:
+    """The browser grid's half of that rule (the desktop's is in
+    `apply_grid_edits`): a changed `Members (actual)` cell in a locked week is
+    put back, in place. Returns `reject_step`'s shape."""
+    col = "Members (actual)"
+    if col not in edited.columns or col not in prev.columns or len(prev) != len(edited):
+        return []
+    locked = month_actual_locked(lob_d)
+    if len(locked) != len(edited) or not locked.any():
+        return []
+    new = pd.to_numeric(edited[col], errors="coerce").to_numpy(dtype=float).copy()
+    old = pd.to_numeric(prev[col], errors="coerce").to_numpy(dtype=float)
+    bad = locked & ~((new == old) | (np.isnan(new) & np.isnan(old)))
+    out = [(int(i), col, float(new[i]), MONTH_ACTUAL_WHY) for i in np.flatnonzero(bad)]
+    if out:
+        new[bad] = old[bad]
+        edited[col] = new
+    return out
+
+
+def membership_problems(payload_or_none=None) -> list[str]:
+    """Months ALREADY stored outside 0..MEMBERS_MAX (a hand-edited or damaged
+    file — entry refuses them). Named, never rewritten; Publish is held."""
+    if payload_or_none is None:
+        tables = [(MEMBERS_ORG_LABEL, _S().get(MEMBERS_MONTHLY_KEY))] + [
+            (n, (d.get("assumptions") or {}).get(MEMBERS_MONTHLY_OWN)) for n, d in _S().lobs.items()]
+    else:
+        tables = [(MEMBERS_ORG_LABEL, payload_or_none.get(MEMBERS_MONTHLY_KEY))] + [
+            (n, ((d or {}).get("assumptions") or {}).get(MEMBERS_MONTHLY_OWN))
+            for n, d in (payload_or_none.get("lobs") or {}).items()]
+    out = []
+    for label, raw in tables:
+        m = _monthly_or_none(raw)
+        if m is None:
+            continue
+        for kind in MEMBERS_KINDS:
+            bad = [MONTH_NAMES[i] for i, v in enumerate(m[kind])
+                   if v is not None and not (0 <= v <= MEMBERS_MAX)]
+            if bad:
+                out.append(f"{label}: monthly membership ({kind}) is below 0 or impossibly "
+                           f"large in {', '.join(bad)} — correct it on the Membership tab")
+    return out
 
 
 def capture_members_actual(edited: pd.DataFrame) -> bool:
@@ -3675,7 +4048,10 @@ def roll_over_plan(cpm_seed: dict | None = None) -> None:
         if _lob_owns_members(a):
             # Same carry rule as the org-wide pair: year-end becomes the new
             # start, and the planner enters the new year-end target.
-            a["members_start_own"] = float(a.get("members_end_own", 0.0) or 0.0)
+            a["members_start_own"] = members_year_end(name)
+            a["members_end_own"] = a["members_start_own"]
+        a.pop(MEMBERS_MONTHLY_OWN, None)           # months belong to their year,
+        #                                            whether or not the line uses them now
         new_lobs[name] = {
             "demand": new_dem, "roster": new_ros,
             "nh": pd.DataFrame(nh_rows, columns=list(nh.columns)),
@@ -3684,9 +4060,10 @@ def roll_over_plan(cpm_seed: dict | None = None) -> None:
     _S().lobs = new_lobs
     _S().plan_year = yr + 1
     _S().n_weeks = n
-    me = float(_S().get("members_end", 0.0) or 0.0)
+    me = members_year_end()          # December's forecast when months were typed
     _S().members_start = me
     _S().members_end = me   # planner enters the new year-end forecast
+    _S()[MEMBERS_MONTHLY_KEY] = None   # months belong to their year
     _S().loaded_version = None   # unpublished until the team publishes it
     _S()["members_actual"] = None   # new year: no actuals yet
     _purge_assumption_widgets()
@@ -6452,6 +6829,19 @@ def _member_variant_payload(me_new: float) -> dict:
     ms = float(p["members_start"] or 0.0)
     members = np.round(np.linspace(ms, float(me_new), n), 0)
     lobs = _payload_lobs(p)
+    mm = _monthly_or_none(p.get(MEMBERS_MONTHLY_KEY))
+    first = next(iter(lobs.values()), None)
+    if mm is not None and any(v is not None for v in mm["forecast"]) and first is not None:
+        # Monthly figures keep their SHAPE: the growth above the start figure
+        # is scaled so December lands on the new target.
+        cur = _year_end_of(ms, p.get("members_end"), mm)
+        span = cur - ms
+        mm["forecast"] = [None if v is None else float(max(0.0, round(
+            ms + (v - ms) * (float(me_new) - ms) / span if abs(span) > 1e-9
+            else v + (float(me_new) - cur)))) for v in mm["forecast"]]
+        p[MEMBERS_MONTHLY_KEY] = mm
+        members = monthly_forecast_weeks(
+            mm["forecast"], ms, week_months(first["demand"]["Week"].tolist()))
     for d in lobs.values():
         # An own-base LOB is untouched by an ORG-membership what-if — its
         # demand runs on its own count, which this scenario does not vary.
@@ -6512,7 +6902,7 @@ def _scenario_frames(payload) -> tuple[dict, dict]:
             "plan_year": plan_year(),
             "n_weeks": int(_S().n_weeks),
             "members_start": float(_S().get("members_start", 0.0) or 0.0),
-            "members_end": float(_S().get("members_end", 0.0) or 0.0)}
+            "members_end": members_year_end()}
     lobs = _payload_lobs(payload)
     ms, me = payload.get("members_start"), payload.get("members_end")
     if ms is None or me is None:       # pre-members-driver snapshots
@@ -6522,7 +6912,8 @@ def _scenario_frames(payload) -> tuple[dict, dict]:
         me = float(m.iloc[-1]) if m is not None else 0.0
     return lobs, {"plan_year": _payload_year(payload),
                   "n_weeks": int(payload["n_weeks"]),
-                  "members_start": float(ms or 0.0), "members_end": float(me or 0.0)}
+                  "members_start": float(ms or 0.0),
+                  "members_end": _year_end_of(ms, me, payload.get(MEMBERS_MONTHLY_KEY))}
 
 
 def _budget_headline(long: pd.DataFrame, order: list) -> dict:
@@ -6564,7 +6955,7 @@ def budget_rollup(grain: str, metric: str) -> dict | None:
         return None
     S = _S()
     ms = float(S.get("members_start", 0.0) or 0.0)
-    me = float(S.get("members_end", 0.0) or 0.0)
+    me = members_year_end()
     cpm_bits = []
     for lob, d in S.lobs.items():
         c = pd.to_numeric(d["demand"]["CPM"], errors="coerce")
@@ -6799,7 +7190,7 @@ def member_variant_seed() -> dict | None:
     (or no lines) to vary yet."""
     S = _S()
     ms = float(S.get("members_start", 0.0) or 0.0)
-    me = float(S.get("members_end", 0.0) or 0.0)
+    me = members_year_end()
     if ms <= 0 or not S.get("lobs"):
         return None
     seed = me if me > 0 else ms
@@ -6966,7 +7357,8 @@ def _cached_snapshot(scen_dir: str, fname: str):
 def _draft_is_published(payload: dict, snap: dict | None) -> bool:
     """True when a draft holds nothing a planner typed beyond the plan it sits
     on (the active snapshot, or the fresh session when nothing is published)."""
-    keys = ("n_weeks", "plan_year", "members_start", "members_end", "lobs")
+    keys = ("n_weeks", "plan_year", "members_start", "members_end",
+            MEMBERS_MONTHLY_KEY, "lobs")
     # Compare against the ACTIVE SNAPSHOT FILE, not a re-serialized session:
     # both draft and snapshot were written from live frames, so they're
     # string-comparable; frames reloaded from JSON re-serialize with dtype
@@ -7198,11 +7590,14 @@ def _prior_year_end_cached(scen_dir: str, fname: str, prior_year: int) -> dict:
         out[name] = {"ft": float(plan["Prod HC — FT"].iloc[-1]),
                      "pt": float(plan["Prod HC — PT"].iloc[-1]),
                      "own": _lob_owns_members(a),
-                     "members_end_own": float(a.get("members_end_own", 0.0) or 0.0),
+                     "members_end_own": _year_end_of(a.get("members_start_own"),
+                                                     a.get("members_end_own"),
+                                                     a.get(MEMBERS_MONTHLY_OWN)),
                      "loa": float(loa_last) if pd.notna(loa_last) else 0.0,
                      "classes": straddling_class_rows(d["nh"], d["demand"]["Week"].tolist(),
                                                       new_week0)}
-    m_end = float(snap.get("members_end", 0.0) or 0.0)
+    m_end = _year_end_of(snap.get("members_start"), snap.get("members_end"),
+                         snap.get(MEMBERS_MONTHLY_KEY))
     ma = snap.get("members_actual") or []
     last_actual = ma[-1] if ma else None
     return {"lobs": out,
@@ -9634,6 +10029,10 @@ def init_state(n_weeks: int):
     _S().n_weeks = n_weeks
     _S()["_safe_payload"] = None
     _mark_safe()                               # a fresh scaffold: nothing typed yet
+    # A blank plan carries nothing recorded or forecast by month from the
+    # plan it replaces (a year switch to an unstarted year lands here).
+    _S()[MEMBERS_MONTHLY_KEY] = None
+    _S()["members_actual"] = None
     mapped = _mapped_blank_lobs(n_weeks)
     if mapped:
         # Real mapped LOBs, blank for the planner to fill with CPM per LOB.
@@ -9992,8 +10391,11 @@ def plan_input_problems(lobs_or_payload=None) -> list[str]:
         why = payload_damage(src, compute=False, strict=False)
         if why:
             return [f"the plan cannot be read: {why}"]
+        _months = membership_problems(src)
         src = _payload_lobs(json.loads(json.dumps(src, default=str)))
-    out = []
+    else:
+        _months = membership_problems() if lobs_or_payload is None else []
+    out = list(_months)
     for name, lob in (src or {}).items():
         if isinstance(lob, dict) and isinstance(lob.get("demand"), pd.DataFrame) \
                 and "AHT (sec)" in lob["demand"].columns:
@@ -10121,8 +10523,16 @@ def apply_grid_edits(lob: dict, kind: str, changes, *, explicit: bool = False) -
     edited = _float_cols(prev.reset_index(drop=True).copy(), TEXT_GRID_COLS)
     weeks = lob["demand"]["Week"].astype(str).tolist() if kind == "nh" else None
     rejected, applied, touched = [], 0, {}
+    locked = month_actual_locked(lob) if kind == "demand" else None
     for row, col, value in changes:
         row = int(row)
+        if (locked is not None and col == "Members (actual)" and 0 <= row < len(locked)
+                and locked[row]):
+            ok, parsed, _w = parse_grid_value(kind, col, value, weeks)
+            old = edited.at[row, col] if col in edited.columns else np.nan
+            if not (ok and ((parsed is None and pd.isna(old)) or parsed == old)):
+                rejected.append((row, col, value, MONTH_ACTUAL_WHY))
+            continue
         if col not in edited.columns or row < 0 or (kind != "nh" and row >= len(edited)):
             rejected.append((row, col, value, "outside the grid"))
             continue
@@ -11098,7 +11508,7 @@ def _ev_health(scope: str | None) -> list[str]:
         bits.append(f"⚠️ feed auto-load hit **{len(_S()['_feed_errors'])}"
                     f"** error(s) — open {_real_data(False)} for details")
     ms = float(_S().get("members_start", 0) or 0)
-    me = float(_S().get("members_end", 0) or 0)
+    me = members_year_end()
     bits.append(f"Member base **{ms:,.0f} → {me:,.0f}**")
     return bits
 

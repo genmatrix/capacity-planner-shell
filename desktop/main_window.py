@@ -35,6 +35,7 @@ from .scenariopage import ScenarioPage
 from .changelogpage import ChangeLogPage
 from .realdatapage import RealDataPage
 from .guidepage import GuidePage
+from .membership import MembershipTab
 from .shrinkagepage import ShrinkagePage
 from .charts import AttritionTrendChart, DemandSupplyChart, MonthBarsChart, basis_note
 from .execview import ExecView
@@ -584,6 +585,8 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(plan_tab, "Plan")
         self.tabs.addTab(inputs, "Weekly inputs")
         self.tabs.addTab(nh_tab, "New-hire classes")
+        self.membership_tab = MembershipTab(self.session, on_change=self.after_edit)
+        self.tabs.addTab(self.membership_tab, "Membership")
         self.tabs.addTab(recon_tab, "Reconciliation")
         self.tabs.addTab(attr_tab, "Attrition")
         self.panel = AssumptionsPanel(self.session)
@@ -1302,6 +1305,7 @@ class MainWindow(QMainWindow):
         self.refresh_capacity_view()
         self.refresh_class_budget()
         self.refresh_breakdown()
+        self.membership_tab.refresh()
         h = self.session.headline(lob)
         known = h["worst_net"] == h["worst_net"]        # NaN: no week's requirement is known
         self.tiles["avg_required"].setText(f"{h['avg_required']:.1f}" if known else "—")

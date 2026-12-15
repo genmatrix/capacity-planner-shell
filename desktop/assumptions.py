@@ -29,6 +29,9 @@ class AssumptionsPanel(QScrollArea):
         outer.setContentsMargins(12, 10, 12, 10)
 
         outer.addWidget(QLabel("Membership (all LOBs)", objectName="section"))
+        _note = QLabel(engine.MEMBERSHIP_SIDE_NOTE, objectName="caption")
+        _note.setWordWrap(True)
+        outer.addWidget(_note)
         self.plan_form = self._form()
         outer.addLayout(self.plan_form)
         self.title = QLabel("Assumptions", objectName="section")
