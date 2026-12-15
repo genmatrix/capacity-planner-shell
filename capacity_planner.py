@@ -3442,12 +3442,19 @@ elif page == "Change log":
     render_changelog_page()
 elif view == CONSOLIDATED:
     st.header("Consolidated — all LOBs")
-    plan = consolidated_view(st.session_state.lobs)
+    _cplans = {n: compute_plan(d) for n, d in st.session_state.lobs.items()}
+    plan = consolidated_view(st.session_state.lobs, _cplans)
+    _cn = engine.consolidated_notes(st.session_state.lobs, _cplans)
+    if _cn["warning"]:
+        st.warning(_cn["warning"])
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Avg Required FTE", f"{plan['Required FTE'].mean():.1f}")
-    c2.metric("Avg Staffed FTE", f"{plan['Staffed FTE'].mean():.1f}")
-    c3.metric("Worst-Week Net FTE", f"{plan['Net FTE'].min():+.1f}")
-    c4.metric("Weeks Understaffed", int((plan["Net FTE"] < 0).sum()))
+    _ch = engine.consolidated_headline(plan)
+    c1.metric("Avg Required FTE", _ch["avg_required"])
+    c2.metric("Avg Staffed FTE", _ch["avg_staffed"])
+    c3.metric("Worst-Week Net FTE", _ch["worst_net"])
+    c4.metric("Weeks Understaffed", _ch["weeks_short"])
+    if _cn["exposure"]:
+        st.markdown(_cn["exposure"])
     plan_chart_with_benchmarks(plan, None)
 
     st.subheader("Net FTE by LOB")
@@ -3712,7 +3719,7 @@ else:
                     "Class Start Week": st.column_config.SelectboxColumn(
                         options=lob["demand"]["Week"].tolist()),
                     "Class Size": st.column_config.NumberColumn(
-                        min_value=0.0, format="%.0f",
+                        min_value=0.0, format="plain",   # a carried class can be 13.5
                         help="How many people start the class. A row with no size is "
                              "ignored until you fill it in."),
                     engine.CLASS_REVISED_COL: st.column_config.NumberColumn(
@@ -3772,11 +3779,10 @@ else:
                       "class graduates.")
             _dp = engine.class_date_problems(lob["nh"], lob["demand"]["Week"].tolist())
             if _dp:
-                st.warning(
-                    f"**{len(_dp)} Actual End Date(s) are not being used** — "
-                    + "; ".join(_dp[:4]) + ("; …" if len(_dp) > 4 else "")
-                    + ". Those classes still graduate after their training and "
-                      "coaching weeks.")
+                st.warning(engine.class_date_notice(_dp))
+            _rp = engine.class_record_problems(lob["nh"], lob["demand"]["Week"].tolist())
+            if _rp:
+                st.warning(engine.class_record_notice(_rp))
             _ig = _incomplete_classes(lob["nh"])
             if _ig:
                 st.warning(
@@ -3787,7 +3793,7 @@ else:
                       "then they add no headcount, which is deliberate: a class "
                       "with no training length would otherwise graduate the week "
                       "it starts.")
-            _wash = measured_nh_washout(lob["nh"])
+            _wash = measured_nh_washout(lob["nh"], lob["assumptions"].get("carried_classes"))
             if _wash is not None:
                 _act, _plan, _cls, _size = _wash
                 st.caption(
@@ -3799,6 +3805,17 @@ else:
             # The headcount budget beside the classes, for ALL lines added up:
             # the Budget page's own comparison, so the two cannot disagree.
             _cb = engine.class_budget_view()
+            # Where each class stands and when it reaches production — read
+            # only, the engine's own stage rule. Under the grid, not above it:
+            # the grid's edit lands during this run, so anything drawn above
+            # it would be one edit behind.
+            _cs = engine.class_status_view(lob["nh"], lob["demand"]["Week"].tolist(),
+                                           budget=_cb)
+            if len(_cs["table"]):
+                st.markdown(_cs["summary"])
+                st.dataframe(_cs["table"], width="stretch", hide_index=True,
+                             key=f"nh_status_{view}",
+                             height=35 * (min(len(_cs["table"]), 8) + 1) + 3)
             st.markdown(f"**{_cb['title']}**")
             st.markdown(_cb["text"])
 

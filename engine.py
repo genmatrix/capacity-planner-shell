@@ -282,6 +282,76 @@ def class_stage_weeks(r, weeks: list[str], idx: dict) -> tuple[int, int, int] | 
     return s0, min(s0 + tr_i, grad), grad
 
 
+def _class_label(r, idx: dict | None = None) -> str:
+    start = r.get("Class Start Week")
+    if start is None or (isinstance(start, float) and pd.isna(start)) or str(start).strip() == "":
+        return "no start week"
+    return week_words(start) if (idx is None or start in idx) else str(start)
+
+
+def class_contradiction(r) -> str | None:
+    """Why a class row contradicts itself, or None. These are records that
+    cannot both be true, so no figure is taken from the pair: a cancelled
+    class that graduated people, more graduates than the class had, a
+    negative size or graduate count. Nothing is rewritten — the planner
+    reconciles it, and Publish waits (`plan_input_problems`)."""
+    raw = pd.to_numeric(r.get("Class Size"), errors="coerce")
+    rev = pd.to_numeric(r.get(CLASS_REVISED_COL), errors="coerce")
+    grads = pd.to_numeric(r.get("Actual Grads"), errors="coerce")
+    for name, v in (("Class Size", raw), (CLASS_REVISED_COL, rev), ("Actual Grads", grads)):
+        if pd.notna(v) and float(v) < 0:
+            return f"{name} is {float(v):g} — it cannot be negative"
+    size = class_size(r)
+    if pd.notna(grads) and float(grads) > 0:
+        if pd.notna(rev) and float(rev) == 0:
+            return (f"it is cancelled (Revised Class Size 0) but records {float(grads):g} "
+                    "graduate(s) — clear one of the two")
+        if pd.notna(size) and float(grads) > float(size) + 1e-9:
+            return (f"{float(grads):g} graduates recorded from a class of {float(size):g} — "
+                    "raise Revised Class Size or correct Actual Grads")
+    return None
+
+
+def class_record_problems(nh: pd.DataFrame, weeks: list[str] | None = None) -> list[str]:
+    """Class rows that contradict themselves (see `class_contradiction`), one
+    line each, in the words both apps show."""
+    out = []
+    if nh is None or nh.empty:
+        return out
+    idx = {w: i for i, w in enumerate(weeks)} if weeks is not None else None
+    for _, r in nh.iterrows():
+        why = class_contradiction(r)
+        if why:
+            out.append(f"**{_class_label(r, idx)}** class: {why}")
+    return out
+
+
+def class_date_notice(problems) -> str:
+    """The sentence both apps show for `class_date_problems`; "" if none."""
+    problems = list(problems or [])
+    if not problems:
+        return ""
+    waits = any("waits on" in p for p in problems)
+    other = any("waits on" not in p for p in problems)
+    tail = []
+    if other:
+        tail.append("A class whose date cannot be used graduates after its training and "
+                    "coaching weeks")
+    if waits:
+        tail.append("A row that waits on other cells is not in the plan until they are filled")
+    return (f"**{len(problems)} Actual End Date(s) are not being used** — "
+            + "; ".join(problems[:4]) + ("; …" if len(problems) > 4 else "") + ". "
+            + ". ".join(tail) + ".")
+
+
+def class_record_notice(problems: list[str]) -> str:
+    """The one sentence both apps show above contradictory class rows."""
+    return (f"**{len(problems)} class record(s) contradict themselves — Publish waits until "
+            "they are reconciled** — " + "; ".join(problems[:4])
+            + ("; …" if len(problems) > 4 else "")
+            + ". Nothing was changed for you; such a class is left out of the washout rate.")
+
+
 def class_date_problems(nh: pd.DataFrame, weeks: list[str]) -> list[str]:
     """Actual End Dates the engine is NOT using, each with why."""
     out = []
@@ -299,6 +369,18 @@ def class_date_problems(nh: pd.DataFrame, weeks: list[str]) -> list[str]:
             out.append(f"**{label}** class: \"{v}\" is not {CLASS_DATE_HINT}")
         elif start in idx and iso < str(start):
             out.append(f"**{label}** class: {iso} is before the class starts")
+        else:                             # a good date on a row that is not a class yet
+            size = class_size(r)
+            missing = []
+            if start not in idx:
+                missing.append("a start week")
+            if pd.isna(size):
+                missing.append("a class size")
+            if pd.isna(pd.to_numeric(r.get("Training Wks"), errors="coerce")) and \
+                    pd.isna(pd.to_numeric(r.get("Coaching Wks"), errors="coerce")):
+                missing.append("training or coaching weeks")
+            if missing:
+                out.append(f"**{label}** class: {iso} waits on {' and '.join(missing)}")
     return out
 
 
@@ -1694,6 +1776,102 @@ def _lab_overlap_weeks(roster: pd.DataFrame, nh: pd.DataFrame,
             if lab[i] > 0]
 
 
+CLASS_STATUSES = ("Incomplete", "Cancelled", "Planned", "Training", "Coaching",
+                  "Awaiting graduation confirmation", "Graduated")
+CLASS_STATUS_COLUMNS = ["Class starts", "Seats", "Status", "Production week", "Graduates"]
+
+
+def class_status_view(nh: pd.DataFrame, weeks: list[str], today: date | None = None,
+                      budget: dict | None = None) -> dict:
+    """Read-only facts about a line's classes, for both apps: {"table" (one
+    row per class: where it stands today, the week it reaches production,
+    its graduates), "summary" (one sentence of totals)}.
+
+    Everything comes from the rules the plan itself uses (`class_size`,
+    `class_stage_weeks`, Actual Grads over the modelled survivors) and the one
+    clock. "Graduated" needs a RECORDED Actual Grads: a class whose production
+    week has passed without one is "Awaiting graduation confirmation" — the
+    plan is counting modelled survivors, nobody has confirmed them."""
+    today = today or _today()
+    idx = {w: i for i, w in enumerate(weeks)}
+    w0 = date.fromisoformat(str(weeks[0])[:10]) if weeks else today
+
+    def monday(i: int) -> date:
+        return w0 + timedelta(days=7 * int(i))
+
+    def num(v):
+        x = pd.to_numeric(v, errors="coerce")
+        return 0.0 if pd.isna(x) else float(x)
+
+    rows = []
+    tot = {"planned": 0.0, "effective": 0.0, "expected": 0.0, "recorded": 0.0,
+           "projected": 0.0, "n": 0}
+    for _, r in (nh.iterrows() if nh is not None and len(nh) else []):
+        start = r.get("Class Start Week")
+        if start is None or (isinstance(start, float) and pd.isna(start)) or str(start).strip() == "":
+            continue                                    # the empty add-row
+        raw = pd.to_numeric(r.get("Class Size"), errors="coerce")
+        rev = pd.to_numeric(r.get(CLASS_REVISED_COL), errors="coerce")
+        size = class_size(r)
+        grads = pd.to_numeric(r.get("Actual Grads"), errors="coerce")
+        stg = class_stage_weeks(r, weeks, idx)
+        tot["n"] += 1
+        if pd.notna(raw) and float(raw) > 0:
+            tot["planned"] += float(raw)
+        prod, grad_txt = "—", "—"
+        if pd.notna(rev) and float(rev) == 0:
+            status = "Cancelled"
+        elif stg is None or pd.isna(size) or float(size) <= 0:
+            status = "Incomplete"
+        else:
+            s0, nest, grad = stg
+            tot["effective"] += float(size)
+            modelled = float(size) * (1 - num(r.get("Training Attr %")) / 100) \
+                * (1 - num(r.get("Coaching Attr %")) / 100)
+            if pd.notna(grads):
+                tot["recorded"] += float(grads)
+                tot["expected"] += float(grads)
+                grad_txt = f"{float(grads):g} recorded"
+            else:
+                tot["projected"] += modelled
+                tot["expected"] += modelled
+                grad_txt = f"{modelled:,.1f} modelled"
+            gd = monday(grad)
+            prod = f"{gd:%b} {gd.day}, {gd.year}" + (
+                " — after this plan year" if grad >= len(weeks) else "")
+            if today < monday(s0):
+                status = "Planned"
+            elif today < monday(nest):
+                status = "Training"
+            elif today < gd:
+                status = "Coaching"
+            else:
+                status = "Graduated" if pd.notna(grads) else "Awaiting graduation confirmation"
+        rows.append({"Class starts": week_words(start) if start in idx else str(start),
+                     "Seats": (f"{float(size):g}" if pd.notna(size) else "—")
+                     + (f" (was {float(raw):g})" if pd.notna(rev) and pd.notna(raw)
+                        and float(rev) != float(raw) else ""),
+                     "Status": status, "Production week": prod, "Graduates": grad_txt})
+    table = pd.DataFrame(rows, columns=CLASS_STATUS_COLUMNS)
+    if not tot["n"]:
+        summary = ""
+    else:
+        summary = (f"**This line, classes starting in this plan year:** "
+                   f"{tot['planned']:g} seats originally planned · "
+                   f"**{tot['effective']:g} after revisions** · "
+                   f"{tot['expected']:,.1f} expected graduates "
+                   f"({tot['recorded']:g} recorded + {tot['projected']:,.1f} still modelled)")
+        if budget and budget.get("has_budget"):
+            d = pd.to_numeric(budget["table"].loc[budget["signed_row"]]
+                              .drop(labels="Year avg", errors="ignore"), errors="coerce").dropna()
+            if len(d):
+                summary += (f" · {'all lines' if budget.get('complete', True) else 'budgeted lines'}"
+                            f" against budget, widest month: "
+                            f"**{float(d.max()):+,.1f}** in {d.idxmax()}")
+        summary += "."
+    return {"table": table, "summary": summary, "totals": tot}
+
+
 def _incomplete_classes(nh: pd.DataFrame) -> list[str]:
     """Human-readable reasons the engine is skipping a new-hire row.
 
@@ -2346,6 +2524,85 @@ CONSOLIDATED_OMITTED_ROWS = ("Available Hrs/FTE",)
 # Recorded figures: blank means "not recorded", so a week adds up whatever
 # lines did record it and stays blank only when none did.
 CONSOLIDATED_RECORDED_ROWS = ("Attrition (actual)", "PT Attrition (actual)")
+# Rows that need every line's requirement. In a week where ANY line forecasts
+# contacts with no usable AHT (`aht_gap_mask`) that line computes as needing
+# nobody, so these are UNKNOWN for the total — blank, never a sum that reads
+# as a surplus (audit 2026-12-14: Net −64.2 became +94.8 on a zero AHT).
+CONSOLIDATED_DEMAND_ROWS = ("Workload (hrs)", "Required FTE", "Workload Req FTE",
+                            "Erlang Req FTE", "Net FTE", "Volume Capacity")
+# Staffing exposure, all-lines grid only: FTE is not fungible between lines,
+# so the summed Net hides who is short. Shortage adds the lines below their
+# requirement, surplus the lines above it; Net FTE is the two together.
+EXPOSURE_SHORT_ROW = "Shortage — lines short"
+EXPOSURE_OVER_ROW = "Surplus — lines over"
+EXPOSURE_COUNT_ROW = "Lines short"
+
+
+def consolidated_headline(plan: pd.DataFrame) -> dict:
+    """The four all-lines tiles as text. Weeks whose requirement is unknown
+    are left out, and a year with none known reads "—", never 0."""
+    req = pd.to_numeric(plan["Required FTE"], errors="coerce")
+    net = pd.to_numeric(plan["Net FTE"], errors="coerce")
+    stf = pd.to_numeric(plan["Staffed FTE"], errors="coerce")
+    known = bool(net.notna().any())
+    return {"avg_required": f"{req.mean():.1f}" if known else "—",
+            "avg_staffed": f"{stf.mean():.1f}",
+            "worst_net": f"{net.min():+.1f}" if known else "—",
+            "weeks_short": str(int((net < 0).sum())) if known else "—"}
+
+
+def consolidated_gaps(lobs: dict, plans: dict | None = None) -> dict:
+    """{line: mask of weeks with forecast contacts and no usable AHT}, only
+    for lines that have any."""
+    out = {}
+    for name, d in lobs.items():
+        try:
+            m = aht_gap_mask(d, (plans or {}).get(name))
+        except Exception:               # noqa: BLE001 — cannot judge = unknown everywhere
+            m = np.ones(len(d["demand"]), dtype=bool)
+        if m.any():
+            out[name] = m
+    return out
+
+
+def consolidated_notes(lobs: dict, plans: dict | None = None) -> dict:
+    """What both apps say beside the all-lines grid: `warning` (weeks whose
+    requirement is unknown, by line, and what to type) and `exposure` (the
+    week the lines are furthest short, shortage and surplus kept apart)."""
+    plans = plans or {n: compute_plan(d) for n, d in lobs.items()}
+    gaps = consolidated_gaps(lobs, plans)
+    weeks = next(iter(plans.values()))["Week"].astype(str).tolist() if plans else []
+    warning = ""
+    if gaps:
+        n = len(weeks)
+        unknown = np.zeros(n, dtype=bool)
+        bits = []
+        for name, m in gaps.items():
+            if len(m) == n:
+                unknown |= m
+            first = int(np.flatnonzero(m)[0])
+            bits.append(f"**{name}** — {int(m.sum())} week(s), first the week of "
+                        f"{week_words(weeks[first]) if first < n else first + 1}")
+        warning = (f"**Required FTE, Net FTE, workload and volume capacity are blank for "
+                   f"{int(unknown.sum())} week(s)**: a line forecasts contacts there with no "
+                   f"{display_label('AHT (sec)')} (blank or 0), so what it needs is unknown — "
+                   "not zero. " + "; ".join(bits) + ". Type the AHT for those weeks on that "
+                   "line's Weekly Inputs. The tiles above cover only the weeks that are known.")
+    exposure = ""
+    cons = consolidated_plan(lobs, plans) if plans else None
+    if cons is not None and EXPOSURE_SHORT_ROW in cons.columns:
+        sh = pd.to_numeric(cons[EXPOSURE_SHORT_ROW], errors="coerce")
+        if sh.notna().any() and float(sh.min()) < 0:
+            i = int(sh.idxmin())
+            k = int(cons[EXPOSURE_COUNT_ROW].iloc[i])
+            exposure = (f"**Furthest short: week of {week_words(weeks[i])}** — "
+                        f"{k} line(s) short by **{abs(float(sh.iloc[i])):,.1f} FTE** in total, "
+                        f"the others over by {float(cons[EXPOSURE_OVER_ROW].iloc[i]):,.1f}; "
+                        f"net {float(cons['Net FTE'].iloc[i]):+,.1f}. A surplus on one line "
+                        "does not staff another.")
+        elif sh.notna().any():
+            exposure = "No line is short in any week whose requirement is known."
+    return {"warning": warning, "exposure": exposure}
 
 
 CONSOLIDATED_NOTE = (
@@ -2367,6 +2624,26 @@ def consolidated_plan(lobs: dict, plans: dict | None = None) -> pd.DataFrame:
     first = next(iter(plans.values()))
     out = pd.DataFrame({"Week": first["Week"]})
     skip = set(CONSOLIDATED_OMITTED_ROWS) | {"Week"}
+    gaps = consolidated_gaps(lobs, plans)
+
+    def _line_row(name: str, col: str) -> np.ndarray:
+        """One line's row. A week with NO forecast and no AHT is legal (a
+        closed week, a new line): the line needs nobody there, so its blank
+        requirement counts as 0 and its Net as its Staffed FTE — it must not
+        blank the whole organization's week the way a missing AHT does."""
+        p = plans[name]
+        v = pd.to_numeric(p[col], errors="coerce").to_numpy(dtype=float).copy()
+        if col in ("Workload (hrs)", "Required FTE", "Workload Req FTE", "Erlang Req FTE",
+                   "Net FTE"):
+            fc = pd.to_numeric(p["Forecast (final)"], errors="coerce").to_numpy(dtype=float)
+            idle = np.isnan(v) & ~(fc > 0)
+            g = gaps.get(name)
+            if g is not None and len(g) == len(v):
+                idle &= ~g
+            if idle.any():
+                v[idle] = (pd.to_numeric(p["Staffed FTE"], errors="coerce")
+                           .to_numpy(dtype=float)[idle] if col == "Net FTE" else 0.0)
+        return v
     for col in first.columns:
         if col in skip or not all(col in p.columns for p in plans.values()):
             continue
@@ -2375,13 +2652,31 @@ def consolidated_plan(lobs: dict, plans: dict | None = None) -> pd.DataFrame:
             hc = out["Production HC"].to_numpy(dtype=float)
             out[col] = np.round(np.where(den > 0, hc / np.where(den > 0, den, 1.0), 0.0), 1)
             continue
-        stack = np.vstack([pd.to_numeric(p[col], errors="coerce").to_numpy(dtype=float)
-                           for p in plans.values()])
+        stack = np.vstack([_line_row(n, col) for n in plans])
         if col in CONSOLIDATED_RECORDED_ROWS:
             tot = np.where(np.isnan(stack).all(axis=0), np.nan, np.nansum(stack, axis=0))
         else:
             tot = stack.sum(axis=0)
         out[col] = np.round(tot, 1)
+    # staffing exposure: who is short and who is over, kept apart
+    if "Net FTE" in out.columns:
+        nets = np.vstack([_line_row(n, "Net FTE") for n in plans])
+        at = list(out.columns).index("Net FTE") + 1
+        out.insert(at, EXPOSURE_SHORT_ROW, np.round(np.where(nets < 0, nets, 0.0).sum(axis=0), 1))
+        out.insert(at + 1, EXPOSURE_OVER_ROW, np.round(np.where(nets > 0, nets, 0.0).sum(axis=0), 1))
+        out.insert(at + 2, EXPOSURE_COUNT_ROW, (nets < 0).sum(axis=0).astype(float))
+    # a week any line cannot work out is unknown for the total
+    unknown = np.zeros(len(out), dtype=bool)
+    for m in gaps.values():
+        if len(m) == len(out):
+            unknown |= m
+        else:
+            unknown[:] = True
+    if unknown.any():
+        for col in CONSOLIDATED_DEMAND_ROWS + (EXPOSURE_SHORT_ROW, EXPOSURE_OVER_ROW,
+                                               EXPOSURE_COUNT_ROW):
+            if col in out.columns:
+                out[col] = out[col].astype(float).where(~unknown)
     return out
 
 
@@ -2411,7 +2706,7 @@ def consolidated_view(lobs: dict, plans: dict | None = None) -> pd.DataFrame:
     return plan_with_demand_benchmarks(consolidated_plan(lobs, plans), None, plans)
 
 
-def measured_nh_washout(nh: pd.DataFrame) -> tuple[float, float, int, float] | None:
+def measured_nh_washout(nh: pd.DataFrame, carried=None) -> tuple[float, float, int, float] | None:
     """(actual washout %, planned washout %, classes, hired) across classes that
     have an `Actual Grads` figure. Actual = 1 − Σgrads ÷ Σsize; planned = the
     same classes' stage-attrition prediction. Calibrates the stage assumptions
@@ -2422,10 +2717,24 @@ def measured_nh_washout(nh: pd.DataFrame) -> tuple[float, float, int, float] | N
     d = nh.dropna(subset=["Class Start Week"]).copy()
     act = pd.to_numeric(d.get("Actual Grads"), errors="coerce")
     d = d[act.notna()]
+    if carried and len(d):
+        # A class carried from the prior year was measured THERE, against the
+        # seats it started with; its carried copy holds only who training left.
+        own = [not any(_row_matches(r, c) for c in carried if isinstance(c, dict))
+               for _, r in d.iterrows()]
+        d = d[pd.Series(own, index=d.index, dtype=bool)]
     if d.empty:
         return None
-    size = pd.Series([class_size(r) for _, r in d.iterrows()], index=d.index,
-                     dtype=float).fillna(0)
+    # A cancelled class hired nobody, and a row that contradicts itself (more
+    # graduates than seats) measures nothing: neither goes into the rate. A
+    # cancelled class with graduates used to add 8 to the graduates and 0 to
+    # the hires — a washout of −70% (audit 2026-12-14).
+    size = pd.Series([class_size(r) for _, r in d.iterrows()], index=d.index, dtype=float)
+    ok = pd.Series([class_contradiction(r) is None for _, r in d.iterrows()],
+                   index=d.index, dtype=bool) & (size.fillna(0) > 0)
+    d, size = d[ok], size[ok]
+    if d.empty:
+        return None
     grads = pd.to_numeric(d["Actual Grads"], errors="coerce").fillna(0)
     tot = float(size.sum())
     if tot <= 0:
@@ -3073,13 +3382,25 @@ def measured_attrition_pct(lob_data: dict, line: str = "ft") -> tuple[float, int
 
 
 def straddling_class_rows(nh: pd.DataFrame, weeks: list[str], new_week0: str) -> list[dict]:
-    """NH classes whose graduation lands beyond this year's horizon, re-entered
-    at the new year's week 1 with their REMAINING training/coaching weeks
-    (stage attrition kept only for a stage with weeks left — survivors of a
-    finished stage are not attrited twice). Shared by rollover and the
-    sync-start panel so the two can never disagree. Each row carries
-    `src_start` (the class's start week in the OLD year) as its identity."""
+    """NH classes that have NOT reached production by the end of this year's
+    horizon, re-entered at the new year's week 1 with what is left of them.
+    Shared by rollover and the sync-start panel so the two can never disagree.
+    Each row carries `src_start` (the class's start week in the OLD year) as
+    its identity.
+
+    The carried row is the class AS IT STANDS at the boundary, read from the
+    one stage rule (`class_stage_weeks`), so a plan split by rollover adds up
+    to the same people as the unsplit one (audit 2026-12-14):
+    - a class whose production week is the new year's FIRST week is carried
+      with no weeks left (it used to be dropped: its people were in neither
+      year — not in December's production, not in the new starting count);
+    - a class past training is carried at the size training LEFT, with the
+      training rate cleared, so that loss is neither handed back nor taken
+      twice (it used to come back at its starting size);
+    - a recorded Actual Grads stays with the class: it still replaces the
+      modelled survivors the week the class reaches production."""
     idx = {w: i for i, w in enumerate(weeks)}
+    n = len(idx)
 
     def _n(v, default=0.0):
         x = pd.to_numeric(v, errors="coerce")
@@ -3091,32 +3412,37 @@ def straddling_class_rows(nh: pd.DataFrame, weeks: list[str], new_week0: str) ->
     for _, r in nh.dropna(subset=["Class Start Week"]).iterrows():
         if r["Class Start Week"] not in idx:
             continue
-        if _n(class_size(r)) <= 0:
-            continue                  # half-typed row: nothing to carry
-        tr, co = int(_n(r.get("Training Wks"))), int(_n(r.get("Coaching Wks")))
-        done = len(idx) - idx[r["Class Start Week"]]  # weeks elapsed by Dec 31
-        rem = tr + co - done
-        rem_tr = max(0, tr - done)
-        if pd.isna(pd.to_numeric(r.get("Training Wks"), errors="coerce")) and \
-                pd.isna(pd.to_numeric(r.get("Coaching Wks"), errors="coerce")):
-            continue                      # no stage weeks: not a class this year either
-        end = class_end_week(r, weeks, idx)
-        if end is not None:               # an Actual End Date sets what is left
-            rem = end - len(idx)
-            rem_tr = min(rem_tr, max(rem, 0))
-        if rem <= 0:
-            continue                      # graduated inside the old year
+        size = _n(class_size(r))
+        if size <= 0:
+            continue                  # half-typed or cancelled: nothing to carry
+        stg = class_stage_weeks(r, weeks, idx)
+        if stg is None:
+            continue                  # no stage weeks: not a class this year either
+        _start, nest, grad = stg
+        if grad < n:
+            continue                  # reached production inside the old year
+        rem = grad - n                # 0 = production in the new year's first week
+        rem_tr = max(0, nest - n)
+        tr_attr = _n(r.get("Training Attr %"))
+        if rem_tr == 0:               # training is over: carry who it left
+            size, tr_attr = size * (1 - tr_attr / 100), 0.0
+        actual = pd.to_numeric(r.get("Actual Grads"), errors="coerce")
+        if pd.notna(actual) and float(actual) > size:
+            # more people graduated than training was MODELLED to leave: the
+            # record wins, or the carried row would contradict itself (9
+            # graduates from a class of 8) and block Publish over two true numbers
+            size = float(actual)
         rows.append({
             "src_start": str(r["Class Start Week"]),
             "Class Start Week": new_week0,
             # the size the class counts with; the remaining weeks already
-            # carry its Actual End Date, so neither new column is carried
-            "Class Size": _n(class_size(r)),
+            # carry its Actual End Date, so neither of those columns is carried
+            "Class Size": round(float(size), 4),
             "Training Wks": float(rem_tr),
             "Coaching Wks": float(rem - rem_tr),
-            "Training Attr %": (_n(r.get("Training Attr %")) if rem_tr > 0 else 0.0),
+            "Training Attr %": tr_attr,
             "Coaching Attr %": _n(r.get("Coaching Attr %")),
-            "Actual Grads": np.nan,      # hasn't graduated yet
+            "Actual Grads": float(actual) if pd.notna(actual) else np.nan,
         })
     return rows
 
@@ -4948,7 +5274,7 @@ def _default_lob(names: list[str]) -> str:
 # does not have.
 _PLAN_COUNT_ROWS = frozenset({
     "Model Forecast", "Forecast (final)",
-    "Actual Offered", "Actual Variance", "Volume Capacity",
+    "Actual Offered", "Actual Variance", "Volume Capacity", "Lines short",
 })
 
 
@@ -5035,6 +5361,9 @@ _PLAN_ROW_FORMULAS = {
     "Staffed FTE": "(Prod HC — FT − LOA − Mentors) − PT Discount − "
                    "Ramp Discount + Lab FTE − Closure Discount",
     "Net FTE": "Staffed FTE − Required FTE",
+    EXPOSURE_SHORT_ROW: "Net FTE added over the lines that are SHORT that week",
+    EXPOSURE_OVER_ROW: "Net FTE added over the lines that are OVER that week — it does not staff another line",
+    EXPOSURE_COUNT_ROW: "How many lines are below their Required FTE that week",
     "Volume Capacity": "Staffed FTE × Available Hrs/FTE × 3600 ÷ AHT",
     "Actual Offered": "ACD actual contacts for the week",
     "Actual Variance": "Actual Offered − Forecast (final)",
@@ -5432,6 +5761,7 @@ def plan_with_demand_benchmarks(plan: pd.DataFrame, lob: str | None,
              "Ramp Discount",
              "PT Discount", "Closure Discount", "NH Lab HC", "Lab FTE",
              "LOA", "Mentors", "Staffed FTE", "Net FTE",
+             EXPOSURE_SHORT_ROW, EXPOSURE_OVER_ROW, EXPOSURE_COUNT_ROW,
              "Volume Capacity"]
     return df[[c for c in order if c in df.columns]]
 
@@ -5802,6 +6132,8 @@ HC_BUDGET_DEFINITION = (
 
 CLASS_BUDGET_TITLE = "Headcount against the budget — all lines of business"
 CLASS_BUDGET_ROWS = ("Budget HC", "Plan HC", "Plan minus budget")
+CLASS_BUDGET_ROWS_PARTIAL = ("Budget HC", "Plan HC — budgeted lines", "Plan minus budget",
+                             "Plan HC — lines with no budget", "Plan HC — all lines")
 CLASS_BUDGET_NO_BUDGET = ("No headcount budget is saved for {year} yet — type one on the Budget "
                           "page. Plan HC is shown on its own.")
 
@@ -5810,33 +6142,76 @@ def class_budget_view(year: int | None = None, lobs: dict | None = None,
                       plans: dict | None = None) -> dict:
     """The New-hire classes section's budget strip: the saved headcount budget
     against the working plan for ALL lines added up, months across. It is the
-    Budget page's own comparison (`hc_budget_compare`, Total column), so the
-    two can never disagree, and it moves as classes are added, removed or
-    resized. Returns {"title", "table" (three rows × 12 months + Year avg),
-    "signed_row", "over" (months over budget), "has_budget", "text", "note"}."""
+    Budget page's own comparison (`hc_budget_compare`), so the two can never
+    disagree, and it moves as classes are added, removed or resized.
+
+    Three rows when every line has a budget in every month. When some do not,
+    FIVE (`CLASS_BUDGET_ROWS_PARTIAL`), so the figures reconcile: the budget,
+    the plan on the lines that HAVE one, their difference, the plan on the
+    lines that do not, and the whole plan. (Three rows used to show a budget
+    of 100, a plan of 127 and a difference of −5.) A blank budget is unknown,
+    never 0; a typed 0 is a budget of 0."""
     yr = plan_year() if year is None else int(year)
     cmp = hc_budget_compare(year=yr, lobs=lobs, plans=plans)
     T = HC_BUDGET_TOTAL
-    table = pd.DataFrame({CLASS_BUDGET_ROWS[0]: cmp["budget"][T],
-                          CLASS_BUDGET_ROWS[1]: cmp["plan"][T],
-                          CLASS_BUDGET_ROWS[2]: cmp["delta"][T]}).T.astype(float).round(1)
-    table.columns.name = None
-    has = bool(cmp["budget"][T].drop(index="Year avg").notna().any())
+    months = HC_BUDGET_MONTHS
+    names = [c for c in cmp["budget"].columns if c != T]
+    bud = cmp["budget"].loc[months, names].astype(float)
+    pln = cmp["plan"].loc[months, names].astype(float)
+    has_cell = bud.notna()
+    has = bool(has_cell.any().any())
+    complete = bool(has_cell.all().all())
     d = cmp["delta"][T].drop(index="Year avg")
-    over = [m for m in HC_BUDGET_MONTHS if pd.notna(d.get(m)) and float(d[m]) > 0.05]
+    if not has or complete:
+        rows = CLASS_BUDGET_ROWS
+        table = pd.DataFrame({rows[0]: cmp["budget"][T], rows[1]: cmp["plan"][T],
+                              rows[2]: cmp["delta"][T]}).T.astype(float).round(1)
+        signed = rows[2]
+    else:
+        rows = CLASS_BUDGET_ROWS_PARTIAL
+        covered = pln.where(has_cell).sum(axis=1, min_count=1)
+        rest = pln.where(~has_cell).sum(axis=1)          # 0 in a month every line is budgeted
+        frame = pd.DataFrame({rows[0]: bud.sum(axis=1, min_count=1), rows[1]: covered,
+                              rows[2]: d.astype(float), rows[3]: rest,
+                              rows[4]: pln.sum(axis=1, min_count=1)})
+        frame.loc["Year avg"] = frame.mean(axis=0, skipna=True)
+        frame.loc["Year avg", rows[2]] = cmp["delta"].loc["Year avg", T]
+        if covered.isna().any():
+            # a month with no budget at all: the budgeted rows would average
+            # over fewer months than the others and the column would not add up
+            frame.loc["Year avg", [rows[1], rows[3]]] = np.nan
+        table = frame.T.astype(float).round(1)
+        signed = rows[2]
+    table.columns.name = None
+    over = [m for m in months if pd.notna(d.get(m)) and float(d[m]) > 0.05]
+    no_budget = [n for n in names if not has_cell[n].any()]
+    some_months = [n for n in names if has_cell[n].any() and not has_cell[n].all()]
+    scope = ""
+    if has and not complete:
+        bits = []
+        if no_budget:
+            bits.append("no budget for " + ", ".join(no_budget))
+        if some_months:
+            bits.append("some months blank for " + ", ".join(some_months))
+        scope = (" **Not the whole organization** — " + "; ".join(bits)
+                 + ": their plan headcount is shown on its own row and is in no difference.")
     if not has:
         text = CLASS_BUDGET_NO_BUDGET.format(year=yr)
     elif over:
         worst = max(over, key=lambda m: float(d[m]))
         text = (f"**Over budget** in {', '.join(over)} — by up to "
-                f"**{float(d[worst]):+,.1f}** in {worst}.")
+                f"**{float(d[worst]):+,.1f}** in {worst}"
+                + (" (budgeted lines only)." if not complete else ".") + scope)
     else:
         room = d.dropna()
-        text = ("**Within budget** every month that has one"
-                + (f" — the tightest is {room.idxmax()} at {float(room.max()):+,.1f}."
-                   if len(room) else "."))
-    return {"title": CLASS_BUDGET_TITLE, "table": table, "signed_row": CLASS_BUDGET_ROWS[2],
-            "over": over, "has_budget": has, "text": text, "note": cmp["note"],
+        lead = ("**Within budget every month**" if complete
+                else "**Within budget on the lines and months that have one**")
+        text = (lead + (f" — the tightest is {room.idxmax()} at {float(room.max()):+,.1f}."
+                        if len(room) else ".") + scope)
+    return {"title": CLASS_BUDGET_TITLE, "table": table, "signed_row": signed,
+            "over": over, "has_budget": has, "complete": complete,
+            "no_budget": no_budget, "partial_months": some_months,
+            "text": text, "note": cmp["note"],
             "definition": ("Plan HC = agents in production + new hires from the week their "
                            "class starts, plus leads on the lines whose budget includes them — "
                            "every line added up, averaged over each month's weeks. It moves as "
@@ -8875,6 +9250,10 @@ def plan_input_problems(lobs_or_payload=None) -> list[str]:
                            f"{int(gap.sum())} week(s) that have forecast contacts "
                            f"(first in the week of {week_words(wk[first])}) — those "
                            "weeks compute as needing nobody")
+        _nh = lob.get("nh") if isinstance(lob, dict) else None
+        if isinstance(_nh, pd.DataFrame) and len(_nh):
+            for line in class_record_problems(_nh):
+                out.append(f"{name}: new-hire {line.replace('**', '')}")
         for kind in ("demand", "roster"):
             f = lob.get(kind) if isinstance(lob, dict) else None
             if not isinstance(f, pd.DataFrame):
@@ -8907,8 +9286,10 @@ def input_problems_notice(lobs=None) -> str:
     return ("⚠️ **This plan holds values that cannot be right**, and they make "
             "staffing look better than it is: " + "; ".join(probs[:4])
             + (f"; and {len(probs) - 4} more" if len(probs) > 4 else "")
-            + ". Correct them on Capacity Plan → Weekly Inputs. The plan cannot "
-              "be published until they are.")
+            + ". Correct them on Capacity Plan → Weekly Inputs"
+            + (" (a class on its New-hire classes tab)"
+               if any(": new-hire " in p for p in probs) else "")
+            + ". The plan cannot be published until they are.")
 
 
 def forward_fill_cells(edited: pd.DataFrame, col: str, rows) -> bool:

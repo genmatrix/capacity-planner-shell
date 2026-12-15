@@ -384,13 +384,14 @@ class Session:
         return True
 
     def headline(self, lob: str | None) -> dict:
-        p = (engine.consolidated_plan(self.state.lobs)
+        p = (engine.consolidated_plan(self.state.lobs, self.plans or None)
              if lob is None or lob == CONSOLIDATED else self.plans[lob])
         net = p["Net FTE"]
         return {"avg_required": float(p["Required FTE"].mean()),
                 "avg_staffed": float(p["Staffed FTE"].mean()),
-                "worst_net": float(net.min()),
-                "weeks_short": int((net < 0).sum())}
+                "worst_net": float(net.min()),       # NaN when no week is known
+                "weeks_short": int((net < 0).sum()),
+                "unknown_weeks": int(net.isna().sum())}
 
     def build_status(self) -> dict:
         return engine.build_status()
@@ -759,11 +760,20 @@ class Session:
                        + ". Fill the missing cells and they start counting.")
         dp = engine.class_date_problems(d["nh"], d["demand"]["Week"].tolist())
         if dp:
-            out.append(f"{len(dp)} Actual End Date(s) are not being used — "
-                       + "; ".join(dp[:4]) + ("; …" if len(dp) > 4 else "")
-                       + ". Those classes still graduate after their training and "
-                         "coaching weeks.")
+            out.append(engine.class_date_notice(dp).replace("**", ""))
+        rp = engine.class_record_problems(d["nh"], d["demand"]["Week"].tolist())
+        if rp:
+            out.insert(0, engine.class_record_notice(rp))
         return [w.replace("**", "") for w in out]      # the engine's text is Markdown
+
+    def class_status_view(self, lob: str) -> dict:
+        """Where each class stands and when it reaches production (engine)."""
+        d = self.state.lobs[lob]
+        return engine.class_status_view(d["nh"], d["demand"]["Week"].astype(str).tolist(),
+                                        budget=self.class_budget_view())
+
+    def consolidated_notes(self) -> dict:
+        return engine.consolidated_notes(self.state.lobs, self.plans or None)
 
     def class_budget_view(self) -> dict:
         """The headcount budget against the working plan, all lines added up

@@ -501,6 +501,23 @@ class MainWindow(QMainWindow):
         self.nh_warn = QLabel("", objectName="warn")
         self.nh_warn.setWordWrap(True)
         nl.addWidget(self.nh_warn)
+        # Where each class stands and when it reaches production: read only,
+        # the engine's stage rule. A few rows tall, then it scrolls, so the
+        # budget strip stays on screen.
+        self.cs_text = QLabel("", objectName="caption")
+        self.cs_text.setWordWrap(True)
+        self.cs_text.setTextFormat(Qt.RichText)
+        nl.addWidget(self.cs_text)
+        self.cs_model = FrameModel()
+        self.cs_view = QTableView()
+        self.cs_view.setModel(self.cs_model)
+        self.cs_view.setEditTriggers(QTableView.NoEditTriggers)
+        self.cs_view.setSelectionMode(QTableView.NoSelection)
+        self.cs_view.setFocusPolicy(Qt.NoFocus)
+        self.cs_view.verticalHeader().setVisible(False)
+        self.cs_view.verticalHeader().setDefaultSectionSize(24)
+        self.cs_view.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        nl.addWidget(self.cs_view)
         # The headcount budget beside the classes, all lines added up: the
         # Budget page's own comparison, redrawn with every change to the plan.
         nl.addWidget(QLabel(engine.CLASS_BUDGET_TITLE, objectName="section"))
@@ -517,7 +534,7 @@ class MainWindow(QMainWindow):
         self.cb_view.verticalHeader().setDefaultSectionSize(24)
         self.cb_view.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.cb_view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.cb_view.setFixedHeight(24 * 3 + 30)
+        self.cb_view.setFixedHeight(24 * 3 + 30)      # refit to its rows on refresh
         nl.addWidget(self.cb_view)
         self.cb_note = QLabel("", objectName="caption")
         self.cb_note.setWordWrap(True)
@@ -994,7 +1011,10 @@ class MainWindow(QMainWindow):
         self.nh_warn.setText("\n".join(s.class_warnings(lob)) if lob else "")
         self.nh_warn.setVisible(bool(self.nh_warn.text()))
         if lob is None and not self.note.text():      # never over a message just shown
-            self.note.setText(engine.CONSOLIDATED_NOTE)
+            cn = self.session.consolidated_notes()
+            self.note.setText(" ".join(t for t in (cn["warning"], cn["exposure"],
+                                                   engine.CONSOLIDATED_NOTE) if t)
+                              .replace("**", ""))
         elif not can and not self.note.text():
             self.note.setText("")
 
@@ -1203,10 +1223,12 @@ class MainWindow(QMainWindow):
         self.refresh_capacity_view()
         self.refresh_class_budget()
         h = self.session.headline(lob)
-        self.tiles["avg_required"].setText(f"{h['avg_required']:.1f}")
+        known = h["worst_net"] == h["worst_net"]        # NaN: no week's requirement is known
+        self.tiles["avg_required"].setText(f"{h['avg_required']:.1f}" if known else "—")
         self.tiles["avg_staffed"].setText(f"{h['avg_staffed']:.1f}")
-        self.tiles["worst_net"].setText(f"{h['worst_net']:+.1f}")
+        self.tiles["worst_net"].setText(f"{h['worst_net']:+.1f}" if known else "—")
         self.tiles["worst_net"].setStyleSheet(
+            "" if not known else
             f"color: {palette.SHORT if h['worst_net'] < 0 else palette.COVERED};")
         self.tiles["weeks_short"].setText(str(h["weeks_short"]))
         self.meta.setText(f"Plan year {self.session.year} · {engine._today():%b %d, %Y}")
@@ -1223,10 +1245,13 @@ class MainWindow(QMainWindow):
         """Cap the class grid at the height its rows need."""
         v = self.views["nh"]
         rows = max(v.model().rowCount(), 3) if v.model() is not None else 3
-        v.setMaximumHeight(v.horizontalHeader().sizeHint().height()
-                           + rows * v.verticalHeader().defaultSectionSize()
-                           + v.horizontalScrollBar().sizeHint().height()
-                           + 2 * v.frameWidth() + 4)
+        # Ten rows, then the grid scrolls: a long class list used to push
+        # the status table and the budget strip off the bottom of the window.
+        extra = (v.horizontalHeader().sizeHint().height()
+                 + v.horizontalScrollBar().sizeHint().height() + 2 * v.frameWidth() + 4)
+        row_h = v.verticalHeader().defaultSectionSize()
+        v.setMaximumHeight(extra + min(rows, 10) * row_h)
+        v.setMinimumHeight(extra + 3 * row_h)
 
     def refresh_class_budget(self) -> None:
         self.fit_class_grid()
@@ -1234,6 +1259,16 @@ class MainWindow(QMainWindow):
         cb = self.session.class_budget_view()
         self.cb_model.signed_row = cb["signed_row"]
         self.cb_model.set_frame(cb["table"])
+        self.cb_view.setFixedHeight(24 * len(cb["table"]) + 30)
+        lob = self.edit_lob() or (None if self.current_lob() in (None, CONSOLIDATED)
+                                  else self.current_lob())
+        cs = self.session.class_status_view(lob) if lob else {"table": None, "summary": ""}
+        n = 0 if cs["table"] is None else len(cs["table"])
+        self.cs_model.set_frame(cs["table"])
+        self.cs_text.setText(rich(cs["summary"]))
+        self.cs_text.setVisible(bool(n))
+        self.cs_view.setVisible(bool(n))
+        self.cs_view.setFixedHeight(24 * min(n, 5) + 30)
         self.cb_text.setText(rich(cb["text"]))
         self.cb_note.setText((cb["definition"] + (" " + cb["note"] if cb["note"] else "")
                               + " Amber = over budget.").replace("**", ""))
