@@ -16,7 +16,8 @@ import os
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+from PySide6.QtWidgets import (
+    QSizePolicy,QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFrame,
                                QHBoxLayout, QHeaderView, QLabel,
                                QTableWidget, QTableWidgetItem,
@@ -227,9 +228,17 @@ class MainWindow(QMainWindow):
         self.across_box.setToolTip("Lay the weekly grids out like the workbook: "
                                    "weeks as columns, drivers as rows.")
         self.note = QLabel("", objectName="caption")
+        # Wraps, and asks for no width of its own: the all-lines note is several
+        # sentences and, on one line, made the window 3,392 px wide.
+        self.note.setWordWrap(True)
+        self.note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         for w in (self.sandbox_btn, self.undo_btn, self.redo_btn, self.across_box):
             bar.addWidget(w)
         bar.addWidget(self.note, 1)
+        for i in range(bar.count()):                 # a tall note must not stretch the buttons
+            w = bar.itemAt(i).widget()
+            if w is not None and w is not self.note:
+                bar.setAlignment(w, Qt.AlignVCenter)
         body.addLayout(bar)
 
         banner_row = QHBoxLayout()
@@ -404,8 +413,36 @@ class MainWindow(QMainWindow):
         trow.addWidget(self.notes_btn)
         trow.addWidget(self.export_plan_btn)
         tl.addLayout(trow)
+        self.table.setMinimumHeight(190)     # the page scrolls before the grid is squeezed
         tl.addWidget(self.table, 1)
         tl.addWidget(self.notes_label)
+        # All lines only: what is behind one week of the totals, line by line.
+        self.bd_box = QWidget()
+        bl = QVBoxLayout(self.bd_box)
+        bl.setContentsMargins(0, 2, 0, 0)
+        bl.setSpacing(3)
+        brow = QHBoxLayout()
+        brow.addWidget(QLabel(engine.BREAKDOWN_LABEL, objectName="caption"))
+        self.bd_week = QComboBox()
+        self.bd_week.setToolTip("Pick a week here, or click any cell of that week in the grid above.")
+        self.bd_week.currentIndexChanged.connect(lambda _i: self.refresh_breakdown())
+        brow.addWidget(self.bd_week)
+        self.bd_text = QLabel("", objectName="caption")
+        self.bd_text.setTextFormat(Qt.RichText)
+        brow.addWidget(self.bd_text, 1)
+        bl.addLayout(brow)
+        self.bd_model = FrameModel()
+        self.bd_view = QTableView()
+        self.bd_view.setModel(self.bd_model)
+        self.bd_view.setEditTriggers(QTableView.NoEditTriggers)
+        self.bd_view.setSelectionMode(QTableView.NoSelection)
+        self.bd_view.setFocusPolicy(Qt.NoFocus)
+        self.bd_view.verticalHeader().setVisible(False)
+        self.bd_view.verticalHeader().setDefaultSectionSize(22)
+        self.bd_view.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        bl.addWidget(self.bd_view)
+        tl.addWidget(self.bd_box)
+        self.table.clicked.connect(lambda ix: self._breakdown_follow(ix.column()))
         plan_tab = QSplitter(Qt.Vertical)
         plan_tab.addWidget(chart_box)
         plan_tab.addWidget(table_box)
@@ -1015,6 +1052,8 @@ class MainWindow(QMainWindow):
             self.note.setText(" ".join(t for t in (cn["warning"], cn["exposure"],
                                                    engine.CONSOLIDATED_NOTE) if t)
                               .replace("**", ""))
+        elif lob is not None and not self.note.text():
+            self.note.setText(self.session.line_gap_note(lob).replace("**", ""))
         elif not can and not self.note.text():
             self.note.setText("")
 
@@ -1137,6 +1176,32 @@ class MainWindow(QMainWindow):
     def export_reconciliation(self, path: str | None = None) -> str | None:
         return self._export(self.session.reconciliation_export(self.edit_lob()), path)
 
+    def _breakdown_follow(self, col: int) -> None:
+        """A click on the all-lines grid shows that week line by line."""
+        if self.bd_box.isVisible() and 0 <= col < self.bd_week.count():
+            self.bd_week.setCurrentIndex(col)
+
+    def refresh_breakdown(self) -> None:
+        on = self.edit_lob() is None
+        self.bd_box.setVisible(on)
+        if not on:
+            return
+        wk = self.bd_week.currentData()
+        bd = self.session.breakdown(wk)
+        if [self.bd_week.itemData(i) for i in range(self.bd_week.count())] != bd["weeks"]:
+            self.bd_week.blockSignals(True)
+            self.bd_week.clear()
+            for w in bd["weeks"]:
+                self.bd_week.addItem(engine.week_words(w), w)
+            self.bd_week.blockSignals(False)
+        self.bd_week.blockSignals(True)
+        self.bd_week.setCurrentIndex(bd["weeks"].index(bd["week"]))
+        self.bd_week.blockSignals(False)
+        self.bd_text.setText(rich(bd["text"]))
+        self.bd_model.set_frame(bd["shown"])
+        self.bd_view.setFixedHeight(self.bd_view.horizontalHeader().sizeHint().height()
+                                    + min(len(bd["shown"]), 8) * 22 + 4)
+
     def refresh_capacity_view(self) -> None:
         """The chart, the reconciliation, the attrition tab and the measured
         readouts — everything on the Capacity Plan view beyond the grids."""
@@ -1222,6 +1287,7 @@ class MainWindow(QMainWindow):
         self.notes_btn.setEnabled(self.edit_lob() is not None)
         self.refresh_capacity_view()
         self.refresh_class_budget()
+        self.refresh_breakdown()
         h = self.session.headline(lob)
         known = h["worst_net"] == h["worst_net"]        # NaN: no week's requirement is known
         self.tiles["avg_required"].setText(f"{h['avg_required']:.1f}" if known else "—")

@@ -279,7 +279,8 @@ class Session:
         actual rows when the feed overlaps), or the consolidated totals."""
         if lob is None or lob == CONSOLIDATED:
             return engine.consolidated_view(self.state.lobs, self.plans or None)
-        return engine.plan_with_demand_benchmarks(self.plans[lob], lob)
+        return engine.plan_with_demand_benchmarks(
+            engine.plan_known(self.plans[lob], self.state.lobs[lob]), lob)
 
     # ---- the Capacity Plan view's data (all the engine's) ----------------------------
     def chart_series(self, lob: str | None) -> tuple[list[str], dict]:
@@ -300,7 +301,8 @@ class Session:
         overlap to show (or on the consolidated view, which has no single LOB)."""
         if lob is None or lob == CONSOLIDATED or lob not in self.plans:
             return None
-        return engine.build_reconciliation(self.plans[lob], self.state.lobs[lob], lob)
+        return engine.build_reconciliation(
+            engine.plan_known(self.plans[lob], self.state.lobs[lob]), self.state.lobs[lob], lob)
 
     def plan_export(self, lob: str | None):
         """(file name, frame) for the plan on screen — the engine's shape."""
@@ -385,7 +387,8 @@ class Session:
 
     def headline(self, lob: str | None) -> dict:
         p = (engine.consolidated_plan(self.state.lobs, self.plans or None)
-             if lob is None or lob == CONSOLIDATED else self.plans[lob])
+             if lob is None or lob == CONSOLIDATED
+             else engine.plan_known(self.plans[lob], self.state.lobs[lob]))
         net = p["Net FTE"]
         return {"avg_required": float(p["Required FTE"].mean()),
                 "avg_staffed": float(p["Staffed FTE"].mean()),
@@ -771,6 +774,12 @@ class Session:
         d = self.state.lobs[lob]
         return engine.class_status_view(d["nh"], d["demand"]["Week"].astype(str).tolist(),
                                         budget=self.class_budget_view())
+
+    def line_gap_note(self, lob: str) -> str:
+        return engine.line_gap_note(lob, self.state.lobs[lob], self.plans.get(lob))
+
+    def breakdown(self, week: str | None = None) -> dict:
+        return engine.consolidated_breakdown(self.state.lobs, self.plans or None, week)
 
     def consolidated_notes(self) -> dict:
         return engine.consolidated_notes(self.state.lobs, self.plans or None)

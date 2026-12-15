@@ -2551,6 +2551,113 @@ def consolidated_headline(plan: pd.DataFrame) -> dict:
             "weeks_short": str(int((net < 0).sum())) if known else "—"}
 
 
+def plan_known(plan: pd.DataFrame, lob: dict) -> pd.DataFrame:
+    """One line's plan as it may be SHOWN (2026-12-15): in a week with
+    forecast contacts and no usable AHT the engine computes a requirement of
+    0, which reads as fully covered — so the demand rows are blank there.
+    `compute_plan` itself is unchanged; this is what grids, tiles and exports
+    draw. The same frame comes back when there is no such week."""
+    try:
+        m = aht_gap_mask(lob, plan)
+    except Exception:                     # noqa: BLE001 — cannot tell: show what was computed
+        return plan
+    if len(m) != len(plan) or not m.any():
+        return plan
+    out = plan.copy()
+    for c in CONSOLIDATED_DEMAND_ROWS:
+        if c in out.columns:
+            out[c] = pd.to_numeric(out[c], errors="coerce").astype(float).where(~m)
+    return out
+
+
+def line_gap_note(name: str, lob: dict, plan: pd.DataFrame | None = None) -> str:
+    """The sentence above one line's plan when some weeks are unknown; "" if none."""
+    try:
+        m = aht_gap_mask(lob, plan)
+    except Exception:                     # noqa: BLE001
+        return ""
+    if not m.any():
+        return ""
+    wk = lob["demand"]["Week"].astype(str).tolist()
+    return (f"**Required FTE, Net FTE, workload and volume capacity are blank for "
+            f"{int(m.sum())} week(s)** of {name}: it forecasts contacts there with no "
+            f"{display_label('AHT (sec)')} (blank or 0), so what it needs is unknown — not "
+            f"zero. First the week of {week_words(wk[int(np.flatnonzero(m)[0])])}. Type the "
+            "AHT on Weekly Inputs. The tiles cover only the weeks that are known.")
+
+
+BREAKDOWN_COLUMNS = ["LOB", "Forecast contacts", "Required FTE", "Staffed FTE", "Net FTE",
+                     "Position"]
+BREAKDOWN_TOTAL = "All lines"
+BREAKDOWN_LABEL = "Line by line for the week of"
+
+
+def consolidated_breakdown(lobs: dict, plans: dict | None = None, week: str | None = None) -> dict:
+    """What is behind one week of the all-lines grid: each line's forecast,
+    required, staffed and net, and a word for its position. A line that
+    forecasts contacts with no usable AHT is Unknown and blank, and the total
+    is blank with it. `week` defaults to the worst week that is known."""
+    plans = plans or {n: compute_plan(d) for n, d in lobs.items()}
+    cons = consolidated_plan(lobs, plans)
+    weeks = cons["Week"].astype(str).tolist()
+    net_all = pd.to_numeric(cons["Net FTE"], errors="coerce")
+    if week not in weeks:
+        week = weeks[int(net_all.idxmin())] if net_all.notna().any() else weeks[0]
+    i = weeks.index(week)
+    gaps = consolidated_gaps(lobs, plans)
+    rows = []
+    for name, p in plans.items():
+        def at(c):
+            return float(pd.to_numeric(p[c], errors="coerce").iloc[i]) if c in p else np.nan
+        fc, req, stf, net = at("Forecast (final)"), at("Required FTE"), at("Staffed FTE"), at("Net FTE")
+        if name in gaps and bool(gaps[name][i]):
+            req = net = np.nan
+            word = "Unknown"
+        else:
+            if np.isnan(req) and not fc > 0:      # a legal no-forecast week: needs nobody
+                req, net = 0.0, stf
+            # the grid's own rule (`< 0`, as "Lines short" counts it)
+            word = "Unknown" if np.isnan(net) else "Short" if net < 0 else "Covered"
+        rows.append({"LOB": name, "Forecast contacts": fc, "Required FTE": req,
+                     "Staffed FTE": stf, "Net FTE": net, "Position": word})
+    f = pd.DataFrame(rows, columns=BREAKDOWN_COLUMNS)
+    unknown = f["Position"].eq("Unknown")
+    tot = {"LOB": BREAKDOWN_TOTAL,
+           "Forecast contacts": f["Forecast contacts"].sum(min_count=1),
+           "Required FTE": np.nan if unknown.any() else f["Required FTE"].sum(),
+           "Staffed FTE": f["Staffed FTE"].sum(min_count=1),
+           "Net FTE": np.nan if unknown.any() else f["Net FTE"].sum(),
+           "Position": ""}
+    short, over = f[f["Position"] == "Short"], f[(f["Position"] == "Covered") & (f["Net FTE"] > 0)]
+    tot["Position"] = (f"{int(unknown.sum())} unknown" if unknown.any() else
+                       f"{len(short)} short" if len(short) else "Covered")
+    table = pd.concat([f, pd.DataFrame([tot])], ignore_index=True)
+
+    def txt(v, fmt):
+        return "—" if pd.isna(v) else fmt.format(v)
+    shown = pd.DataFrame({
+        "LOB": table["LOB"],
+        "Forecast contacts": [txt(v, "{:,.0f}") for v in table["Forecast contacts"]],
+        "Required FTE": [txt(v, "{:,.1f}") for v in table["Required FTE"]],
+        "Staffed FTE": [txt(v, "{:,.1f}") for v in table["Staffed FTE"]],
+        "Net FTE": [txt(v, "{:+,.1f}") for v in table["Net FTE"]],
+        "Position": table["Position"]})
+    bits = []
+    if len(short):
+        bits.append(f"**{len(short)} line(s) short by {abs(float(short['Net FTE'].sum())):,.1f} "
+                    "FTE** in total")
+    if len(over):
+        bits.append(f"{len(over)} line(s) over by {float(over['Net FTE'].sum()):,.1f}")
+    if unknown.any():
+        bits.append(f"{int(unknown.sum())} unknown (forecast with no AHT): "
+                    + ", ".join(f.loc[unknown, "LOB"]))
+    text = ("; ".join(bits) if bits else "Every line is covered") + "."
+    if len(short) and len(over):
+        text += " One line's surplus does not cover another's shortage."
+    return {"weeks": weeks, "week": week, "table": table, "shown": shown, "text": text,
+            "label": BREAKDOWN_LABEL, "title": f"{BREAKDOWN_LABEL} {week_words(week)}"}
+
+
 def consolidated_gaps(lobs: dict, plans: dict | None = None) -> dict:
     """{line: mask of weeks with forecast contacts and no usable AHT}, only
     for lines that have any."""
@@ -7738,14 +7845,49 @@ def _usable_weeks(g: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         return pd.to_numeric(g[c], errors="coerce") if c in g else pd.Series(np.nan, index=g.index)
 
     ans, aht, handle = num("Answered Contacts"), num("Actual AHT (sec)"), num("Handle Sec")
-    ok = ans.notna() & (ans > 0) & (handle.notna() if handle.notna().any() else aht.notna())
+    # A figure that cannot be right is not evidence (2026-12-15): answered
+    # contacts with NO handle time is a broken export, not an AHT of zero, and
+    # AUX time above staffed time is not a shrinkage of 130%. Such a week is
+    # left out and named (`_invalid_weeks`), never averaged in.
+    ok = ans.notna() & (ans > 0) & ((handle > 0) if handle.notna().any() else (aht > 0))
     if not ans.notna().any():
-        ok = aht.notna()                 # an export with AHT and no counts at all
+        ok = aht > 0                     # an export with AHT and no counts at all
     hrs, aux, shr = num("Staffed Hrs"), num("AUX Hrs"), num("In-Office Shrink %")
-    oks = hrs.notna() & (hrs > 0) & (aux.notna() if aux.notna().any() else shr.notna())
+    oks = hrs.notna() & (hrs > 0) & (((aux >= 0) & (aux <= hrs)) if aux.notna().any()
+                                     else ((shr >= 0) & (shr <= 100)))
     if not hrs.notna().any():
-        oks = shr.notna()
-    return ok, oks
+        oks = (shr >= 0) & (shr <= 100)
+    return ok.fillna(False), oks.fillna(False)
+
+
+def _invalid_weeks(g: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+    """The rows `_usable_weeks` refuses because the figure is IMPOSSIBLE, not
+    because it is missing: (no handle time against answered contacts, AUX time
+    outside 0..staffed time)."""
+    def num(c):
+        return pd.to_numeric(g[c], errors="coerce") if c in g else pd.Series(np.nan, index=g.index)
+
+    ans, aht, handle = num("Answered Contacts"), num("Actual AHT (sec)"), num("Handle Sec")
+    fig = handle if handle.notna().any() else aht
+    bad_a = (fig.notna() & (fig <= 0)) & ((ans > 0) | ~ans.notna().any())
+    hrs, aux, shr = num("Staffed Hrs"), num("AUX Hrs"), num("In-Office Shrink %")
+    if aux.notna().any() and hrs.notna().any():
+        bad_s = (hrs > 0) & aux.notna() & ((aux < 0) | (aux > hrs))
+    else:
+        bad_s = shr.notna() & ((shr < 0) | (shr > 100))
+    return bad_a.fillna(False), bad_s.fillna(False)
+
+
+def measured_aht_ok(v) -> bool:
+    """A measured AHT that may be written to a plan: finite and above 0."""
+    v = pd.to_numeric(v, errors="coerce")
+    return bool(pd.notna(v) and np.isfinite(v) and float(v) > 0)
+
+
+def measured_shrink_ok(v) -> bool:
+    """A measured in-office shrink that may be a seed: 0 up to (not at) 100."""
+    v = pd.to_numeric(v, errors="coerce")
+    return bool(pd.notna(v) and np.isfinite(v) and 0 <= float(v) < 100)
 
 
 COVERAGE_MIN_WEEKS = 4
@@ -7876,8 +8018,12 @@ def calibration_preview(meas: pd.DataFrame, lines=None, start_week=None, end_wee
         mask = _apply_mask(d, start_week, end_week)
         m_aht = meas.loc[lob].get("Measured AHT (sec)", np.nan)
         m_shr = meas.loc[lob].get("Measured In-Office Shrink %", np.nan)
-        if not mask.any() or pd.isna(m_aht):
+        if not mask.any() or not measured_aht_ok(m_aht):
             continue
+        if shrink and pd.notna(m_shr) and not measured_shrink_ok(m_shr):
+            notes.append(f"**{lob}**: a measured in-office shrink of {float(m_shr):,.1f}% is not "
+                         "a usable figure — the shrinkage seed is left as it is.")
+            m_shr = np.nan
         weeks_n = max(weeks_n, int(mask.sum()))
         cur = pd.to_numeric(d["demand"]["AHT (sec)"], errors="coerce").to_numpy(dtype=float)
         # SELECTED is the range; CHANGED is the weeks whose AHT would actually
@@ -7908,6 +8054,11 @@ def calibration_preview(meas: pd.DataFrame, lines=None, start_week=None, end_wee
             "Worst Net FTE proposed": over(p1, "Net FTE", np.min),
             "Weeks selected": int(mask.sum()), "Weeks changed": int(differs.sum()),
             "_seed": seed_moves})
+        # the token covers what the preview SHOWS: anything that moves these
+        # staffing figures (occupancy, headcount, CPM…) makes the preview stale
+        sig.append(tuple(None if pd.isna(rows[-1][k]) else round(float(rows[-1][k]), 3)
+                         for k in ("Avg Required FTE now", "Avg Required FTE proposed",
+                                   "Worst Net FTE now", "Worst Net FTE proposed")))
         if lob in set(meas.attrs.get("thin_aht", [])):
             notes.append(f"**{lob}**: the measured AHT rests on fewer than "
                          f"{CALIBRATION_MIN_WEEKS} usable weeks — a first read.")
@@ -7997,13 +8148,22 @@ def calibration_view(comb: pd.DataFrame, mapped_lobs, lobs: dict | None = None,
         wk = sorted(g.loc[m, "Week"].astype(str))
         return f"{week_words(wk[0])} – {week_words(wk[-1])}" if wk else "—"
 
+    invalid_a, invalid_s, handle_gaps = {}, {}, {}
     for lob, g in full.groupby("LOB"):
         r = {}
         ans, aht, handle = num(g, "Answered Contacts"), num(g, "Actual AHT (sec)"), num(g, "Handle Sec")
         hrs, aux, shr = num(g, "Staffed Hrs"), num(g, "AUX Hrs"), num(g, "In-Office Shrink %")
         ok, oks = _usable_weeks(g)
+        bad_a, bad_s = _invalid_weeks(g)
+        if bad_a.any():
+            invalid_a[lob] = int(g.loc[bad_a, "Week"].nunique())
+        if bad_s.any():
+            invalid_s[lob] = int(g.loc[bad_s, "Week"].nunique())
+        gap_n = num(g, "Handle Gaps")[ok].sum()
+        if pd.notna(gap_n) and gap_n > 0:
+            handle_gaps[lob] = int(gap_n)
         n_aht = n_shr = 0
-        if ok.any():
+        if ok.any() and ans.notna().any():
             # unrounded handle time when the rollup carried it, else the weekly
             # AHT weighted by ANSWERED contacts (never offered)
             total = handle[ok].sum() if handle.notna().any() else (aht[ok] * ans[ok]).sum()
@@ -8011,20 +8171,20 @@ def calibration_view(comb: pd.DataFrame, mapped_lobs, lobs: dict | None = None,
             r["Answered contacts"] = float(ans[ok].sum())
             n_aht = int(g.loc[ok, "Week"].nunique())
             r["AHT range"] = span(g, ok)
-        elif aht.notna().any() and not ans.notna().any():
-            r["Measured AHT (sec)"] = float(aht.mean())     # no counts in this export
-            n_aht = int(g.loc[aht.notna(), "Week"].nunique())
-            r["AHT range"] = span(g, aht.notna())
-        if oks.any():
+        elif (aht > 0).any() and not ans.notna().any():
+            r["Measured AHT (sec)"] = float(aht[aht > 0].mean())   # no counts in this export
+            n_aht = int(g.loc[aht > 0, "Week"].nunique())
+            r["AHT range"] = span(g, aht > 0)
+        if oks.any() and hrs.notna().any():
             total = aux[oks].sum() if aux.notna().any() else (shr[oks] / 100 * hrs[oks]).sum()
             r["Measured In-Office Shrink %"] = float(total / hrs[oks].sum() * 100)
             r["Staffed hours"] = float(hrs[oks].sum())
             n_shr = int(g.loc[oks, "Week"].nunique())
             r["Shrink range"] = span(g, oks)
-        elif shr.notna().any() and not hrs.notna().any():
-            r["Measured In-Office Shrink %"] = float(shr.mean())
-            n_shr = int(g.loc[shr.notna(), "Week"].nunique())
-            r["Shrink range"] = span(g, shr.notna())
+        elif oks.any() and not hrs.notna().any():
+            r["Measured In-Office Shrink %"] = float(shr[oks].mean())
+            n_shr = int(g.loc[oks, "Week"].nunique())
+            r["Shrink range"] = span(g, oks)
         if r:
             # each figure's OWN evidence: weeks, range, a confidence word
             r["AHT weeks"], r["AHT confidence"] = n_aht, _confidence(n_aht)
@@ -8076,6 +8236,21 @@ def calibration_view(comb: pd.DataFrame, mapped_lobs, lobs: dict | None = None,
         bits.append("**Coverage uncertain** for "
                     + ", ".join(f"{l} ({norms[l]['why']})" for l in unsure)
                     + " — which weeks count as complete cannot be established reliably.")
+    if invalid_a:
+        bits.append("**Left out as impossible** — answered contacts with no handle time: "
+                    + ", ".join(f"{l} ({n} week(s))" for l, n in invalid_a.items())
+                    + ". That is a broken export, not an AHT of zero; check the talk, hold and "
+                      "after-call columns.")
+    if invalid_s:
+        bits.append("**Left out as impossible** — AUX time above staffed time (or negative): "
+                    + ", ".join(f"{l} ({n} week(s))" for l, n in invalid_s.items())
+                    + ". Check which AUX codes are counted and the staffed-time column.")
+    if handle_gaps:
+        bits.append("**AHT may be understated** for "
+                    + ", ".join(f"{l} ({n} interval(s))" for l, n in handle_gaps.items())
+                    + ": those intervals have answered contacts and a blank talk, hold or "
+                      "after-call time, which counts as none. If a blank means none in "
+                      "your export, the figure is right as it stands.")
     missing = [l for l in mapped_lobs if l not in lobs]
     meas.attrs["thin_aht"] = list(thin)
     return {"meas": meas, "missing": missing, "basis_note": " ".join(bits),
@@ -8128,14 +8303,14 @@ def apply_measured(meas: pd.DataFrame, lobs: dict | None = None, shrink: bool = 
     if token is not None and calibration_preview(meas, lines, start_week, end_week, shrink,
                                                  lobs)["token"] != token:
         return PREVIEW_STALE
-    applied, ranged, n_changed = [], bool(start_week or end_week), 0
+    applied, ranged, n_changed, seeded = [], bool(start_week or end_week), 0, 0
     for lob in [l for l in meas.index if l in lobs and (lines is None or l in lines)]:
         a = lobs[lob]
         mask = _apply_mask(a, start_week, end_week)
         # the SAME test as calibration_preview: a line with no measured AHT is
         # in neither — its shrinkage seed never changes unannounced
         if not mask.any() or "Measured AHT (sec)" not in meas \
-                or pd.isna(meas.loc[lob, "Measured AHT (sec)"]):
+                or not measured_aht_ok(meas.loc[lob, "Measured AHT (sec)"]):
             continue
         # float, never int: a whole-number column turns the grid
         # into an integer editor that rejects decimals. Only the weeks
@@ -8145,7 +8320,7 @@ def apply_measured(meas: pd.DataFrame, lobs: dict | None = None, shrink: bool = 
         differs = int((mask & ~(col.notna() & (col.round(1) == new)).to_numpy()).sum())
         seed = (round(float(meas.loc[lob, "Measured In-Office Shrink %"]), 1)
                 if shrink and "Measured In-Office Shrink %" in meas
-                and pd.notna(meas.loc[lob, "Measured In-Office Shrink %"]) else None)
+                and measured_shrink_ok(meas.loc[lob, "Measured In-Office Shrink %"]) else None)
         seed_moves = seed is not None and seed != a["assumptions"].get("shrinkage_pct")
         if not differs and not seed_moves:
             continue                    # already there: not a change, not reported as one
@@ -8155,6 +8330,7 @@ def apply_measured(meas: pd.DataFrame, lobs: dict | None = None, shrink: bool = 
             a["assumptions"]["shrinkage_pct"] = seed
         n_changed += differs
         applied.append(lob)
+        seeded += bool(seed_moves)
     if not applied:
         return ""
     aw = apply_weeks(lobs)
@@ -8163,8 +8339,9 @@ def apply_measured(meas: pd.DataFrame, lobs: dict | None = None, shrink: bool = 
              f"{week_words(end_week or aw['weeks'][-1])}")
     where += f" ({n_changed} week(s) changed)" if ranged else ""
     return (f"Applied measured AHT to {where}"
-            + (", and in-office shrinkage as the shrinkage seed (blank weeks only)," if shrink
-               else " (shrinkage left as it was)") + f" for: {', '.join(applied)}.")
+            + (", and in-office shrinkage as the shrinkage seed (blank weeks only),"
+               if shrink and seeded else " (shrinkage left as it was)")
+            + f" for: {', '.join(applied)}.")
 
 
 def real_data_view(period: str = MEASURE_PERIOD_DEFAULT) -> dict:

@@ -1871,7 +1871,8 @@ def render_plan_grid(plan: pd.DataFrame, note: str, lob: str | None = None):
             return [""] * len(row)
         # Pale tint + saturated ink: readable on the light Member Hall theme.
         # (Values come from brand so a palette change lands here too.)
-        return [f"background-color:{brand.SHORT_BG};color:{brand.SHORT};font-weight:600"
+        return ["" if pd.isna(v) else          # unknown is neither short nor covered
+                f"background-color:{brand.SHORT_BG};color:{brand.SHORT};font-weight:600"
                 if v < 0 else
                 f"background-color:{brand.COVERED_BG};color:{brand.COVERED};font-weight:600"
                 for v in row]
@@ -3456,6 +3457,16 @@ elif view == CONSOLIDATED:
     if _cn["exposure"]:
         st.markdown(_cn["exposure"])
     plan_chart_with_benchmarks(plan, None)
+    # What is behind one week of the totals: each line's own position.
+    _bw = plan["Week"].astype(str).tolist()
+    if st.session_state.get("cons_week") not in _bw:
+        st.session_state["cons_week"] = engine.consolidated_breakdown(
+            st.session_state.lobs, _cplans)["week"]      # the worst known week
+    st.selectbox(engine.BREAKDOWN_LABEL, _bw, key="cons_week", format_func=engine.week_words)
+    _bd = engine.consolidated_breakdown(st.session_state.lobs, _cplans,
+                                        st.session_state["cons_week"])
+    st.markdown(_bd["text"])
+    st.dataframe(_bd["shown"], hide_index=True, width="stretch", key="cons_breakdown")
 
     st.subheader("Net FTE by LOB")
     by_lob = pd.DataFrame({"Week": plan["Week"]})
@@ -3832,16 +3843,22 @@ else:
                        + " Amber = over budget.")
 
     plan = compute_plan(lob)
+    # what is SHOWN: a week with forecast and no AHT has an unknown requirement
+    _shown = engine.plan_known(plan, lob)
     with tab_plan:
+        _gap = engine.line_gap_note(view, lob, plan)
+        if _gap:
+            st.warning(_gap)
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Avg Required FTE", f"{plan['Required FTE'].mean():.1f}")
-        c2.metric("Avg Staffed FTE", f"{plan['Staffed FTE'].mean():.1f}")
-        c3.metric("Worst-Week Net FTE", f"{plan['Net FTE'].min():+.1f}")
-        c4.metric("Weeks Understaffed", int((plan["Net FTE"] < 0).sum()))
+        _lh = engine.consolidated_headline(_shown)
+        c1.metric("Avg Required FTE", _lh["avg_required"])
+        c2.metric("Avg Staffed FTE", _lh["avg_staffed"])
+        c3.metric("Worst-Week Net FTE", _lh["worst_net"])
+        c4.metric("Weeks Understaffed", _lh["weeks_short"])
         plan_chart_with_benchmarks(plan, view)
         with brand.section("plan", "Plan — weeks across, metrics down"):
             render_plan_grid(
-                plan_with_demand_benchmarks(plan, view),
+                plan_with_demand_benchmarks(_shown, view),
                 "Net FTE shaded red where understaffed. Actual Offered "
                 "rows (+ variance vs plan) appear when the loaded ACD weeks overlap the "
                 "plan horizon. **CPM (actual)** is derived, never entered: actual contacts "
@@ -3857,7 +3874,7 @@ else:
         render_attrition_trend(plan, lob["roster"], view)
 
         with brand.section("recon", "Actuals & variance"):
-            recon = build_reconciliation(plan, lob, view)
+            recon = build_reconciliation(_shown, lob, view)
             if recon is not None:
                 render_reconciliation(recon, view)
                 st.caption(

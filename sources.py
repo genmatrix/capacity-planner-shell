@@ -581,6 +581,15 @@ def split_weekly(df: pd.DataFrame, assumptions: dict | None = None
             handle = float(talk) + float(hold) + float(acw)
             row["Actual AHT (sec)"] = round(handle / float(answered), 1)
             row["Handle Sec"] = handle          # unrounded: calibration sums it
+            # Intervals that answered contacts but have a blank talk, hold or
+            # after-call time add nothing for that part, so the week's AHT can
+            # be UNDERSTATED. The figure is kept (a blank may also mean "none")
+            # and the count rides along so calibration can say so.
+            parts = [c for c in ("acdtime", "holdtime", "acwtime") if c in have]
+            gaps = int(((pd.to_numeric(g["acdcalls"], errors="coerce") > 0)
+                        & g[parts].isna().any(axis=1)).sum())
+            if gaps:
+                row["Handle Gaps"] = float(gaps)
         if pd.notna(accepted) and pd.notna(offered) and offered > 0:
             row["Actual SL %"] = round(float(accepted) / float(offered) * 100, 1)
         if pd.notna(abandoned):
