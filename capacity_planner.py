@@ -1436,6 +1436,12 @@ with st.sidebar:
         # as_*_{view} keys behave exactly as they did inline — which is what
         # keeps _purge_assumption_widgets() and the AppTest checks working.
         with st.popover(f"Assumptions — {view}", width="stretch"):
+            _chan_vals = [v for v, _t in engine.CHANNELS]
+            a["channel"] = st.selectbox(
+                "Channel", _chan_vals, index=_chan_vals.index(engine.line_channel(
+                    st.session_state.lobs[view])),
+                format_func=dict(engine.CHANNELS).get, disabled=RO,
+                key=f"as_chan_{view}", help=engine.CHANNEL_HELP)
             a["starting_hc"] = st.number_input(
                 "Starting HC — full-time", 0.0, 2000.0,
                 float(a["starting_hc"] or 0.0), 1.0, disabled=RO,
@@ -1887,12 +1893,12 @@ def _week_notes_editor(lob: str, notes: dict) -> None:
             st.rerun()      # the table above was drawn before this grid
 
 
-def plan_chart_with_benchmarks(plan: pd.DataFrame, lob: str | None):
+def plan_chart_with_benchmarks(plan: pd.DataFrame, lob: str | None, names=None):
     """The Capacity Plan's chart IS the Executive View's demand-vs-supply chart
     for this page's scope (2026-10-14) — one chart, one basis, so the two
     pages can never disagree. (The WFM feed's interval Required FTE overlay
     went with that feed on 2026-07-31.)"""
-    names = [lob] if lob else list(st.session_state.lobs)
+    names = [lob] if lob else list(names or st.session_state.lobs)
     if render_demand_supply_chart(names, plan["Week"].tolist()):
         _partial_note(lob)
 
@@ -1971,6 +1977,22 @@ def _ev_tiles(tiles: list[dict]) -> list[dict]:
             for t in tiles]
 
 
+def channel_scope_picker() -> str | None:
+    """Which lines an all-lines view adds up — shown only when the plan has
+    both phone and chat lines (`engine.channel_scopes`). None = every line."""
+    opts = engine.channel_scopes(st.session_state.lobs)
+    if not opts:
+        return None
+    kept = st.session_state.get("_channel_scope_kept")
+    if st.session_state.get("channel_scope") not in opts:
+        st.session_state["channel_scope"] = (kept if kept in opts
+                                             else engine.CHANNEL_SCOPE_DEFAULT)
+    pick = st.radio(engine.CHANNEL_SCOPE_LABEL, opts, horizontal=True, key="channel_scope",
+                    help=engine.CHANNEL_HELP)
+    st.session_state["_channel_scope_kept"] = pick
+    return pick
+
+
 def render_executive_view():
     # Every number, verdict and sentence on this page comes from
     # `engine.executive_view(scope)` — the desktop app draws the same dict.
@@ -1990,8 +2012,9 @@ def render_executive_view():
              "chart and card below follows, including the change vs the last "
              "published version.")
     scope = None if _pick == _ALL else _pick
+    _chan = channel_scope_picker() if scope is None else None
 
-    ev = executive_view(scope)
+    ev = executive_view(scope, channel=_chan)
     if ev is None:                     # scoped LOB vanished mid-rerun
         st.warning(f"{_pick} is no longer in the plan.")
         return
@@ -1999,6 +2022,8 @@ def render_executive_view():
     cons_net = ev["net"]
 
     st.caption(ev["caption"])
+    if ev.get("channel_note"):
+        st.caption(ev["channel_note"])
     brand.pill_row(ev["pills"])
     brand.stat_row(_ev_tiles(ev["tiles_actual"]))
     brand.stat_row(_ev_tiles(ev["tiles_plan"]))
@@ -2069,7 +2094,7 @@ def render_executive_view():
     # validated data hues stay (DEMAND for required, SUPPLY for staffing);
     # planned is the dashed line / pale fill, actual the solid line / deeper
     # fill. Actuals stop at the last complete ACD week.
-    _scope_name = "all lines of business" if scope is None else scope
+    _scope_name = ev["scope_name"]
     with brand.section("walk", f"Demand vs. supply — {_scope_name}"):
         render_demand_supply_chart(lobs, weeks, plans)
         _tr = _today_rule(weeks)
@@ -3038,9 +3063,16 @@ elif page == "Change log":
     render_changelog_page()
 elif view == CONSOLIDATED:
     st.header("Consolidated — all LOBs")
-    _cplans = {n: compute_plan(d) for n, d in st.session_state.lobs.items()}
-    plan = consolidated_view(st.session_state.lobs, _cplans)
-    _cn = engine.consolidated_notes(st.session_state.lobs, _cplans)
+    # Phones and chat are not added together unless asked: `_clobs` is the set
+    # of lines this view adds up (every line when the plan has one channel).
+    _chan = channel_scope_picker()
+    _clobs, _ = engine.channel_pick(_chan, st.session_state.lobs)
+    _chan_note = engine.channel_note(_chan, st.session_state.lobs)
+    if _chan_note:
+        st.caption(_chan_note)
+    _cplans = {n: compute_plan(d) for n, d in _clobs.items()}
+    plan = consolidated_view(_clobs, _cplans)
+    _cn = engine.consolidated_notes(_clobs, _cplans)
     if _cn["warning"]:
         st.warning(_cn["warning"])
     c1, c2, c3, c4 = st.columns(4)
@@ -3051,22 +3083,22 @@ elif view == CONSOLIDATED:
     c4.metric("Weeks Understaffed", _ch["weeks_short"])
     if _cn["exposure"]:
         st.markdown(_cn["exposure"])
-    plan_chart_with_benchmarks(plan, None)
+    plan_chart_with_benchmarks(plan, None, list(_clobs))
     # What is behind one week of the totals: each line's own position.
     _bw = plan["Week"].astype(str).tolist()
     if st.session_state.get("cons_week") not in _bw:
         st.session_state["cons_week"] = engine.consolidated_breakdown(
-            st.session_state.lobs, _cplans)["week"]      # the worst known week
+            _clobs, _cplans)["week"]      # the worst known week
     st.selectbox(engine.BREAKDOWN_LABEL, _bw, key="cons_week", format_func=engine.week_words)
-    _bd = engine.consolidated_breakdown(st.session_state.lobs, _cplans,
+    _bd = engine.consolidated_breakdown(_clobs, _cplans,
                                         st.session_state["cons_week"])
     st.markdown(_bd["text"])
     st.dataframe(_bd["shown"], hide_index=True, width="stretch", key="cons_breakdown")
 
     st.subheader("Net FTE by LOB")
     by_lob = pd.DataFrame({"Week": plan["Week"]})
-    for lob, d in st.session_state.lobs.items():
-        by_lob[lob] = compute_plan(d)["Net FTE"].to_numpy()
+    for lob in _clobs:
+        by_lob[lob] = _cplans[lob]["Net FTE"].to_numpy()
     st.line_chart(by_lob.set_index("Week"))
     render_plan_grid(plan, engine.CONSOLIDATED_NOTE)
     with brand.section("attr_month_all", "Attrition — month over month, all LOBs",
@@ -3078,7 +3110,7 @@ elif view == CONSOLIDATED:
                        "leavers. Rates are recorded × 52 ÷ start-of-week headcount; "
                        "Assumed %/yr is the headcount-weighted blend of the lines' "
                        "assumptions."):
-        _mm = attrition_by_month_consolidated(st.session_state.lobs, "all")
+        _mm = attrition_by_month_consolidated(_clobs, "all")
         if _mm is not None and not _mm.empty:
             _render_month_table(_mm, "all")
         else:

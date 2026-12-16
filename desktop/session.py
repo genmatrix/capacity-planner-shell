@@ -274,18 +274,38 @@ class Session:
             except Exception:               # noqa: BLE001
                 pass
 
+    # ---- channels: which lines an all-lines view adds up (the engine's rule) ----
+    channel_scope: str | None = None          # None = the default (phones)
+
+    def channel_scopes(self) -> list[str]:
+        return engine.channel_scopes(self.state.lobs)
+
+    def channel_now(self) -> str | None:
+        """The scope in use, or None when the plan has one channel."""
+        opts = self.channel_scopes()
+        if not opts:
+            return None
+        return self.channel_scope if self.channel_scope in opts else engine.CHANNEL_SCOPE_DEFAULT
+
+    def channel_note(self) -> str:
+        return engine.channel_note(self.channel_now(), self.state.lobs)
+
+    def _all(self) -> tuple[dict, dict | None]:
+        """(lines, plans) an all-lines view adds up."""
+        return engine.channel_pick(self.channel_now(), self.state.lobs, self.plans or None)
+
     def plan_frame(self, lob: str | None):
         """The plan as the Capacity Plan page shows it: one LOB (with its
         actual rows when the feed overlaps), or the consolidated totals."""
         if lob is None or lob == CONSOLIDATED:
-            return engine.consolidated_view(self.state.lobs, self.plans or None)
+            return engine.consolidated_view(*self._all())
         return engine.plan_with_demand_benchmarks(
             engine.plan_known(self.plans[lob], self.state.lobs[lob]), lob)
 
     # ---- the Capacity Plan view's data (all the engine's) ----------------------------
     def chart_series(self, lob: str | None) -> tuple[list[str], dict]:
         """(weeks, the four demand/supply series) for one LOB or all of them."""
-        names = self.lob_names() if lob is None or lob == CONSOLIDATED else [lob]
+        names = list(self._all()[0]) if lob is None or lob == CONSOLIDATED else [lob]
         weeks = next(iter(self.plans.values()))["Week"].tolist() if self.plans else []
         return weeks, engine.demand_supply_fte(names, weeks, self.plans)
 
@@ -294,7 +314,7 @@ class Session:
         built on the plans this session already computed."""
         scope = None if lob is None or lob == CONSOLIDATED else lob
         plans = {l: p for l, p in self.plans.items() if scope is None or l == scope}
-        return engine.executive_view(scope, plans) if plans else None
+        return engine.executive_view(scope, plans, self.channel_now()) if plans else None
 
     def reconciliation(self, lob: str | None):
         """Plan vs measured actuals, weeks across — None when there is no
@@ -321,7 +341,7 @@ class Session:
     def attrition(self, lob: str | None):
         """(cumulative trend frame, month-by-month frame); either may be None."""
         if lob is None or lob == CONSOLIDATED or lob not in self.plans:
-            return None, engine.attrition_by_month_consolidated(self.state.lobs, "all")
+            return None, engine.attrition_by_month_consolidated(self._all()[0], "all")
         plan, roster = self.plans[lob], self.state.lobs[lob]["roster"]
         return (engine.attrition_trend_frame(plan, roster, "all"),
                 engine.attrition_by_month(plan, roster, "all"))
@@ -386,7 +406,7 @@ class Session:
         return True
 
     def headline(self, lob: str | None) -> dict:
-        p = (engine.consolidated_plan(self.state.lobs, self.plans or None)
+        p = (engine.consolidated_plan(*self._all())
              if lob is None or lob == CONSOLIDATED
              else engine.plan_known(self.plans[lob], self.state.lobs[lob]))
         net = p["Net FTE"]
@@ -621,7 +641,7 @@ class Session:
         consolidated view (the engine's shape)."""
         name = None if lob is None or lob == CONSOLIDATED else lob
         weeks = next(iter(self.plans.values()))["Week"].tolist() if self.plans else []
-        return engine.week_notes_view(self.state.lobs, name, weeks)
+        return engine.week_notes_view(self.state.lobs if name else self._all()[0], name, weeks)
 
     def set_week_notes(self, lob: str, changes: dict) -> bool:
         """Set or clear week notes ({week: text}; blank removes). One undo
@@ -840,10 +860,10 @@ class Session:
         return engine.line_gap_note(lob, self.state.lobs[lob], self.plans.get(lob))
 
     def breakdown(self, week: str | None = None) -> dict:
-        return engine.consolidated_breakdown(self.state.lobs, self.plans or None, week)
+        return engine.consolidated_breakdown(*self._all(), week)
 
     def consolidated_notes(self) -> dict:
-        return engine.consolidated_notes(self.state.lobs, self.plans or None)
+        return engine.consolidated_notes(*self._all())
 
     def class_budget_view(self) -> dict:
         """The headcount budget against the working plan, all lines added up

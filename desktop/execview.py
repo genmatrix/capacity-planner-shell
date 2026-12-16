@@ -592,7 +592,8 @@ class ExecView(QScrollArea):
         self.content.setVisible(ev is not None)
         if ev is None:
             return
-        self.caption.setText(ev["caption"])
+        self.caption.setText(ev["caption"] + ((" · " + ev["channel_note"].replace("**", ""))
+                                              if ev.get("channel_note") else ""))
         _clear(self.pills)
         for text, tone in ev["pills"]:
             self.pills.addWidget(pill(text, tone))

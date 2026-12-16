@@ -194,6 +194,15 @@ class MainWindow(QMainWindow):
         self.remove_line_act = _lm.addAction("Remove the selected line…", self.remove_line)
         self.lines_btn.setMenu(_lm)
         top.addWidget(self.lines_btn)
+        # Which lines "all LOBs" adds up — only when the plan has both phone
+        # and chat lines, and only while all LOBs is what is on screen.
+        self.channel_label = QLabel(engine.CHANNEL_SCOPE_LABEL)
+        self.channel_box = QComboBox()
+        self.channel_box.addItems(list(engine.CHANNEL_SCOPES))
+        self.channel_box.setToolTip(engine.CHANNEL_HELP)
+        self.channel_box.activated.connect(self._channel_picked)
+        top.addWidget(self.channel_label)
+        top.addWidget(self.channel_box)
         top.addStretch(1)
         self.check_btn = QPushButton("Check for plan updates")
         # The side panel (Assumptions / Team plan) earns its width beside the
@@ -749,6 +758,20 @@ class MainWindow(QMainWindow):
             self.lob_box.setCurrentText(CONSOLIDATED)
         self.lob_box.blockSignals(False)
 
+    def _channel_picked(self, _i: int) -> None:
+        self.session.channel_scope = self.channel_box.currentText()
+        self.refresh_all()
+
+    def _sync_channel_box(self) -> None:
+        now = self.session.channel_now()
+        show = now is not None and self.current_lob() == CONSOLIDATED
+        self.channel_label.setVisible(show)
+        self.channel_box.setVisible(show)
+        if now is not None:
+            self.channel_box.blockSignals(True)
+            self.channel_box.setCurrentText(now)
+            self.channel_box.blockSignals(False)
+
     def _lob_picked(self, _i: int) -> None:
         self._lob_chosen = True          # the planner's own choice: never override it
         if self.current_lob() != CONSOLIDATED:
@@ -1113,8 +1136,8 @@ class MainWindow(QMainWindow):
         self.nh_warn.setVisible(bool(self.nh_warn.text()))
         if lob is None and not self.note.text():      # never over a message just shown
             cn = self.session.consolidated_notes()
-            self.note.setText(" ".join(t for t in (cn["warning"], cn["exposure"],
-                                                   engine.CONSOLIDATED_NOTE) if t)
+            self.note.setText(" ".join(t for t in (self.session.channel_note(), cn["warning"],
+                                                   cn["exposure"], engine.CONSOLIDATED_NOTE) if t)
                               .replace("**", ""))
         elif lob is not None and not self.note.text():
             self.note.setText(self.session.line_gap_note(lob).replace("**", ""))
@@ -1122,6 +1145,7 @@ class MainWindow(QMainWindow):
             self.note.setText("")
 
     def refresh_all(self) -> None:
+        self._sync_channel_box()
         lob = self.edit_lob()
         for m in self.grids.values():
             m.set_lob(lob)

@@ -682,6 +682,7 @@ def effective_seasonality(dem: pd.DataFrame, a: dict | None) -> pd.Series:
 
 ASSUMPTION_DEFAULTS = {
     SEAS_SOURCE_KEY: "manual",
+    "channel": "phone",
     "starting_hc_pt": 0.0, "annual_attrition_pct_pt": 0.0,
     "members_own": False, "members_start_own": 0.0, "members_end_own": 0.0,
     "lab_productivity_pct": 50.0, "workload_margin_pct": 5.0,
@@ -950,6 +951,7 @@ ASSUMPTION_LABELS = {
     SEAS_SOURCE_KEY: "Seasonality in use",
     "starting_hc": "Starting HC — full-time",
     "starting_hc_pt": "Starting HC — part-time",
+    "channel": "Channel",
     "members_own": "Own membership base (on/off)",
     "members_start_own": "Members start (own base)",
     "members_end_own": "Members year-end (own base)",
@@ -1690,6 +1692,7 @@ def make_lob(n_weeks: int, seed: int, members0: float, cpm: float,
         }
     )
     assumptions = {
+        "channel": "phone",
         "starting_hc": hc,          # full-time; PT is its own count below
         "starting_hc_pt": 0.0,
         "annual_attrition_pct_pt": 0.0,
@@ -1745,6 +1748,7 @@ def make_blank_lob(n_weeks: int, aht: float = 400.0) -> dict:
         "Actual Grads": pd.Series(dtype="float"),   # blank = use stage attrition
     })
     assumptions = {
+        "channel": "phone",
         "starting_hc": 0.0, "starting_hc_pt": 0.0, "annual_attrition_pct_pt": 0.0,
         "members_own": False, "members_start_own": 0.0, "members_end_own": 0.0,
         "annual_attrition_pct": 28.0, "shrinkage_pct": 32.0,
@@ -2909,6 +2913,77 @@ EXPOSURE_OVER_ROW = "Surplus — lines over"
 EXPOSURE_COUNT_ROW = "Lines short"
 
 
+# ---- channels: phones and chat are never added together by default ------------
+# (2026-12-16, user: "toggle an LOB as chat (rest will default to phones) ...
+# it's mixing headcount for chat with phones ... making our staff HC look way
+# higher when looking at it consolidated".) A line's channel is the assumption
+# `channel`. Nothing in `compute_plan` reads it: it only decides which lines an
+# ALL-LINES view adds up. With every line on one channel there is nothing to
+# choose and every view is exactly what it was.
+CHANNELS = (("phone", "Phones"), ("chat", "Chat"))
+CHANNEL_HELP = ("Phones or chat. It changes no figure on this line. It decides which lines "
+                "the all-lines views add together: chat headcount is kept out of the phone "
+                "totals unless you ask for both.")
+CHANNEL_SCOPE_LABEL = "Lines added together"
+CHANNEL_SCOPES = ("Phones", "Chat", "Phones and chat")
+CHANNEL_SCOPE_DEFAULT = "Phones"
+_CHANNEL_OF_SCOPE = {"Phones": "phone", "Chat": "chat"}
+_CHANNEL_WORDS = {"Phones": "phone LOBs", "Chat": "chat LOBs"}
+
+
+def line_channel(lob_d: dict) -> str:
+    """"chat" or "phone" — anything else stored (or nothing) reads as phones,
+    so every plan saved before the setting existed is all phones."""
+    return "chat" if ((lob_d or {}).get("assumptions") or {}).get("channel") == "chat" else "phone"
+
+
+def channel_scopes(lobs: dict | None = None) -> list[str]:
+    """What an all-lines view can add up: `CHANNEL_SCOPES` when the plan has
+    BOTH phone and chat lines, else [] (no picker — there is only one answer)."""
+    lobs = _S().lobs if lobs is None else lobs
+    kinds = {line_channel(d) for d in lobs.values()}
+    return list(CHANNEL_SCOPES) if len(kinds) > 1 else []
+
+
+def channel_names(scope: str | None = None, lobs: dict | None = None) -> list[str]:
+    """The lines an all-lines view adds up for `scope`, in plan order. A plan
+    on one channel, or "Phones and chat", is every line. An unknown or missing
+    scope on a mixed plan is the default — phones — never everything."""
+    lobs = _S().lobs if lobs is None else lobs
+    if not channel_scopes(lobs) or scope == CHANNEL_SCOPES[2]:
+        return list(lobs)
+    kind = _CHANNEL_OF_SCOPE.get(scope, _CHANNEL_OF_SCOPE[CHANNEL_SCOPE_DEFAULT])
+    return [n for n, d in lobs.items() if line_channel(d) == kind]
+
+
+def channel_words(scope: str | None = None, lobs: dict | None = None) -> str:
+    """"LOBs", "phone LOBs" or "chat LOBs" — how a view names what it added up."""
+    lobs = _S().lobs if lobs is None else lobs
+    if not channel_scopes(lobs) or scope == CHANNEL_SCOPES[2]:
+        return "LOBs"
+    return _CHANNEL_WORDS.get(scope, _CHANNEL_WORDS[CHANNEL_SCOPE_DEFAULT])
+
+
+def channel_note(scope: str | None = None, lobs: dict | None = None) -> str:
+    """One sentence saying which lines are NOT in the totals on screen ("" when
+    every line is)."""
+    lobs = _S().lobs if lobs is None else lobs
+    names = channel_names(scope, lobs)
+    out = [n for n in lobs if n not in names]
+    if not out:
+        return ""
+    w = channel_words(scope, lobs)
+    return (f"**{w[0].upper() + w[1:]} only** — not in these totals: "
+            + ", ".join(out) + ".")
+
+
+def channel_pick(scope: str | None, lobs: dict, plans: dict | None = None) -> tuple[dict, dict | None]:
+    """(`lobs`, `plans`) cut down to the lines `scope` adds up."""
+    names = channel_names(scope, lobs)
+    return ({n: lobs[n] for n in names},
+            None if plans is None else {n: plans[n] for n in names if n in plans})
+
+
 def consolidated_headline(plan: pd.DataFrame) -> dict:
     """The four all-lines tiles as text. Weeks whose requirement is unknown
     are left out, and a year with none known reads "—", never 0."""
@@ -3555,7 +3630,9 @@ def _bench_series_uncached(key: str, col: str, lob: str | None, weeks
     bench = _S().get(key)
     if bench is None or bench.empty or col not in bench.columns:
         return None
-    b = bench if lob is None else bench[bench["LOB"] == lob]
+    # `lob` may be one line, None (every line) or a tuple of lines (a channel).
+    b = (bench if lob is None else bench[bench["LOB"].isin(list(lob))]
+         if isinstance(lob, (tuple, list)) else bench[bench["LOB"] == lob])
     b = _drop_partial_weeks(b)
     if b.empty:
         return None
@@ -9534,7 +9611,7 @@ def real_data_view(period: str = MEASURE_PERIOD_DEFAULT) -> dict:
     return out
 
 
-def _reference_metrics(scope: str | None = None) -> dict | None:
+def _reference_metrics(scope: str | None = None, only: tuple | None = None) -> dict | None:
     """Headline metrics of the last PUBLISHED version — the baseline for the
     Executive View's Δ chips ("what changed since we last published").
 
@@ -9548,8 +9625,10 @@ def _reference_metrics(scope: str | None = None) -> dict | None:
     if not act:
         return None
     cache = _S().get("_ref_metrics")
+    # `only`: the lines an all-lines view adds up (a channel). Part of the key
+    # for the same reason the scope is.
     if cache and cache.get("file") == act.get("file") \
-            and cache.get("scope") == scope:
+            and cache.get("scope") == scope and cache.get("only") == only:
         return cache
     snap = _cached_snapshot(str(_scen()), act["file"])
     if not snap:
@@ -9560,7 +9639,7 @@ def _reference_metrics(scope: str | None = None) -> dict | None:
         # (Members (actual), Attrition (actual), Mentors) was missing here
         # while present everywhere else. `_payload_lobs` is the one path.
         lobs = {l: d for l, d in _payload_lobs(snap).items()
-                if scope is None or l == scope}
+                if (scope is None or l == scope) and (only is None or l in only)}
         if not lobs:            # the scoped LOB did not exist at publish time
             return None
         plans = [compute_plan(v) for v in lobs.values()]
@@ -9575,6 +9654,7 @@ def _reference_metrics(scope: str | None = None) -> dict | None:
         fcst = sum(pl["Forecast (final)"].to_numpy() for pl in plans)
         hc = sum(pl["Production HC"].to_numpy() for pl in plans)
         cache = {"file": act["file"], "version": act["version"], "scope": scope,
+                 "only": only,
                  "avg_req": float(req.mean()), "avg_stf": float(stf.mean()),
                  "coverage": float((net >= 0).mean() * 100),
                  "weeks_short": int((net < 0).sum()),
@@ -10729,6 +10809,7 @@ def delete_class_rows(lob: dict, rows) -> bool:
 _REQ_BASIS_CHOICES = (("workload", "Workload (volume × AHT ÷ occupancy)"),
                       ("erlang", "Erlang C (service-level staffing)"))
 ASSUMPTION_FIELDS = (
+    dict(key="channel", label="Channel", kind="choice", choices=CHANNELS, default="phone"),
     dict(key="starting_hc", label="Starting HC — full-time", kind="float", min=0.0, max=2000.0, step=1.0, default=0.0),
     dict(key="starting_hc_pt", label="Starting HC — part-time", kind="float", min=0.0, max=2000.0, step=1.0, default=0.0),
     dict(key="annual_attrition_pct", label="Annual attrition %", kind="float", min=0.0, max=100.0, step=0.5, default=0.0),
@@ -11531,7 +11612,7 @@ def pva_block(pva: dict | None) -> dict:
                      row("AHT", "aht_d", "{:+.0f}s"), sl]}
 
 
-def _ev_service(scope: str | None, weeks: list[str]) -> dict | None:
+def _ev_service(scope: str | None, weeks: list[str], only: tuple | None = None) -> dict | None:
     """Service level & AHT, actuals vs. plan: {"table", "caption"}, or
     {"note"} when actuals are loaded but belong to another year, or None."""
     sw = _S().get("acd_weekly")
@@ -11549,7 +11630,7 @@ def _ev_service(scope: str | None, weeks: list[str]) -> dict | None:
     sw = sw[sw["Week"].isin(weeks)]
     rows = []
     for l, g in sw.groupby("LOB"):
-        if scope is not None and l != scope:
+        if (scope is not None and l != scope) or (only is not None and l not in only):
             continue
 
         def wavg(col, wcol, g=g):
@@ -11636,15 +11717,30 @@ def _argmin_finite(a) -> int:
     return int(np.argmin(np.where(np.isfinite(a), a, np.inf))) if len(a) else 0
 
 
-def executive_view(scope: str | None = None, plans: dict | None = None) -> dict | None:
+def executive_view(scope: str | None = None, plans: dict | None = None,
+                   channel: str | None = None) -> dict | None:
     """Everything the Executive View shows, for one LOB (`scope`) or all.
 
     None when the scoped LOB is not in the plan. `plans` may be passed when
-    the caller already computed them (they must be this scope's)."""
+    the caller already computed them (they must be this scope's).
+
+    `channel` (one of `channel_scopes()`) matters only for the all-lines view
+    of a plan with both phone and chat lines: it picks which lines are added
+    up, phones unless told otherwise. Every figure, the published-version
+    baseline, the actuals and the service table follow the same set."""
     S = _S()
+    only = None                       # the lines an all-lines view adds up
+    words = "LOBs"
+    if scope is None and channel_scopes(S.lobs):
+        _names = channel_names(channel, S.lobs)
+        words = channel_words(channel, S.lobs)
+        if len(_names) < len(S.lobs):
+            only = tuple(_names)
     if plans is None:
         plans = {l: compute_plan(d) for l, d in S.lobs.items()
                  if scope is None or l == scope}
+    if only is not None:
+        plans = {l: p for l, p in plans.items() if l in only}
     if not plans:
         return None
     lobs = list(plans)
@@ -11684,7 +11780,7 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
     n_weeks = int(S.get("n_weeks") or len(weeks))
 
     # ---- verdict pills ---------------------------------------------------
-    caption = ((f"{lobs[0]} only" if scope else f"{len(lobs)} LOBs")
+    caption = ((f"{lobs[0]} only" if scope else f"{len(lobs)} {words}")
                + f" · {n_weeks}-week horizon")
     _live = bool(lock) and not collab.lock_is_stale(lock)
     pills = [(f"Plan v{act['version']} · {act['name']}" if act
@@ -11710,8 +11806,8 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
                    f"{week_words(weeks[wl_i])}"
                    + (f" · {_others} other line(s) also run short" if _others else ""))
         if scope is None and len(lobs) > 1:
-            verdict += (f" · all LOBs combined: short in {weeks_under} week(s)"
-                        if weeks_under else " · all LOBs combined still cover")
+            verdict += (f" · all {words} combined: short in {weeks_under} week(s)"
+                        if weeks_under else f" · all {words} combined still cover")
     else:
         box = (("Worst-Week Net", f"{worst_net:+.1f}", f"FTE · wk of {wk_lbl[worst_i]}")
                if np.isfinite(worst_net) else
@@ -11730,8 +11826,9 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
     pills.append((verdict, _vtone))
     pills.append((f"{box[0]} {box[1]} · {box[2]}", _vtone))
     # Drift from the locked budget: only at CONSOLIDATED scope — beside one
-    # LOB's numbers it would read as that LOB's drift.
-    if scope is None:
+    # LOB's numbers it would read as that LOB's drift. Same for one channel:
+    # the drift is the whole plan's.
+    if scope is None and only is None:
         _bd = budget_drift_headline()
         if _bd:
             _req = _bd["req"]
@@ -11741,7 +11838,7 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
                  "amber" if abs(_req) >= 1.0 else "green"))
 
     # ---- headline tiles: what we forecast, what actually happened --------
-    ref = _reference_metrics(scope)
+    ref = _reference_metrics(scope, only)
     cons_fcst = sum(p["Forecast (final)"].to_numpy() for p in plans.values())
     cons_hc = sum(p["Production HC"].to_numpy() for p in plans.values())
     # "Now" is the week we are in: the first that has not fully elapsed.
@@ -11752,7 +11849,7 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
     _ref_hc = (ref.get("hc") if ref else None)
     _hd = (hc_now - _ref_hc[now_i]) if (_ref_hc and len(_ref_hc) == len(weeks)) else None
 
-    act_vol = _bench_series("acd_weekly", "Actual Contacts", scope, weeks)
+    act_vol = _bench_series("acd_weekly", "Actual Contacts", scope if only is None else only, weeks)
     if act_vol is not None:
         _av = pd.to_numeric(act_vol, errors="coerce").dropna()
         act_vol = (float(_av.sum()), int(len(_av))) if len(_av) else None
@@ -11779,7 +11876,7 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
          "sub": (f"contact-weighted · {aht[1]} wk(s)" if aht else _no_feed),
          "sub_warn": aht is None},
         {"label": "Production HC", "value": f"{hc_now:,.1f}",
-         "sub": f"week of {wk_lbl[now_i]} · {scope or 'all LOBs'}",
+         "sub": f"week of {wk_lbl[now_i]} · {scope or ('all ' + words)}",
          "delta": (f"{_hd:+.1f}" if _hd is not None and abs(_hd) >= 0.05
                    else ("· 0" if _hd is not None else None)),
          "delta_tone": ("good" if (_hd or 0) > 0 else "bad") if _hd else "",
@@ -11835,7 +11932,7 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
     # cannot staff another, so beside "Short: <line>" an unlabelled
     # "Coverage 100% / Weeks short 0" read as a contradiction.
     _combined = scope is None and len(lobs) > 1
-    _comb = " · all LOBs combined" if _combined else ""
+    _comb = f" · all {words} combined" if _combined else ""
     _comb_sub = (f"{len(short_lobs)} line(s) short on their own"
                  if _combined and short_lobs else "")
     if gaps:
@@ -11926,7 +12023,10 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
                           for p in plans.values())})
 
     return {
-        "scope": scope, "scope_name": "all lines of business" if scope is None else scope,
+        "scope": scope, "scope_name": ("all lines of business" if words == "LOBs" else "all " + words)
+        if scope is None else scope,
+        # which lines the totals leave out ("" when none) — both apps show it
+        "channel_note": channel_note(channel, S.lobs) if scope is None else "",
         "lobs": lobs, "weeks": weeks, "plans": plans,
         # Where a planner should look first: the line with the deepest
         # shortfall and its week (None when every line covers).
@@ -11938,7 +12038,7 @@ def executive_view(scope: str | None = None, plans: dict | None = None) -> dict 
         "heat": heat, "heat_cap": HEAT_CAP_PCT,
         "net": np.asarray(cons_net, dtype=float),
         "cards": cards, "supply": supply,
-        "service": _ev_service(scope, weeks),
+        "service": _ev_service(scope, weeks, only),
         "health": _ev_health(scope),
         "health_tail": ("A plan reconciled against nothing is a guess — load actuals "
                         + ("in " if _S().get("_app_name") == "desktop" else "on ")
