@@ -9305,6 +9305,62 @@ def calibration_view(comb: pd.DataFrame, mapped_lobs, lobs: dict | None = None,
             "shrink_note": MEASURED_SHRINK_NOTE, "apply_label": APPLY_MEASURED_LABEL}
 
 
+LINE_NAME_MAX = 60
+# Names the apps use for something else: the all-lines view, the budget's
+# total column and summary row, the membership table's org column.
+LINE_NAMES_RESERVED = ("— Consolidated (all LOBs) —", "Total", "Year avg", "(org)", "(plan)",
+                       "All LOBs combined")
+LINES_HELP = ("A new line starts blank: no members, no contacts per member, no headcount. "
+              "Type its starting headcount in the assumptions. A line with headcount and no "
+              "forecast needs nobody, so its people show as staffed and count toward the "
+              "headcount budget.")
+
+
+def line_name_problem(name, lobs: dict | None = None) -> str | None:
+    """Why `name` cannot be a new line of business, or None. One rule for
+    both apps: not blank, not too long, not a name the apps use for something
+    else, and not a line already in the plan (whatever the capitals)."""
+    lobs = lobs if lobs is not None else _S().lobs
+    n = " ".join(str("" if name is None else name).split())
+    if not n:
+        return "Type a name for the new line of business — it was blank."
+    if len(n) > LINE_NAME_MAX:
+        return f"That name is too long — keep it to {LINE_NAME_MAX} characters."
+    if n.casefold() in {r.casefold() for r in LINE_NAMES_RESERVED}:
+        return f"“{n}” is reserved — the app uses that name itself. Pick another."
+    same = next((k for k in lobs if str(k).casefold() == n.casefold()), None)
+    if same is not None:
+        return f"There is already a line called “{same}”."
+    return None
+
+
+def add_line(name, lobs: dict | None = None) -> tuple[str | None, str]:
+    """Add a blank line of business to the working plan. Returns (the name
+    as stored, message) or (None, why it was refused). The caller checks the
+    session may edit; nothing is published."""
+    lobs = lobs if lobs is not None else _S().lobs
+    why = line_name_problem(name, lobs)
+    if why:
+        return None, why
+    n = " ".join(str(name).split())
+    lobs[n] = make_blank_lob(_S().n_weeks)
+    return n, (f"Added **{n}** as a blank line. Type its starting headcount in the "
+               "assumptions; it is in your working plan until you publish.")
+
+
+def remove_line(name, lobs: dict | None = None) -> tuple[bool, str]:
+    """Take a line of business out of the working plan. Published versions
+    keep it; the headcount budget file keeps its figures."""
+    lobs = lobs if lobs is not None else _S().lobs
+    if name not in lobs:
+        return False, f"There is no line called “{name}” in this plan."
+    if len(lobs) <= 1:
+        return False, "This is the only line in the plan — a plan needs at least one."
+    del lobs[name]
+    return True, (f"Removed **{name}** from your working plan. Published versions still "
+                  "have it until you publish.")
+
+
 def create_lobs_from_mapping(missing, meas: pd.DataFrame, lobs: dict | None = None) -> str:
     """Add a blank line for each mapped LOB the model lacks, seeded with its
     measured AHT when there is one. Working plan only."""

@@ -1246,14 +1246,20 @@ with st.sidebar:
     st.session_state["_lob_view_kept"] = view
 
     with st.expander("Add / remove LOB"):
-        new_lob = st.text_input("New LOB name", disabled=RO)
+        # The rule (and its wording) is the engine's, shared with the desktop.
+        # A refusal is parked: a message set just before a rerun is never seen.
+        _said = st.session_state.pop("_lines_said", None)
+        if _said:
+            (st.warning if _said[0] == "no" else st.success)(_said[1])
+        new_lob = st.text_input("New LOB name", disabled=RO, help=engine.LINES_HELP)
         c1, c2 = st.columns(2)
-        if c1.button("Add", disabled=RO) and new_lob and new_lob not in st.session_state.lobs:
-            st.session_state.lobs[new_lob] = make_blank_lob(st.session_state.n_weeks)
+        if c1.button("Add", disabled=RO) and new_lob:
+            _made, _msg = engine.add_line(new_lob)
+            st.session_state["_lines_said"] = ("ok" if _made else "no", _msg)
             st.rerun()
-        if c2.button("Remove current", disabled=RO) and view in st.session_state.lobs \
-                and len(lob_names) > 1:
-            del st.session_state.lobs[view]
+        if c2.button("Remove current", disabled=RO) and view in st.session_state.lobs:
+            _ok, _msg = engine.remove_line(view)
+            st.session_state["_lines_said"] = ("ok" if _ok else "no", _msg)
             st.rerun()
 
     # The planning-horizon slider was RETIRED 2026-10-14 (audit high #1; user:

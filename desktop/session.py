@@ -684,6 +684,27 @@ class Session:
         engine.save_column_mapping(view, picks)
         self.reload_feeds()
 
+    def add_line(self, name) -> tuple[str | None, str]:
+        """A blank line of business in the working plan (the engine's rule).
+        Not an undo step — undo restores lines, it does not remove them."""
+        if not self.editable():
+            return None, "Take edit control or use a Sandbox to change the plan."
+        made, msg = engine.add_line(name)
+        if made:
+            self.recompute()
+            self.autosave()
+        return made, msg
+
+    def remove_line(self, name) -> tuple[bool, str]:
+        if not self.editable():
+            return False, "Take edit control or use a Sandbox to change the plan."
+        ok, msg = engine.remove_line(name)
+        if ok:
+            # Earlier undo steps may name the removed line; they skip it.
+            self.recompute()
+            self.autosave()
+        return ok, msg
+
     def create_lobs_from_mapping(self, missing, meas) -> str:
         """Adds lines to the working plan. Not an undo step (undo restores
         lines, it does not remove them); the earlier steps stay valid."""

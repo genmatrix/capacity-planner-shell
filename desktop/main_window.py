@@ -19,7 +19,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QSizePolicy,QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFrame,
-                               QHBoxLayout, QHeaderView, QLabel,
+                               QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMenu,
                                QTableWidget, QTableWidgetItem,
                                QMainWindow, QMessageBox, QPushButton, QSplitter,
                                QTableView, QTabWidget, QVBoxLayout, QWidget)
@@ -186,6 +186,14 @@ class MainWindow(QMainWindow):
         self.lob_box = QComboBox()
         self.lob_box.setMinimumWidth(240)
         top.addWidget(self.lob_box)
+        # Add / remove a line of business — the browser app's "Add / remove
+        # LOB". A menu, so the toolbar gains one button, not two.
+        self.lines_btn = QPushButton("Lines…")
+        _lm = QMenu(self.lines_btn)
+        _lm.addAction("Add a line of business…", self.add_line)
+        self.remove_line_act = _lm.addAction("Remove the selected line…", self.remove_line)
+        self.lines_btn.setMenu(_lm)
+        top.addWidget(self.lines_btn)
         top.addStretch(1)
         self.check_btn = QPushButton("Check for plan updates")
         # The side panel (Assumptions / Team plan) earns its width beside the
@@ -873,6 +881,41 @@ class MainWindow(QMainWindow):
         """Edits made in this window since the plan was last loaded."""
         return len(self.session._undo)
 
+    def ask_text(self, title: str, label: str) -> str | None:
+        """A one-line text question; None when cancelled. A hook, like `ask`."""
+        text, ok = QInputDialog.getText(self, title, label)
+        return text if ok else None
+
+    def add_line(self) -> None:
+        name = self.ask_text("Add a line of business",
+                             "Name of the new line\n\n" + engine.LINES_HELP)
+        if name is None:
+            return
+        made, msg = self.session.add_line(name)
+        if made:
+            self._fill_pickers()
+            self.lob_box.setCurrentText(made)
+            self._lob_chosen = True
+            self.after_edit()
+            self.refresh_all()
+        self.say(msg.replace("**", ""))
+
+    def remove_line(self) -> None:
+        lob = self.lob_box.currentText()
+        if lob not in self.session.lob_names():
+            self.say("Pick the line to remove in the Line of business box first.")
+            return
+        if not self.ask(f"Remove “{lob}” from your working plan?\n\nIts weekly inputs, "
+                        "roster, classes and assumptions go with it, and Undo does not bring "
+                        "it back. Published versions keep it until you publish."):
+            return
+        ok, msg = self.session.remove_line(lob)
+        if ok:
+            self._fill_pickers()
+            self.after_edit()
+            self.refresh_all()
+        self.say(msg.replace("**", ""))
+
     def ask(self, text: str) -> bool:
         """A yes/no question. A hook: checks replace it to answer without a dialog."""
         return QMessageBox.question(self, "Please confirm", text,
@@ -1031,6 +1074,10 @@ class MainWindow(QMainWindow):
     def _refresh_edit_state(self) -> None:
         s = self.session
         lob, can = self.edit_lob(), s.editable()
+        self.lines_btn.setEnabled(can)
+        self.lines_btn.setToolTip("Add or remove a line of business in your working plan."
+                                  if can else "Take edit control or use a Sandbox to add or "
+                                              "remove a line of business.")
         sandbox = bool(s.state.get("sandbox"))
         self.sandbox_btn.blockSignals(True)
         self.sandbox_btn.setChecked(sandbox)
