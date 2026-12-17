@@ -337,7 +337,7 @@ def class_date_notice(problems) -> str:
     tail = []
     if other:
         tail.append("A class whose date cannot be used graduates after its training and "
-                    "coaching weeks")
+                    "nesting weeks")
     if waits:
         tail.append("A row that waits on other cells is not in the plan until they are filled")
     return (f"**{len(problems)} Actual End Date(s) are not being used** — "
@@ -379,7 +379,7 @@ def class_date_problems(nh: pd.DataFrame, weeks: list[str]) -> list[str]:
                 missing.append("a class size")
             if pd.isna(pd.to_numeric(r.get("Training Wks"), errors="coerce")) and \
                     pd.isna(pd.to_numeric(r.get("Coaching Wks"), errors="coerce")):
-                missing.append("training or coaching weeks")
+                missing.append("training or nesting weeks")
             if missing:
                 out.append(f"**{label}** class: {iso} waits on {' and '.join(missing)}")
     return out
@@ -487,6 +487,10 @@ DISPLAY_LABELS = {
     "PT Attrition (actual)": "PT Productive Exits (actual)",
     "Attrition — PT (modelled)": "Productive Exits — PT (modelled)",
     "Transfers +/-": "Productive Transfers +/-",
+    # A class's second stage is called NESTING on screen (user 2026-12-16);
+    # the stored columns keep their names.
+    "Coaching Wks": "Nesting Wks",
+    "Coaching Attr %": "Nesting Attr %",
 }
 # Longest first, and never the RATE ("Attrition %/yr" keeps its name).
 _RELABEL_RE = re.compile("|".join(
@@ -1798,7 +1802,7 @@ def _lab_overlap_weeks(roster: pd.DataFrame, nh: pd.DataFrame,
             if lab[i] > 0]
 
 
-CLASS_STATUSES = ("Incomplete", "Cancelled", "Planned", "Training", "Coaching",
+CLASS_STATUSES = ("Incomplete", "Cancelled", "Planned", "Training", "Nesting",
                   "Awaiting graduation confirmation", "Graduated")
 CLASS_STATUS_COLUMNS = ["Class starts", "Seats", "Status", "Production week", "Graduates"]
 
@@ -1866,7 +1870,7 @@ def class_status_view(nh: pd.DataFrame, weeks: list[str], today: date | None = N
             elif today < monday(nest):
                 status = "Training"
             elif today < gd:
-                status = "Coaching"
+                status = "Nesting"
             else:
                 status = "Graduated" if pd.notna(grads) else "Awaiting graduation confirmation"
         rows.append({"Class starts": week_words(start) if start in idx else str(start),
@@ -1915,7 +1919,7 @@ def _incomplete_classes(nh: pd.DataFrame) -> list[str]:
         if pd.isna(size) or float(size) <= 0:
             why.append("no class size")
         if pd.isna(tr) and pd.isna(co):
-            why.append("no training/coaching weeks")
+            why.append("no training/nesting weeks")
         if why:
             out.append(f"**{wk}** ({', '.join(why)})")
     return out
@@ -4667,7 +4671,7 @@ def scenario_problems(lob: str, classes: pd.DataFrame, lobs: dict | None = None)
         elif "Class Size" not in bad and float(size) < 0:
             why.append("has a negative class size")
         if pd.isna(nums.get("Training Wks")) and pd.isna(nums.get("Coaching Wks")):
-            why.append("has no training or coaching weeks")
+            why.append("has no training or nesting weeks")
         if why:
             out.append(f"Row {i + 1}: the class " + ", ".join(why) + ".")
     return out
@@ -5905,7 +5909,7 @@ _PLAN_ROW_FORMULAS = {
     "Transfers +/-": "Roster entry: agents moved between LOBs that week "
                      "(one-week event, never fills forward)",
     "NH Grads": "Class Size × stage survival — or Actual Grads where entered "
-                "— landing training + coaching weeks after the class start",
+                "— landing training + nesting weeks after the class start",
     "Ramp Discount": "Ramping grads × (1 − productivity) across the ramp "
                      "weeks, decaying at the weekly attrition rate",
     "PT Discount": "Prod HC — PT × (1 − PT hours ÷ paid hours)",
@@ -6743,6 +6747,103 @@ HC_BUDGET_DEFINITION_FTE = (
 def hc_budget_definition(fte: bool = False) -> str:
     """The sentence above the budget grid, for the basis in use."""
     return HC_BUDGET_DEFINITION + (HC_BUDGET_DEFINITION_FTE if fte else "")
+
+
+# ---- the new-hire pipeline, week by week -----------------------------------
+# The plan grid starts counting a new hire the week they reach production
+# ("NH Grads"). This is the stretch before that: the same weeks across, the
+# people who have started and are not in Production HC yet.
+PIPELINE_TITLE = "New-hire pipeline by week"
+PIPELINE_ROWS = ("Class starts", "In training", "In nesting", "Not yet in production",
+                 "Left before production", "Reaching production")
+PIPELINE_HELP = (
+    "Follows every class from its start week until it reaches production. "
+    "**Not yet in production** is In training + In nesting — the new hires the "
+    "headcount budget counts beside Production HC. **Reaching production** is the "
+    "plan's own NH Grads row: from that week they are in Production HC and leave "
+    "this table. **Left before production** shows the training rate's loss the week "
+    "nesting starts and the rest the week the class lands (recorded Actual Grads "
+    "replace the modelled figure, so it can be negative when more graduated than "
+    "the training rate predicted). Each week: last week's Not yet in production "
+    "+ Class starts − Left − Reaching production.")
+
+
+def pipeline_weekly(weeks: list[str], nh: pd.DataFrame) -> pd.DataFrame:
+    """One line's classes as a weekly frame (Week + PIPELINE_ROWS), on the
+    rules the plan uses: `class_size`, `class_stage_weeks`, Actual Grads over
+    the modelled survivors. In training + In nesting is `nh_pipeline_hc` and
+    Reaching production is `nh_production_adds`, week for week."""
+    n = len(weeks)
+    starts, train, nest_hc, left = (np.zeros(n) for _ in range(4))
+    idx = {w: i for i, w in enumerate(weeks)}
+
+    def num(v):
+        x = pd.to_numeric(v, errors="coerce")
+        return 0.0 if pd.isna(x) else float(x)
+
+    if nh is not None and len(nh) and "Class Start Week" in nh.columns:
+        for _, r in nh.dropna(subset=["Class Start Week"]).iterrows():
+            size = num(class_size(r))
+            stg = class_stage_weeks(r, weeks, idx)
+            if size <= 0 or stg is None:
+                continue
+            s0, nest, grad = stg
+            after_training = size * (1 - num(r.get("Training Attr %")) / 100)
+            actual = pd.to_numeric(r.get("Actual Grads"), errors="coerce")
+            survived = float(actual) if pd.notna(actual) else \
+                after_training * (1 - num(r.get("Coaching Attr %")) / 100)
+            starts[s0] += size
+            train[s0:nest] += size
+            nest_hc[nest:max(nest, grad)] += after_training
+            if nest < grad:
+                # two stages: the training rate's loss at the handoff, the
+                # balance when the class lands
+                if nest < n:
+                    left[nest] += size - after_training
+                if grad < n:
+                    left[grad] += after_training - survived
+            elif grad < n:
+                left[grad] += size - survived
+    reach = nh_production_adds(weeks, nh) if nh is not None and len(nh) \
+        and "Class Start Week" in nh.columns else np.zeros(n)
+    return pd.DataFrame({"Week": list(weeks), "Class starts": starts, "In training": train,
+                         "In nesting": nest_hc, "Not yet in production": train + nest_hc,
+                         "Left before production": left, "Reaching production": reach})
+
+
+def pipeline_view(lobs: dict, today: date | None = None) -> dict:
+    """The new-hire pipeline for the lines given (one, or several added up):
+    {"table" (Week + PIPELINE_ROWS), "text" (one sentence), "title", "help",
+    "empty"}. Both apps draw it; every row is a count, so lines add."""
+    frames = [pipeline_weekly(d["demand"]["Week"].astype(str).tolist(), class_frame(d["nh"]))
+              for d in lobs.values()]
+    frames = [f for f in frames if len(f)]
+    if not frames:
+        return {"table": pd.DataFrame(columns=["Week", *PIPELINE_ROWS]), "text": "",
+                "title": PIPELINE_TITLE, "help": PIPELINE_HELP, "empty": True}
+    tab = frames[0].copy()
+    for f in frames[1:]:
+        if f["Week"].tolist() == tab["Week"].tolist():
+            tab[list(PIPELINE_ROWS)] = tab[list(PIPELINE_ROWS)].to_numpy() \
+                + f[list(PIPELINE_ROWS)].to_numpy()
+    weeks = tab["Week"].tolist()
+    empty = not bool((tab[["Class starts", "Not yet in production",
+                           "Reaching production"]].to_numpy() != 0).any())
+    done = _weeks_passed(weeks, today)
+    now = min(int(done.sum()), len(weeks) - 1)       # the week under way
+    ahead = np.arange(len(weeks)) >= now
+    whose = "" if len(lobs) == 1 else f" across {len(lobs)} lines"
+    text = "" if empty else (
+        f"Week of {week_words(weeks[now])}{whose}: "
+        f"**{tab['Not yet in production'].iloc[now]:,.1f}** new hires not yet in production "
+        f"({tab['In training'].iloc[now]:,.1f} in training, "
+        f"{tab['In nesting'].iloc[now]:,.1f} in nesting). "
+        f"**{tab.loc[ahead, 'Reaching production'].sum():,.1f}** reach production from this "
+        f"week to the end of the plan year; **{tab['Reaching production'].sum():,.1f}** "
+        f"over the whole year from **{tab['Class starts'].sum():,.1f}** starting seats.")
+    tab[list(PIPELINE_ROWS)] = tab[list(PIPELINE_ROWS)].round(1)   # the sentence adds first
+    return {"table": tab, "text": text, "title": PIPELINE_TITLE, "help": PIPELINE_HELP,
+            "empty": empty}
 
 
 CLASS_BUDGET_TITLE = "Headcount against the budget — all lines of business"

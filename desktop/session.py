@@ -865,6 +865,12 @@ class Session:
     def consolidated_notes(self) -> dict:
         return engine.consolidated_notes(*self._all())
 
+    def pipeline_view(self, lob: str | None) -> dict:
+        """The new-hire pipeline by week: one line, or the all-lines set."""
+        if lob is None or lob == CONSOLIDATED:
+            return engine.pipeline_view(self._all()[0])
+        return engine.pipeline_view({lob: self.state.lobs[lob]})
+
     def class_budget_view(self) -> dict:
         """The headcount budget against the working plan, all lines added up
         (the New-hire classes tab's strip)."""

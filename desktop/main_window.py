@@ -543,7 +543,7 @@ class MainWindow(QMainWindow):
         nh_bar.addWidget(self.del_class_btn)
         nl.addLayout(nh_bar)
         nh_cap = QLabel("Type into the ＋ row to add a class. A class needs a start "
-                        "week, a size and its training/coaching weeks before it counts. "
+                        "week, a size and its training/nesting weeks before it counts. "
                         "Revised Class Size, when filled, replaces Class Size. Actual End "
                         "Date (2026-03-27 or 3/27/2026) is for a class that shifted or ran "
                         "behind: its graduates reach production the week after that date.",
@@ -596,6 +596,26 @@ class MainWindow(QMainWindow):
         self.cb_note = QLabel("", objectName="caption")
         self.cb_note.setWordWrap(True)
         nl.addWidget(self.cb_note)
+        # The new-hire pipeline: the plan grid's weeks, for the stretch before
+        # production. One line, or the all-lines set when all LOBs is picked.
+        # BELOW the budget strip: the strip must stay on screen under the grid.
+        self.pv_title = QLabel(engine.PIPELINE_TITLE, objectName="section")
+        nl.addWidget(self.pv_title)
+        self.pv_text = QLabel("", objectName="caption")
+        self.pv_text.setWordWrap(True)
+        self.pv_text.setTextFormat(Qt.RichText)
+        nl.addWidget(self.pv_text)
+        self.pv_model = FrameModel(row_names=True, week_headers=True)
+        self.pv_view = QTableView()
+        self.pv_view.setModel(self.pv_model)
+        self.pv_view.setEditTriggers(QTableView.NoEditTriggers)
+        self.pv_view.setSelectionMode(QTableView.NoSelection)
+        self.pv_view.setFocusPolicy(Qt.NoFocus)
+        self.pv_view.verticalHeader().setDefaultSectionSize(24)
+        self.pv_view.horizontalHeader().setDefaultSectionSize(62)
+        self.pv_view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.pv_view.setToolTip(engine.PIPELINE_HELP.replace("**", ""))
+        nl.addWidget(self.pv_view)
         nl.addStretch(1)                  # spare height goes BELOW the budget strip
 
         self.tabs = QTabWidget()
@@ -1432,6 +1452,17 @@ class MainWindow(QMainWindow):
         self.cs_text.setVisible(bool(n))
         self.cs_view.setVisible(bool(n))
         self.cs_view.setFixedHeight(24 * min(n, 5) + 30)
+        pv = self.session.pipeline_view(lob or CONSOLIDATED)
+        self.pv_model.set_frame(None if pv["empty"] else pv["table"].set_index("Week").T)
+        self.pv_title.setText(pv["title"] + ("" if lob else " — "
+                              + engine.channel_words(self.session.channel_now(),
+                                                     self.session.state.lobs)))
+        self.pv_text.setText(rich(pv["text"]) if not pv["empty"]
+                             else "No class is in the plan yet.")
+        self.pv_view.setVisible(not pv["empty"])
+        self.pv_view.setFixedHeight(
+            24 * len(engine.PIPELINE_ROWS) + self.pv_view.horizontalHeader().sizeHint().height()
+            + self.pv_view.horizontalScrollBar().sizeHint().height() + 6)
         self.cb_text.setText(rich(cb["text"]))
         self.cb_note.setText((cb["definition"] + (" " + cb["note"] if cb["note"] else "")
                               + " Amber = over budget.").replace("**", ""))

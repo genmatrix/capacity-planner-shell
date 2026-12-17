@@ -1782,6 +1782,21 @@ def render_attrition_trend(plan: pd.DataFrame, roster: pd.DataFrame, view: str):
             _render_month_table(_mm, _safe_name(view))
 
 
+def render_pipeline(lobs: dict):
+    """The new-hire pipeline, weeks across: the classes of the lines given,
+    from their start week until they reach production (engine.pipeline_view)."""
+    pv = engine.pipeline_view(lobs)
+    st.markdown(f"**{pv['title']}**")
+    if pv["empty"]:
+        st.caption("No class is in the plan yet — add one above and its weeks appear here.")
+        return
+    st.markdown(pv["text"])
+    grid = pv["table"].set_index("Week").T
+    grid.columns = [c[5:] for c in grid.columns]
+    brand.data_table(grid, rule_before={"Not yet in production", "Left before production"})
+    st.caption(pv["help"])
+
+
 def render_plan_grid(plan: pd.DataFrame, note: str, lob: str | None = None):
     grid = plan.set_index("Week").T
     # Week notes: a dot on the week's column head, the text on hover, and the
@@ -2818,11 +2833,12 @@ def render_scenarios_page(ro: bool):
                 options=ss.lobs[lob]["demand"]["Week"].tolist()),
             "Class Size": st.column_config.NumberColumn(min_value=0.0, format="%.0f"),
             "Training Wks": st.column_config.NumberColumn(min_value=0.0, format="%.0f"),
-            "Coaching Wks": st.column_config.NumberColumn(min_value=0.0, format="%.0f"),
+            "Coaching Wks": st.column_config.NumberColumn(
+                display_label("Coaching Wks"), min_value=0.0, format="%.0f"),
             "Training Attr %": st.column_config.NumberColumn(
                 min_value=0.0, max_value=100.0, format="%.1f"),
             "Coaching Attr %": st.column_config.NumberColumn(
-                min_value=0.0, max_value=100.0, format="%.1f"),
+                display_label("Coaching Attr %"), min_value=0.0, max_value=100.0, format="%.1f"),
             "Actual Grads": st.column_config.NumberColumn(min_value=0.0, format="%.1f"),
         })
     with st.expander("Move or duplicate classes"):
@@ -3101,6 +3117,9 @@ elif view == CONSOLIDATED:
         by_lob[lob] = _cplans[lob]["Net FTE"].to_numpy()
     st.line_chart(by_lob.set_index("Week"))
     render_plan_grid(plan, engine.CONSOLIDATED_NOTE)
+    with brand.section("pipeline_all", "New hires before production — "
+                       + engine.channel_words(_chan, st.session_state.lobs)):
+        render_pipeline(_clobs)
     with brand.section("attr_month_all", "Attrition — month over month, all LOBs",
                        "Recorded vs modelled departures, full-time and part-time together, "
                        "summed across every line, each counted through its own last "
@@ -3339,7 +3358,7 @@ else:
     with tab_nh:
         with brand.section("nh", "New-hire classes"):
             st.caption(
-                "Classes walk Training → Coaching Lab → Production with stage attrition. "
+                "Classes walk Training → Nesting → Production with stage attrition. "
                 "**Actual Grads** records what really came out of a class — a filled cell "
                 "**replaces** the modelled survivor calculation (started 10, graduated 7 → "
                 "7 land in production, whatever the attrition % predicted). Leave blank for "
@@ -3347,7 +3366,7 @@ else:
                 "is the size the class counts with — the original stays on record beside it. "
                 "**Actual End Date** is for a class that shifted or ran behind: its graduates "
                 "reach production the week after that date instead of after the planned "
-                "training and coaching weeks. To add a class, type into the empty "
+                "training and nesting weeks. To add a class, type into the empty "
                 "bottom row; to remove one, select the row (left edge) and press "
                 "Delete — or the trash icon.")
             _prev_nh = lob["nh"]
@@ -3374,22 +3393,23 @@ else:
                     "Training Wks": st.column_config.NumberColumn(
                         min_value=0.0, format="%.0f", help="Weeks in training."),
                     "Coaching Wks": st.column_config.NumberColumn(
-                        min_value=0.0, format="%.0f", help="Weeks in the coaching lab."),
+                        display_label("Coaching Wks"), min_value=0.0, format="%.0f",
+                        help="Weeks in nesting."),
                     "Training Attr %": st.column_config.NumberColumn(
                         min_value=0.0, max_value=100.0, format="%.1f",
                         help="Share of the class lost during training."),
                     "Coaching Attr %": st.column_config.NumberColumn(
-                        min_value=0.0, max_value=100.0, format="%.1f",
-                        help="Share of the survivors lost during coaching."),
+                        display_label("Coaching Attr %"), min_value=0.0, max_value=100.0,
+                        format="%.1f", help="Share of the survivors lost during nesting."),
                     engine.CLASS_END_COL: st.column_config.TextColumn(
                         max_chars=10,
                         help="The date the class really ended, typed as 2026-03-27 or "
                              "3/27/2026. Its graduates reach production the week after. "
-                             "Blank = start week + training + coaching weeks."),
+                             "Blank = start week + training + nesting weeks."),
                     "Actual Grads": st.column_config.NumberColumn(
                         min_value=0.0, format="%.1f",
                         help="People who actually reached production from this class. "
-                             "Blank = use the Training/Coaching attrition %."),
+                             "Blank = use the Training/Nesting attrition %."),
                 })
             # A typed end date is stored as an ISO date; anything that is not a
             # date is put back and said on the next run (a message set just
@@ -3443,7 +3463,7 @@ else:
                 st.caption(
                     f"Measured washout across **{_cls}** graduated class(es) "
                     f"({_size:.0f} hired): **{_act:.1f}%** vs **{_plan:.1f}%** planned "
-                    f"({_act - _plan:+.1f} pts). Adjust Training/Coaching Attr % on future "
+                    f"({_act - _plan:+.1f} pts). Adjust Training/Nesting Attr % on future "
                     "classes if this keeps diverging — the app can't tell which stage lost "
                     "them, only the total.")
             # The headcount budget beside the classes, for ALL lines added up:
@@ -3474,6 +3494,8 @@ else:
                 height=35 * (len(_cb["table"]) + 1) + 3)
             st.caption(_cb["definition"] + (" " + _cb["note"] if _cb["note"] else "")
                        + " Amber = over budget.")
+            # The same weeks as the plan grid, for the stretch BEFORE production.
+            render_pipeline({view: lob})
 
     plan = compute_plan(lob)
     # what is SHOWN: a week with forecast and no AHT has an unknown requirement
