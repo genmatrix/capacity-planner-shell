@@ -1257,8 +1257,20 @@ with st.sidebar:
             _made, _msg = engine.add_line(new_lob)
             st.session_state["_lines_said"] = ("ok" if _made else "no", _msg)
             st.rerun()
-        if c2.button("Remove current", disabled=RO) and view in st.session_state.lobs:
+        # Removing asks first, with what goes and what is kept (the engine's
+        # words, the desktop's own question). The tick belongs to ONE line.
+        _rm_ok = False
+        if view in st.session_state.lobs and not RO:
+            with st.popover("Remove current"):
+                st.markdown(engine.remove_line_summary(view).replace("\n\n", "  \n\n"))
+                _rm_ok = st.checkbox("Yes, remove it", key=f"rm_line_ok_{_safe_name(view)}")
+                _rm_go = st.button("Remove " + view, disabled=not _rm_ok, key="rm_line_go")
+        else:
+            c2.button("Remove current", disabled=True)
+            _rm_go = False
+        if _rm_go and _rm_ok and view in st.session_state.lobs:
             _ok, _msg = engine.remove_line(view)
+            st.session_state.pop(f"rm_line_ok_{_safe_name(view)}", None)
             st.session_state["_lines_said"] = ("ok" if _ok else "no", _msg)
             st.rerun()
 
@@ -1835,8 +1847,10 @@ def render_plan_grid(plan: pd.DataFrame, note: str, lob: str | None = None):
                      width="stretch")
         # Shape, rounding and file name are the engine's (plan_export), so
         # the desktop app writes the identical file.
+        # All lines: the file name and first column say which lines were added.
         _fname, _flat = plan_export(plan, st.session_state.get("lob_view", ""),
-                                    _plan_year())
+                                    _plan_year(), st.session_state.get("channel_scope"),
+                                    all_lines=lob is None)
         st.download_button(
             "Download this plan as CSV (weeks down — for comparing to a workbook)",
             csv_bytes(_flat), file_name=_fname, mime="text/csv",
@@ -3083,9 +3097,12 @@ elif view == CONSOLIDATED:
     # of lines this view adds up (every line when the plan has one channel).
     _chan = channel_scope_picker()
     _clobs, _ = engine.channel_pick(_chan, st.session_state.lobs)
+    # One line that says what is on this page; the budget is never filtered.
+    st.markdown("**" + engine.channel_scope_label(_chan, st.session_state.lobs, _plan_year())
+                + "**")
     _chan_note = engine.channel_note(_chan, st.session_state.lobs)
     if _chan_note:
-        st.caption(_chan_note)
+        st.caption(_chan_note + " The headcount budget always counts every line.")
     _cplans = {n: compute_plan(d) for n, d in _clobs.items()}
     plan = consolidated_view(_clobs, _cplans)
     _cn = engine.consolidated_notes(_clobs, _cplans)
@@ -3111,10 +3128,11 @@ elif view == CONSOLIDATED:
     st.markdown(_bd["text"])
     st.dataframe(_bd["shown"], hide_index=True, width="stretch", key="cons_breakdown")
 
-    st.subheader("Net FTE by LOB")
+    st.subheader("Net FTE by LOB — " + engine.channel_words(_chan, st.session_state.lobs))
     by_lob = pd.DataFrame({"Week": plan["Week"]})
     for lob in _clobs:
-        by_lob[lob] = _cplans[lob]["Net FTE"].to_numpy()
+        # as the grid shows it: a week with forecast and no AHT is a gap, not a surplus
+        by_lob[lob] = engine.plan_known(_cplans[lob], _clobs[lob])["Net FTE"].to_numpy()
     st.line_chart(by_lob.set_index("Week"))
     render_plan_grid(plan, engine.CONSOLIDATED_NOTE)
     with brand.section("pipeline_all", engine.PIPELINE_TITLE + " — "

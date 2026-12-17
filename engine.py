@@ -262,6 +262,24 @@ def class_end_week(r, weeks: list[str], idx: dict) -> int | None:
     return n
 
 
+def class_nesting_size(r, size: float | None = None) -> float:
+    """How many of a class are in NESTING: what the training rate leaves —
+    but never fewer than its recorded Actual Grads, because nobody graduates
+    who was not there (audit 2026-12-16: 20 seats at 10% is 18 modelled, 19
+    graduated, so 19 were in nesting). Never more than the class itself. The
+    ONE figure for the pipeline headcount, the weekly pipeline and the year-end
+    carry, so a class reads the same whether or not a rollover splits it."""
+    size = class_size(r) if size is None else size
+    if pd.isna(size) or float(size) <= 0:
+        return 0.0
+    tr = pd.to_numeric(r.get("Training Attr %"), errors="coerce")
+    left = float(size) * (1 - (0.0 if pd.isna(tr) else float(tr)) / 100)
+    grads = pd.to_numeric(r.get("Actual Grads"), errors="coerce")
+    if pd.notna(grads) and np.isfinite(grads):
+        left = max(left, min(float(grads), float(size)))
+    return left
+
+
 def class_stage_weeks(r, weeks: list[str], idx: dict) -> tuple[int, int, int] | None:
     """(start, first nesting week, first production week) as week indexes, or
     None for a row the engine does not count (no start week on the calendar,
@@ -2968,6 +2986,27 @@ def channel_words(scope: str | None = None, lobs: dict | None = None) -> str:
     return _CHANNEL_WORDS.get(scope, _CHANNEL_WORDS[CHANNEL_SCOPE_DEFAULT])
 
 
+_CHANNEL_SCOPE_NAME = {CHANNEL_SCOPES[0]: "Phones", CHANNEL_SCOPES[1]: "Chat",
+                       CHANNEL_SCOPES[2]: "All channels"}
+_CHANNEL_FILE_TAG = {CHANNEL_SCOPES[0]: "Phones", CHANNEL_SCOPES[1]: "Chat",
+                     CHANNEL_SCOPES[2]: "All_Channels"}
+
+
+def channel_scope_label(scope: str | None = None, lobs: dict | None = None,
+                        year=None) -> str:
+    """What an all-lines view is showing, in one line: "2027 Capacity Plan ·
+    Phones · 6 of 7 LOBs". A plan on one channel has no channel to name:
+    "2027 Capacity Plan · all 7 LOBs"."""
+    lobs = _S().lobs if lobs is None else lobs
+    head = f"{year} Capacity Plan · " if year is not None else ""
+    if not channel_scopes(lobs):
+        return f"{head}all {len(lobs)} LOBs"
+    if scope not in _CHANNEL_SCOPE_NAME:
+        scope = CHANNEL_SCOPE_DEFAULT
+    return (f"{head}{_CHANNEL_SCOPE_NAME[scope]} · "
+            f"{len(channel_names(scope, lobs))} of {len(lobs)} LOBs")
+
+
 def channel_note(scope: str | None = None, lobs: dict | None = None) -> str:
     """One sentence saying which lines are NOT in the totals on screen ("" when
     every line is)."""
@@ -3689,6 +3728,16 @@ def demand_supply_fte(lob_names: list[str], weeks: list[str],
         if pf is None:
             pf = compute_plan(d)
         planned = pf["Required FTE"].to_numpy(dtype=float)
+        # Forecast contacts and no usable AHT: the engine computes 0, which
+        # the grid shows as BLANK (`plan_known`). The chart drew the 0 — a
+        # requirement line on the floor under a full staffing area (audit
+        # 2026-12-16). Unknown here too; staffing is a fact and stays.
+        try:
+            _gap = aht_gap_mask(d, pf)
+        except Exception:                 # noqa: BLE001 — cannot tell: draw what was computed
+            _gap = np.zeros(n, dtype=bool)
+        if len(_gap) == n and _gap.any():
+            planned = np.where(_gap, np.nan, planned)
         # A NaN week is a hole in the plan, not "this LOB needs nobody":
         # zeroing it would drop the LOB from the summed line and let the
         # actual-coverage gate pass that week (auditor 2026-10-28).
@@ -3983,14 +4032,14 @@ def straddling_class_rows(nh: pd.DataFrame, weeks: list[str], new_week0: str) ->
         rem = grad - n                # 0 = production in the new year's first week
         rem_tr = max(0, nest - n)
         tr_attr = _n(r.get("Training Attr %"))
-        if rem_tr == 0:               # training is over: carry who it left
-            size, tr_attr = size * (1 - tr_attr / 100), 0.0
         actual = pd.to_numeric(r.get("Actual Grads"), errors="coerce")
+        if rem_tr == 0:
+            # training is over: carry who is in nesting — what training left,
+            # or the recorded graduates when more of them made it (the same
+            # figure the unsplit year counts, `class_nesting_size`)
+            size, tr_attr = class_nesting_size(r, size), 0.0
         if pd.notna(actual) and float(actual) > size:
-            # more people graduated than training was MODELLED to leave: the
-            # record wins, or the carried row would contradict itself (9
-            # graduates from a class of 8) and block Publish over two true numbers
-            size = float(actual)
+            size = float(actual)      # a record above its own seats: named elsewhere
         rows.append({
             "src_start": str(r["Class Start Week"]),
             "Class Start Week": new_week0,
@@ -4804,7 +4853,7 @@ def scenario_timeline(lob: str, classes: pd.DataFrame | None = None,
             continue                                  # not a class the engine counts
         s0, _nest, _grad = class_stage_weeks(r, weeks, idx)
         tr, co = _nest - s0, _grad - _nest            # stage lengths as they count
-        into_nest = size * (1 - num(r.get("Training Attr %")) / 100)
+        into_nest = class_nesting_size(r, size)       # never below the recorded graduates
         actual = pd.to_numeric(r.get("Actual Grads"), errors="coerce")
         grads = float(actual) if pd.notna(actual) else into_nest * (1 - num(r.get("Coaching Attr %")) / 100)
         rows.append({
@@ -6158,12 +6207,44 @@ def _safe_name(x) -> str:
 # weeks-across because that reads better; a file that has to be JOINED wants
 # the week as a key column, one row per week. Rounded to 3 decimals rather
 # than the 1 shown on screen, so a comparison is not chasing display rounding.
-def plan_export(plan: pd.DataFrame, lob, year) -> tuple[str, pd.DataFrame]:
+EXPORT_WORKING = "working plan"
+
+
+def plan_export(plan: pd.DataFrame, lob, year, scope: str | None = None,
+                lobs: dict | None = None, all_lines: bool = False) -> tuple[str, pd.DataFrame]:
     """(file name, frame) for the Capacity Plan export: every computed row
-    for every week, as shown on the page (actual rows included when loaded)."""
+    for every week, as shown on the page (actual rows included when loaded).
+
+    `all_lines`: the frame is several lines added up. On a plan with phone
+    AND chat lines the file name and the "Line of business" column then say
+    WHICH were added (2026-12-16: phones, chat and both exported under one
+    name with three different headcounts). A one-channel plan keeps the name
+    it always had. The columns are the same either way — the scope, the
+    lines and the plan version go in the existing first column, so nothing
+    that reads these files by column breaks."""
     flat = plan.copy().rename(columns=display_label)      # the names on screen
-    flat.insert(0, "Line of business", str(lob or ""))
-    return f"plan_{year}_{_safe_name(lob)}.csv", flat.round(3)
+    if not all_lines:
+        flat.insert(0, "Line of business", str(lob or ""))
+        return f"plan_{year}_{_safe_name(lob)}.csv", flat.round(3)
+    lobs = _S().lobs if lobs is None else lobs
+    names = channel_names(scope, lobs)
+    try:
+        base = _S().get("loaded_version")
+    except Exception:                     # noqa: BLE001 — no session bound: just say working
+        base = None
+    which = EXPORT_WORKING + (f" (opened from published v{base})" if base else "")
+    if channel_scopes(lobs):
+        if scope not in _CHANNEL_FILE_TAG:
+            scope = CHANNEL_SCOPE_DEFAULT
+        label = (f"All LOBs — {_CHANNEL_SCOPE_NAME[scope]} ({len(names)} of {len(lobs)}: "
+                 f"{', '.join(names)}) — {year} {which}")
+        fname = f"plan_{year}_Consolidated_{_CHANNEL_FILE_TAG[scope]}.csv"
+    else:
+        # one channel: there is only one thing "all LOBs" can mean — the file
+        # name and the first column stay exactly as they always were
+        label, fname = str(lob or ""), f"plan_{year}_{_safe_name(lob)}.csv"
+    flat.insert(0, "Line of business", label)
+    return fname, flat.round(3)
 
 
 def reconciliation_export(recon: pd.DataFrame, lob, year) -> tuple[str, pd.DataFrame]:
@@ -6573,7 +6654,7 @@ def nh_pipeline_hc(weeks: list[str], nh: pd.DataFrame) -> np.ndarray:
             continue
         start, nest, grad = stg
         out[start:nest] += size
-        out[nest:max(nest, grad)] += size * (1 - num(r.get("Training Attr %")) / 100)
+        out[nest:max(nest, grad)] += class_nesting_size(r, size)
     return out
 
 
@@ -6754,96 +6835,193 @@ def hc_budget_definition(fte: bool = False) -> str:
 # ("NH Grads"). This is the stretch before that: the same weeks across, the
 # people who have started and are not in Production HC yet.
 PIPELINE_TITLE = "New-hire pipeline by week"
-PIPELINE_ROWS = ("Class starts", "In training", "In nesting", "Not yet in production",
-                 "Left before production", "Reaching production")
+PIPELINE_CARRIED = "Carried in from last year"
+PIPELINE_ADJUST = "Graduation adjustment"
+PIPELINE_ROWS = (PIPELINE_CARRIED, "Class starts", "In training", "In nesting",
+                 "Not yet in production", "Left before production", PIPELINE_ADJUST,
+                 "Reaching production")
+# shown only when they hold something: most plans have neither
+PIPELINE_OPTIONAL = (PIPELINE_CARRIED, PIPELINE_ADJUST)
+_PIPELINE_RECORDED = "_recorded"          # reaching production from RECORDED grads
 PIPELINE_HELP = (
     "Follows every class from its start week until it reaches production. "
     "**Not yet in production** is In training + In nesting — the new hires the "
     "headcount budget counts beside Production HC. **Reaching production** is the "
     "plan's own NH Grads row: from that week they are in Production HC and leave "
-    "this table. **Left before production** shows the training rate's loss the week "
-    "nesting starts and the rest the week the class lands (recorded Actual Grads "
-    "replace the modelled figure, so it can be negative when more graduated than "
-    "the training rate predicted). Each week: last week's Not yet in production "
-    "+ Class starts − Left − Reaching production.")
+    "this table. **Left before production** is people lost on the way: training's "
+    "loss the week nesting starts, nesting's the week the class lands — from the "
+    "recorded Actual Grads where there is one, the attrition rates otherwise. "
+    f"**{PIPELINE_CARRIED}** is a class that started in the prior plan year and is "
+    "still in training or nesting: opening headcount, not new hiring, so it is not "
+    f"in Class starts. **{PIPELINE_ADJUST}** appears only when a class records more "
+    "graduates than it has seats (the class is also named for correction). Each "
+    "week: last week's Not yet in production + Carried in + Class starts − Left + "
+    "Adjustment − Reaching production.")
+CARRIED_MATCH_FIELDS = ("Class Size", "Training Wks", "Coaching Wks", "Training Attr %",
+                        "Coaching Attr %", "Actual Grads")
+CARRIED_MATCH_MIN = 4     # of the six: an edited carried class still reads as carried
 
 
-def pipeline_weekly(weeks: list[str], nh: pd.DataFrame) -> pd.DataFrame:
+def carried_class_mask(nh: pd.DataFrame, carried, week0: str | None) -> np.ndarray:
+    """Which class rows came across from the prior plan year (rollover or
+    sync start), by POSITION in `nh`. A row equal to a stored carried row is
+    one. So is the best remaining first-week row that still agrees with an
+    unclaimed stored row on most fields: a planner who records its graduates
+    or stretches its nesting has edited the class, not hired a new one. Each
+    stored row claims at most one class."""
+    n = 0 if nh is None else len(nh)
+    out = np.zeros(n, dtype=bool)
+    stored = [c for c in (carried or []) if isinstance(c, dict)]
+    if not n or not stored or "Class Start Week" not in nh.columns:
+        return out
+    rows = [r for _, r in nh.iterrows()]
+    open_c = []
+    for c in stored:
+        hit = next((i for i, r in enumerate(rows) if not out[i] and _row_matches(r, c)), None)
+        if hit is None:
+            open_c.append(c)
+        else:
+            out[hit] = True
+    for c in open_c:
+        best, best_n = None, CARRIED_MATCH_MIN - 1
+        for i, r in enumerate(rows):
+            if out[i] or week0 is None or str(r.get("Class Start Week")) != str(week0):
+                continue
+            # a cell blank on BOTH sides says nothing (reviewer 2026-12-16: a
+            # new class matched a carried one on two blanks)
+            agree = sum(_cells_equal(r.get(k), c.get(k)) for k in CARRIED_MATCH_FIELDS
+                        if not (_is_blank(r.get(k)) and _is_blank(c.get(k))))
+            if agree > best_n:
+                best, best_n = i, agree
+        if best is not None:
+            out[best] = True
+    return out
+
+
+def pipeline_weekly(weeks: list[str], nh: pd.DataFrame, carried=None) -> pd.DataFrame:
     """One line's classes as a weekly frame (Week + PIPELINE_ROWS), on the
-    rules the plan uses: `class_size`, `class_stage_weeks`, Actual Grads over
-    the modelled survivors. In training + In nesting is `nh_pipeline_hc` and
-    Reaching production is `nh_production_adds`, week for week."""
+    rules the plan uses: `class_size`, `class_stage_weeks`, `class_nesting_size`,
+    Actual Grads over the modelled survivors. In training + In nesting is
+    `nh_pipeline_hc` and Reaching production is `nh_production_adds`, week for
+    week. `carried`: the line's stored carried classes — those rows open the
+    year as inventory instead of counting as new starts."""
     n = len(weeks)
-    starts, train, nest_hc, left = (np.zeros(n) for _ in range(4))
+    carry, starts, train, nest_hc, left, adj, rec = (np.zeros(n) for _ in range(7))
     idx = {w: i for i, w in enumerate(weeks)}
 
     def num(v):
         x = pd.to_numeric(v, errors="coerce")
         return 0.0 if pd.isna(x) else float(x)
 
-    if nh is not None and len(nh) and "Class Start Week" in nh.columns:
-        for _, r in nh.dropna(subset=["Class Start Week"]).iterrows():
+    has = nh is not None and len(nh) and "Class Start Week" in nh.columns
+    if has:
+        was = carried_class_mask(nh, carried, weeks[0] if weeks else None)
+        for pos, (_, r) in enumerate(nh.iterrows()):
+            if r.get("Class Start Week") is None or pd.isna(r.get("Class Start Week")):
+                continue
             size = num(class_size(r))
             stg = class_stage_weeks(r, weeks, idx)
             if size <= 0 or stg is None:
                 continue
             s0, nest, grad = stg
-            after_training = size * (1 - num(r.get("Training Attr %")) / 100)
             actual = pd.to_numeric(r.get("Actual Grads"), errors="coerce")
+            in_nest = class_nesting_size(r, size) if nest < grad else size
             survived = float(actual) if pd.notna(actual) else \
-                after_training * (1 - num(r.get("Coaching Attr %")) / 100)
-            starts[s0] += size
+                size * (1 - num(r.get("Training Attr %")) / 100) \
+                * (1 - num(r.get("Coaching Attr %")) / 100)
+            (carry if was[pos] else starts)[s0] += size
             train[s0:nest] += size
-            nest_hc[nest:max(nest, grad)] += after_training
-            if nest < grad:
-                # two stages: the training rate's loss at the handoff, the
-                # balance when the class lands
-                if nest < n:
-                    left[nest] += size - after_training
-                if grad < n:
-                    left[grad] += after_training - survived
-            elif grad < n:
-                left[grad] += size - survived
-    reach = nh_production_adds(weeks, nh) if nh is not None and len(nh) \
-        and "Class Start Week" in nh.columns else np.zeros(n)
-    return pd.DataFrame({"Week": list(weeks), "Class starts": starts, "In training": train,
-                         "In nesting": nest_hc, "Not yet in production": train + nest_hc,
-                         "Left before production": left, "Reaching production": reach})
+            nest_hc[nest:max(nest, grad)] += in_nest
+            if nest < grad and nest < n:
+                left[nest] += size - in_nest               # never negative
+            if grad < n:
+                last = in_nest - survived                  # lost in the final stage
+                left[grad] += max(last, 0.0)
+                adj[grad] += max(-last, 0.0)               # more graduates than seats
+                if pd.notna(actual):
+                    rec[grad] += survived
+    reach = nh_production_adds(weeks, nh) if has else np.zeros(n)
+    return pd.DataFrame({"Week": list(weeks), PIPELINE_CARRIED: carry, "Class starts": starts,
+                         "In training": train, "In nesting": nest_hc,
+                         "Not yet in production": train + nest_hc,
+                         "Left before production": left, PIPELINE_ADJUST: adj,
+                         "Reaching production": reach, _PIPELINE_RECORDED: rec})
 
 
 def pipeline_view(lobs: dict, today: date | None = None) -> dict:
     """The new-hire pipeline for the lines given (one, or several added up):
-    {"table" (Week + PIPELINE_ROWS), "text" (one sentence), "title", "help",
-    "empty"}. Both apps draw it; every row is a count, so lines add."""
-    frames = [pipeline_weekly(d["demand"]["Week"].astype(str).tolist(), class_frame(d["nh"]))
+    {"table" (Week + the rows that hold something), "text", "title", "help",
+    "empty", "facts"}. Both apps draw it; every row is a count, so lines add."""
+    cols = [*PIPELINE_ROWS, _PIPELINE_RECORDED]
+    frames = [pipeline_weekly(d["demand"]["Week"].astype(str).tolist(), class_frame(d["nh"]),
+                              d["assumptions"].get("carried_classes"))
               for d in lobs.values()]
     frames = [f for f in frames if len(f)]
     if not frames:
         return {"table": pd.DataFrame(columns=["Week", *PIPELINE_ROWS]), "text": "",
-                "title": PIPELINE_TITLE, "help": PIPELINE_HELP, "empty": True}
+                "title": PIPELINE_TITLE, "help": PIPELINE_HELP, "empty": True, "facts": {}}
     tab = frames[0].copy()
     for f in frames[1:]:
         if f["Week"].tolist() == tab["Week"].tolist():
-            tab[list(PIPELINE_ROWS)] = tab[list(PIPELINE_ROWS)].to_numpy() \
-                + f[list(PIPELINE_ROWS)].to_numpy()
+            tab[cols] = tab[cols].to_numpy() + f[cols].to_numpy()
     weeks = tab["Week"].tolist()
-    empty = not bool((tab[["Class starts", "Not yet in production",
+    n = len(weeks)
+    empty = not bool((tab[[PIPELINE_CARRIED, "Class starts", "Not yet in production",
                            "Reaching production"]].to_numpy() != 0).any())
     done = _weeks_passed(weeks, today)
-    now = min(int(done.sum()), len(weeks) - 1)       # the week under way
-    ahead = np.arange(len(weeks)) >= now
+    over = bool(done.all())                           # a finished plan year
+    now = min(int(done.sum()), n - 1)                 # the week under way
+    reach = tab["Reaching production"].to_numpy(dtype=float)
+    rec = tab[_PIPELINE_RECORDED].to_numpy(dtype=float)
+    left = tab["Left before production"].to_numpy(dtype=float)
+    pos = np.arange(n)
+    nxt = next((i for i in range(now, n) if reach[i] > 0), None) if not over else None
+    facts = {
+        "week": weeks[now], "over": over,
+        "in_training": float(tab["In training"].iloc[now]),
+        "in_nesting": float(tab["In nesting"].iloc[now]),
+        "not_in_production": float(tab["Not yet in production"].iloc[now]),
+        "next4": float(reach[(pos >= now) & (pos < now + 4)].sum()),
+        "next13": float(reach[(pos >= now) & (pos < now + 13)].sum()),
+        "next_week": None if nxt is None else weeks[nxt],
+        "next_count": 0.0 if nxt is None else float(reach[nxt]),
+        "losses_ahead": float(left[pos >= now].sum()),
+        "starts": float(tab["Class starts"].sum()),
+        "carried": float(tab[PIPELINE_CARRIED].sum()),
+        "reached": float(reach.sum()), "recorded": float(rec.sum()),
+        "after_year": float(tab["Not yet in production"].iloc[-1]),
+    }
     whose = "" if len(lobs) == 1 else f" across {len(lobs)} lines"
-    text = "" if empty else (
-        f"Week of {week_words(weeks[now])}{whose}: "
-        f"**{tab['Not yet in production'].iloc[now]:,.1f}** new hires not yet in production "
-        f"({tab['In training'].iloc[now]:,.1f} in training, "
-        f"{tab['In nesting'].iloc[now]:,.1f} in nesting). "
-        f"**{tab.loc[ahead, 'Reaching production'].sum():,.1f}** reach production from this "
-        f"week to the end of the plan year; **{tab['Reaching production'].sum():,.1f}** "
-        f"over the whole year from **{tab['Class starts'].sum():,.1f}** starting seats.")
-    tab[list(PIPELINE_ROWS)] = tab[list(PIPELINE_ROWS)].round(1)   # the sentence adds first
+    carried_txt = (f", plus **{facts['carried']:,.1f}** carried in from last year"
+                   if facts["carried"] else "")
+    year_txt = (f"**{facts['reached']:,.1f}** reach production this plan year "
+                f"({facts['recorded']:,.1f} recorded, "
+                f"{facts['reached'] - facts['recorded']:,.1f} modelled) from "
+                f"**{facts['starts']:,.1f}** starting seats{carried_txt}"
+                + (f"; {facts['after_year']:,.1f} are still in the pipeline at year end"
+                   if facts["after_year"] else "") + ".")
+    if empty:
+        text = ""
+    elif over:
+        text = f"This plan year is over{whose}. " + year_txt[0].upper() + year_txt[1:]
+    else:
+        text = (
+            f"Week of {week_words(weeks[now])}{whose}: "
+            f"**{facts['not_in_production']:,.1f}** new hires not yet in production "
+            f"({facts['in_training']:,.1f} in training, {facts['in_nesting']:,.1f} in nesting). "
+            + (f"Next to reach production: **{facts['next_count']:,.1f}** the week of "
+               f"{week_words(facts['next_week'])}; {facts['next4']:,.1f} in the next 4 weeks, "
+               f"{facts['next13']:,.1f} in the next 13. "
+               if nxt is not None else "Nobody else reaches production this plan year. ")
+            + (f"{facts['losses_ahead']:,.1f} more are expected to leave before production. "
+               if facts["losses_ahead"] >= 0.05 else "")
+            + year_txt[0].upper() + year_txt[1:])
+    show = ["Week"] + [c for c in PIPELINE_ROWS
+                       if c not in PIPELINE_OPTIONAL or bool((tab[c].to_numpy() != 0).any())]
+    tab = tab[show].copy()
+    tab[show[1:]] = tab[show[1:]].round(1)        # the sentence adds first
     return {"table": tab, "text": text, "title": PIPELINE_TITLE, "help": PIPELINE_HELP,
-            "empty": empty}
+            "empty": empty, "facts": facts}
 
 
 CLASS_BUDGET_TITLE = "Headcount against the budget — all lines of business"
@@ -8982,7 +9160,13 @@ def plan_vs_actuals(weekly: pd.DataFrame, lobs: dict | None = None) -> dict:
         av = 1 - _weekly_assumption(d["demand"], "Shrinkage %",
                                     d["assumptions"].get("shrinkage_pct", 32.0),
                                     len(pf)) / 100
-        plan_req[lob] = dict(zip(pf["Week"], pf["Required FTE"].to_numpy(dtype=float) * av))
+        req = pf["Required FTE"].to_numpy(dtype=float)
+        try:                              # forecast with no usable AHT: unknown, not 0
+            gap = aht_gap_mask(d, pf)
+            req = np.where(gap, np.nan, req) if len(gap) == len(req) else req
+        except Exception:                 # noqa: BLE001 — cannot tell: show what was computed
+            pass
+        plan_req[lob] = dict(zip(pf["Week"], req * av))
     comb["Required available (plan)"] = [
         round(plan_req.get(r["LOB"], {}).get(r["Week"], np.nan), 1)
         for _, r in comb.iterrows()]
@@ -9524,6 +9708,42 @@ def add_line(name, lobs: dict | None = None) -> tuple[str | None, str]:
     lobs[n] = make_blank_lob(_S().n_weeks)
     return n, (f"Added **{n}** as a blank line. Type its starting headcount in the "
                "assumptions; it is in your working plan until you publish.")
+
+
+def remove_line_summary(name, lobs: dict | None = None, plans: dict | None = None) -> str:
+    """What goes when a line is removed, for the question both apps ask
+    first. Plain text."""
+    lobs = lobs if lobs is not None else _S().lobs
+    d = lobs.get(name)
+    if d is None:
+        return f"There is no line called “{name}” in this plan."
+    a = d["assumptions"]
+    hc = float(a.get("starting_hc", 0) or 0) + float(a.get("starting_hc_pt", 0) or 0)
+    try:
+        plan = (plans or {}).get(name)
+        plan = compute_plan(d) if plan is None else plan
+        vol = float(pd.to_numeric(plan["Forecast (final)"], errors="coerce").fillna(0).sum())
+    except Exception:                     # noqa: BLE001 — the question still gets asked
+        vol = float("nan")
+    nh = d.get("nh")
+    classes = 0 if nh is None or "Class Start Week" not in nh.columns \
+        else int(nh["Class Start Week"].notna().sum())
+    try:
+        rec = collab.read_hc_budget(_scen(), int(_S().get("plan_year", DEFAULT_PLAN_YEAR))) or {}
+        vals = (rec.get("values") or {}).get(name)
+        budget = isinstance(vals, list) and any(v is not None for v in vals)
+    except Exception:                     # noqa: BLE001
+        budget = False
+    return (f"Remove “{name}” from your working plan?\n\n"
+            f"It has {hc:,.0f} starting headcount, "
+            + ("an unknown forecast" if not np.isfinite(vol) else f"{vol:,.0f} forecast contacts for the year")
+            + f", {classes} new-hire class(es), and its own weekly inputs, roster and "
+            "assumptions. All of that leaves the working plan, and Undo does not bring it "
+            "back; undo steps that involved this line are dropped.\n\n"
+            "Kept: every published version still has the line (until you publish, the "
+            "team sees no change)"
+            + (", and its headcount budget figures stay in the budget file."
+               if budget else "; it has no headcount budget typed."))
 
 
 def remove_line(name, lobs: dict | None = None) -> tuple[bool, str]:

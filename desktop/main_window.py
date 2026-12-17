@@ -456,6 +456,14 @@ class MainWindow(QMainWindow):
         self.pv_view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.pv_view.setToolTip(engine.PIPELINE_HELP.replace("**", ""))
         tl.addWidget(self.pv_view)
+        # The two grids show the same weeks: scrolling either one moves the
+        # other to the same week (both scroll a column at a time, so the bar's
+        # value IS the first week showing, whatever each grid's width).
+        self._week_sync = False
+        for a, b in ((self.table, self.pv_view), (self.pv_view, self.table)):
+            a.setHorizontalScrollMode(QTableView.ScrollPerItem)
+            a.horizontalScrollBar().valueChanged.connect(
+                lambda v, src=a, dst=b: self._follow_week(src, dst))
         # All lines only: what is behind one week of the totals, line by line.
         self.bd_box = QWidget()
         bl = QVBoxLayout(self.bd_box)
@@ -891,9 +899,11 @@ class MainWindow(QMainWindow):
             else:
                 v.selectRow(i)
                 v.scrollTo(m.index(i, 0), QTableView.PositionAtCenter)
-        net = float(self.session.plans[lob]["Net FTE"].iloc[i])
-        self.say(f"{lob} · week of {engine.week_words(week)} · Net FTE {net:+.1f}. "
-                 "The week is marked in the plan and in Weekly inputs.")
+        net = float(engine.plan_known(self.session.plans[lob],
+                                      self.session.state.lobs[lob])["Net FTE"].iloc[i])
+        self.say(f"{lob} · week of {engine.week_words(week)} · Net FTE "
+                 + ("unknown (forecast with no AHT)" if net != net else f"{net:+.1f}")
+                 + ". The week is marked in the plan and in Weekly inputs.")
 
     def _year_picked(self, _i: int) -> None:
         year = self.year_box.currentData()
@@ -948,9 +958,7 @@ class MainWindow(QMainWindow):
         if lob not in self.session.lob_names():
             self.say("Pick the line to remove in the Line of business box first.")
             return
-        if not self.ask(f"Remove “{lob}” from your working plan?\n\nIts weekly inputs, "
-                        "roster, classes and assumptions go with it, and Undo does not bring "
-                        "it back. Published versions keep it until you publish."):
+        if not self.ask(self.session.remove_line_summary(lob)):
             return
         ok, msg = self.session.remove_line(lob)
         if ok:
@@ -1156,7 +1164,8 @@ class MainWindow(QMainWindow):
         self.nh_warn.setVisible(bool(self.nh_warn.text()))
         if lob is None and not self.note.text():      # never over a message just shown
             cn = self.session.consolidated_notes()
-            self.note.setText(" ".join(t for t in (self.session.channel_note(), cn["warning"],
+            self.note.setText(" ".join(t for t in (self.session.scope_label() + ".",
+                                                   self.session.channel_note(), cn["warning"],
                                                    cn["exposure"], engine.CONSOLIDATED_NOTE) if t)
                               .replace("**", ""))
         elif lob is not None and not self.note.text():
@@ -1424,6 +1433,28 @@ class MainWindow(QMainWindow):
         self.guide_page.mark_stale()
         self.refresh_budget()
 
+    def _follow_week(self, src, dst) -> None:
+        """Put `dst` on the week `src` starts at. One direction at a time."""
+        if self._week_sync:
+            return
+        if src.model() is None or dst.model() is None \
+                or src.model().columnCount() != dst.model().columnCount():
+            return                       # not the same weeks (nothing to line up)
+        self._week_sync = True
+        try:
+            bar = dst.horizontalScrollBar()
+            bar.setValue(min(src.horizontalScrollBar().value(), bar.maximum()))
+        finally:
+            self._week_sync = False
+
+    def align_pipeline(self) -> None:
+        """After a redraw: same row-header width as the plan grid, so the week
+        columns sit under each other, and the same first week."""
+        w = self.table.verticalHeader().width()
+        if w > 0:
+            self.pv_view.verticalHeader().setFixedWidth(w)
+        self._follow_week(self.table, self.pv_view)
+
     def fit_class_grid(self) -> None:
         """Cap the class grid at the height its rows need."""
         v = self.views["nh"]
@@ -1461,10 +1492,14 @@ class MainWindow(QMainWindow):
                                                      self.session.state.lobs)))
         self.pv_text.setText(rich(pv["text"]) if not pv["empty"]
                              else "No class is in the plan yet.")
+        keep = self.table.horizontalScrollBar().value()      # a reset model rewinds it
         self.pv_view.setVisible(not pv["empty"])
         self.pv_view.setFixedHeight(
-            24 * len(engine.PIPELINE_ROWS) + self.pv_view.horizontalHeader().sizeHint().height()
+            24 * max(1, len(pv["table"].columns) - 1)
+            + self.pv_view.horizontalHeader().sizeHint().height()
             + self.pv_view.horizontalScrollBar().sizeHint().height() + 6)
+        self.table.horizontalScrollBar().setValue(keep)
+        self.align_pipeline()
         self.cb_text.setText(rich(cb["text"]))
         self.cb_note.setText((cb["definition"] + (" " + cb["note"] if cb["note"] else "")
                               + " Amber = over budget.").replace("**", ""))

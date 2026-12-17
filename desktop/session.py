@@ -10,6 +10,8 @@ from __future__ import annotations
 import copy
 import json
 
+import pandas as pd
+
 import collab
 import engine
 
@@ -287,6 +289,10 @@ class Session:
             return None
         return self.channel_scope if self.channel_scope in opts else engine.CHANNEL_SCOPE_DEFAULT
 
+    def scope_label(self) -> str:
+        """"2027 Capacity Plan · Phones · 6 of 7 LOBs" — what all LOBs is showing."""
+        return engine.channel_scope_label(self.channel_now(), self.state.lobs, self.year)
+
     def channel_note(self) -> str:
         return engine.channel_note(self.channel_now(), self.state.lobs)
 
@@ -328,8 +334,9 @@ class Session:
         """(file name, frame) for the plan on screen — the engine's shape."""
         if not self.plans:
             return None
-        name = CONSOLIDATED if lob is None or lob == CONSOLIDATED else lob
-        return engine.plan_export(self.plan_frame(lob), name, self.year)
+        every = lob is None or lob == CONSOLIDATED
+        return engine.plan_export(self.plan_frame(lob), CONSOLIDATED if every else lob,
+                                  self.year, self.channel_now(), all_lines=every)
 
     def reconciliation_export(self, lob: str | None):
         """(file name, frame), or None when there is no reconciliation."""
@@ -720,10 +727,67 @@ class Session:
             return False, "Take edit control or use a Sandbox to change the plan."
         ok, msg = engine.remove_line(name)
         if ok:
-            # Earlier undo steps may name the removed line; they skip it.
+            dropped = self._forget_line(name)
+            if dropped:
+                msg += (f" {dropped} undo step(s) on that line were dropped; "
+                        "the others still work.")
             self.recompute()
             self.autosave()
         return ok, msg
+
+    @staticmethod
+    def _step_lines(snap: dict) -> set:
+        """Every line an undo step touches."""
+        out = {snap.get("lob")} - {None}
+        for k in ("others", "rosters", "whole"):
+            out |= set(snap.get(k) or ())
+        return out
+
+    def _forget_line(self, name: str) -> int:
+        """A line left the plan: take it OUT of every undo and redo step
+        (audit 2026-12-16). A step that named it raised KeyError on Undo, and
+        — once a NEW line took the same name — poured the removed line's
+        figures into it.
+
+        Steps are emptied of the line, never removed from the stack: every
+        step also holds the org membership as it was before it, and pulling
+        one out of the middle made a later Undo skip back past membership
+        typed since (reviewer, same day). A step that was ONLY about the
+        removed line is left as a marker (`hollow`): Undo passes over it
+        when it would change nothing. A step across several lines keeps
+        working for the lines still here. Returns the steps hollowed."""
+        n = 0
+        for stack in (self._undo, self._redo):
+            for s in stack:
+                for k in ("others", "rosters", "whole"):
+                    (s.get(k) or {}).pop(name, None)
+                if s.get("lob") == name:
+                    s["lob"] = None
+                    s.pop("frames", None)
+                    s.pop("assumptions", None)
+                    s["hollow"] = True
+                    n += 1
+        return n
+
+    def _members_now(self) -> tuple:
+        s = self.state
+        ma = s.get("members_actual")
+        return (s.get("members_start"), s.get("members_end"),
+                None if ma is None else [None if pd.isna(v) else float(v) for v in ma],
+                json.dumps(s.get(engine.MEMBERS_MONTHLY_KEY), sort_keys=True, default=str))
+
+    def _hollow_noop(self, snap: dict) -> bool:
+        """A marker step whose membership is what the plan already has."""
+        if not snap.get("hollow") or snap.get("others") or snap.get("rosters") or snap.get("whole"):
+            return False
+        ma = snap.get("members_actual")
+        return (snap.get("members_start"), snap.get("members_end"),
+                None if ma is None else [None if pd.isna(v) else float(v) for v in ma],
+                json.dumps(snap.get("members_monthly"), sort_keys=True, default=str)
+                ) == self._members_now()
+
+    def remove_line_summary(self, name: str) -> str:
+        return engine.remove_line_summary(name, plans=self.plans)
 
     def create_lobs_from_mapping(self, missing, meas) -> str:
         """Adds lines to the working plan. Not an undo step (undo restores
@@ -796,15 +860,30 @@ class Session:
             self._did(before, "hiring scenario")
         return res
 
+    def _live(self, stack: list) -> bool:
+        """Is there a step here that Undo / Redo would actually apply?"""
+        return any(not self._hollow_noop(s) for s in stack)
+
     def can_undo(self) -> bool:
-        return bool(self._undo) and self.editable()
+        return self._live(self._undo) and self.editable()
 
     def can_redo(self) -> bool:
-        return bool(self._redo) and self.editable()
+        return self._live(self._redo) and self.editable()
 
     def _swap(self, src: list, dst: list) -> str | None:
         if not src or not self.editable():
             return None
+        while src and self._hollow_noop(src[-1]):
+            src.pop()                     # nothing to show for it: not a dead click
+        if not src:
+            return None
+        gone = self._step_lines(src[-1]) - set(self.state.lobs)
+        if gone:
+            # belt and braces: a step naming a line that is no longer in the
+            # plan is not applied in part — it is dropped, and said
+            src.pop()
+            return "nothing — that step was for " + ", ".join(sorted(gone)) + \
+                ", which is no longer in the plan"
         snap = src.pop()
         now = self._snapshot(snap["lob"], snap.get("others", ()), snap.get("rosters", ()),
                              snap.get("whole", ()))
