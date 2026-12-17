@@ -436,6 +436,26 @@ class MainWindow(QMainWindow):
         self.table.setMinimumHeight(190)     # the page scrolls before the grid is squeezed
         tl.addWidget(self.table, 1)
         tl.addWidget(self.notes_label)
+        # The new-hire pipeline: the plan grid's weeks, for the stretch before
+        # production. One line, or the all-lines set when all LOBs is picked.
+        # On the PLAN tab, under the plan grid (user 2026-12-16), not the classes tab.
+        self.pv_title = QLabel(engine.PIPELINE_TITLE, objectName="section")
+        tl.addWidget(self.pv_title)
+        self.pv_text = QLabel("", objectName="caption")
+        self.pv_text.setWordWrap(True)
+        self.pv_text.setTextFormat(Qt.RichText)
+        tl.addWidget(self.pv_text)
+        self.pv_model = FrameModel(row_names=True, week_headers=True)
+        self.pv_view = QTableView()
+        self.pv_view.setModel(self.pv_model)
+        self.pv_view.setEditTriggers(QTableView.NoEditTriggers)
+        self.pv_view.setSelectionMode(QTableView.NoSelection)
+        self.pv_view.setFocusPolicy(Qt.NoFocus)
+        self.pv_view.verticalHeader().setDefaultSectionSize(24)
+        self.pv_view.horizontalHeader().setDefaultSectionSize(62)
+        self.pv_view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.pv_view.setToolTip(engine.PIPELINE_HELP.replace("**", ""))
+        tl.addWidget(self.pv_view)
         # All lines only: what is behind one week of the totals, line by line.
         self.bd_box = QWidget()
         bl = QVBoxLayout(self.bd_box)
@@ -596,26 +616,6 @@ class MainWindow(QMainWindow):
         self.cb_note = QLabel("", objectName="caption")
         self.cb_note.setWordWrap(True)
         nl.addWidget(self.cb_note)
-        # The new-hire pipeline: the plan grid's weeks, for the stretch before
-        # production. One line, or the all-lines set when all LOBs is picked.
-        # BELOW the budget strip: the strip must stay on screen under the grid.
-        self.pv_title = QLabel(engine.PIPELINE_TITLE, objectName="section")
-        nl.addWidget(self.pv_title)
-        self.pv_text = QLabel("", objectName="caption")
-        self.pv_text.setWordWrap(True)
-        self.pv_text.setTextFormat(Qt.RichText)
-        nl.addWidget(self.pv_text)
-        self.pv_model = FrameModel(row_names=True, week_headers=True)
-        self.pv_view = QTableView()
-        self.pv_view.setModel(self.pv_model)
-        self.pv_view.setEditTriggers(QTableView.NoEditTriggers)
-        self.pv_view.setSelectionMode(QTableView.NoSelection)
-        self.pv_view.setFocusPolicy(Qt.NoFocus)
-        self.pv_view.verticalHeader().setDefaultSectionSize(24)
-        self.pv_view.horizontalHeader().setDefaultSectionSize(62)
-        self.pv_view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.pv_view.setToolTip(engine.PIPELINE_HELP.replace("**", ""))
-        nl.addWidget(self.pv_view)
         nl.addStretch(1)                  # spare height goes BELOW the budget strip
 
         self.tabs = QTabWidget()
@@ -1452,9 +1452,11 @@ class MainWindow(QMainWindow):
         self.cs_text.setVisible(bool(n))
         self.cs_view.setVisible(bool(n))
         self.cs_view.setFixedHeight(24 * min(n, 5) + 30)
-        pv = self.session.pipeline_view(lob or CONSOLIDATED)
+        shown = self.current_lob()             # what the Plan tab is showing
+        one = shown not in (None, CONSOLIDATED)
+        pv = self.session.pipeline_view(shown if one else CONSOLIDATED)
         self.pv_model.set_frame(None if pv["empty"] else pv["table"].set_index("Week").T)
-        self.pv_title.setText(pv["title"] + ("" if lob else " — "
+        self.pv_title.setText(pv["title"] + ("" if one else " — "
                               + engine.channel_words(self.session.channel_now(),
                                                      self.session.state.lobs)))
         self.pv_text.setText(rich(pv["text"]) if not pv["empty"]

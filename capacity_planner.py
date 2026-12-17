@@ -1786,9 +1786,9 @@ def render_pipeline(lobs: dict):
     """The new-hire pipeline, weeks across: the classes of the lines given,
     from their start week until they reach production (engine.pipeline_view)."""
     pv = engine.pipeline_view(lobs)
-    st.markdown(f"**{pv['title']}**")
     if pv["empty"]:
-        st.caption("No class is in the plan yet — add one above and its weeks appear here.")
+        st.caption("No class is in the plan yet — add one on the New-hire classes tab "
+                   "and its weeks appear here.")
         return
     st.markdown(pv["text"])
     grid = pv["table"].set_index("Week").T
@@ -3117,7 +3117,7 @@ elif view == CONSOLIDATED:
         by_lob[lob] = _cplans[lob]["Net FTE"].to_numpy()
     st.line_chart(by_lob.set_index("Week"))
     render_plan_grid(plan, engine.CONSOLIDATED_NOTE)
-    with brand.section("pipeline_all", "New hires before production — "
+    with brand.section("pipeline_all", engine.PIPELINE_TITLE + " — "
                        + engine.channel_words(_chan, st.session_state.lobs)):
         render_pipeline(_clobs)
     with brand.section("attr_month_all", "Attrition — month over month, all LOBs",
@@ -3494,8 +3494,6 @@ else:
                 height=35 * (len(_cb["table"]) + 1) + 3)
             st.caption(_cb["definition"] + (" " + _cb["note"] if _cb["note"] else "")
                        + " Amber = over budget.")
-            # The same weeks as the plan grid, for the stretch BEFORE production.
-            render_pipeline({view: lob})
 
     plan = compute_plan(lob)
     # what is SHOWN: a week with forecast and no AHT has an unknown requirement
@@ -3525,6 +3523,10 @@ else:
                 "against **full-week** exports: a week "
                 "holding a single day of contacts divides a day's calls into a year, so it "
                 "lands near a sixth of the real figure.", lob=view)
+        # The same weeks, for the stretch BEFORE production: classes from their
+        # start week until they land in the grid above as NH Grads.
+        with brand.section("pipeline", engine.PIPELINE_TITLE):
+            render_pipeline({view: lob})
 
         render_attrition_trend(plan, lob["roster"], view)
 
