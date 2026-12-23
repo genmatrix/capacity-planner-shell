@@ -3549,7 +3549,7 @@ def consolidated_notes(lobs: dict, plans: dict | None = None) -> dict:
         sh_all = pd.to_numeric(cons[EXPOSURE_SHORT_ROW], errors="coerce")
         ahead = outlook_mask(weeks)
         sh = sh_all.where(ahead)             # a week already past is not where to look
-        past = past_short_words(int((sh_all[~ahead] < 0).sum()))
+        past = past_short_words(int((sh_all[~ahead] < 0).sum()), any_line=len(plans) > 1)
         if sh.notna().any() and float(sh.min()) < 0:
             i = int(sh.idxmin())
             k = int(cons[EXPOSURE_COUNT_ROW].iloc[i])
@@ -4329,9 +4329,14 @@ def outlook_mask(weeks: list[str], today: date | None = None) -> np.ndarray:
 OUTLOOK_WORDS = "from this week on"
 
 
-def past_short_words(n: int) -> str:
-    """"" or "4 short week(s) already past"."""
-    return f"{int(n)} short week(s) already past" if n else ""
+def past_short_words(n: int, any_line: bool = False) -> str:
+    """"" or "4 short week(s) already past". `any_line`: the weeks were counted
+    line by line, which is more than the weeks the lines TOGETHER were short, so
+    the two counts are not told in the same words."""
+    if not n:
+        return ""
+    return f"{int(n)} week(s) with a line short already past" if any_line else \
+        f"{int(n)} short week(s) already past"
 
 
 def _first_future(weeks: list[str], today: date | None = None) -> int:
@@ -12762,7 +12767,8 @@ def executive_view(scope: str | None = None, plans: dict | None = None,
     short_lobs = [l for l, (m, _) in per_lob.items() if m < 0]
     # weeks behind us in which any of these lines was short on its own
     past_short = past_short_words(
-        int(np.any([_net[~ahead] < 0 for _net in nets.values()], axis=0).sum()) if nets else 0)
+        int(np.any([_net[~ahead] < 0 for _net in nets.values()], axis=0).sum()) if nets else 0,
+        any_line=len(plans) > 1)
     if short_lobs:
         worst_lob = min(short_lobs, key=lambda l: per_lob[l][0])
         wl_net, wl_i = per_lob[worst_lob]
