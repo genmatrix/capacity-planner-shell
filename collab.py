@@ -1250,7 +1250,7 @@ def _version_taken(d, ver: int) -> bool:
         return False
 
 
-def _claim_version(d) -> tuple[int, Path]:
+def _claim_version(d, after: int = 0) -> tuple[int, Path]:
     """Reserve the next version number for ONE publisher (2026-12-09 audit).
 
     The edit lock is per plan year but version numbers are global, so two
@@ -1263,7 +1263,9 @@ def _claim_version(d) -> tuple[int, Path]:
     and removed its claim between our listing and our claim is caught there.
     The claim is not `.json`, so no listing treats it as a snapshot."""
     _dir(d)
-    ver = next_version(d)
+    # `after`: the live version's number. Its file can be gone from the folder,
+    # and its number must still never be used for a different plan.
+    ver = max(next_version(d), int(after) + 1)
     for _ in range(10_000):
         claim = Path(d) / f"v{ver:04d}.claim"
         try:
@@ -1299,7 +1301,8 @@ def publish(d, payload: dict, name: str, author: str,
     state, prev = pointer_state(d, year)
     if state == "unreadable":
         raise OSError(f"the {year} team plan's pointer could not be read")
-    ver, claim = _claim_version(d)
+    _live = (prev or {}).get("version")
+    ver, claim = _claim_version(d, _live if isinstance(_live, int) else 0)
     try:
         stamp = _now().strftime("%Y%m%d-%H%M%S")
         built = _stamp()

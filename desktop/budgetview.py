@@ -315,6 +315,10 @@ class BudgetView(QWidget):
         e = self._edits.get(self.session.year)
         return bool(e) and self._dirty(e)
 
+    def unsaved_years(self) -> list[int]:
+        """Every year with typed budget figures that are not in the file."""
+        return sorted(y for y, e in self._edits.items() if self._dirty(e))
+
     def mark_stale(self) -> None:
         self.stale = True
 

@@ -468,8 +468,10 @@ def _float_cols(df: pd.DataFrame, keep_text) -> pd.DataFrame:
 #    change old plans are inert to and old code cannot be handed.
 # Both are stamped on every published version and what-if (collab.BUILD_STAMP)
 # so "two people see different FTE" has an answer: `build_status()`.
-MODEL_REV = 4
+MODEL_REV = 5
 MODEL_REV_NOTES = {
+    5: "Volume Capacity counts the workload margin, and on an Erlang line it is "
+       "the most contacts the staffing answers at the service level",
     4: "membership can be forecast and recorded by month (month-end counts, "
        "held for every week of that month) instead of a straight line from "
        "start to year-end",
@@ -650,12 +652,24 @@ def build_status() -> dict:
     except Exception:                       # noqa: BLE001
         return out
     pb, pr, ver = act.get("build"), act.get("model_rev"), act.get("version")
+    unread = _S().get("_unread_active")
+    if unread and _S().get("loaded_version") is None and not _S().get("sandbox"):
+        out["unread"] = True
+        which = f"v{unread[0]}" if unread[0] != "?" else "the published version"
+        out["plan"] = f"{which} was not loaded."
+        out["warning"] = (
+            f"⚠️ **The published {plan_year()} plan could not be loaded** — {unread[1]}. "
+            "What this window shows is NOT the published plan. Check the share is "
+            "reachable, then close the app and start it again; do not type into this one.")
+        return out
     dmg = _S().get("_damaged_active")
     if dmg and dmg[0] == ver:
+        gone = dmg[1] == LIVE_FILE_MISSING
         out["damaged"] = True
-        out["plan"] = f"v{ver} is damaged and was not loaded."
+        out["plan"] = f"v{ver} is {'missing' if gone else 'damaged'} and was not loaded."
         out["warning"] = (
-            f"⚠️ **The published {plan_year()} plan (v{ver}) is damaged and could "
+            f"⚠️ **The published {plan_year()} plan (v{ver}) is "
+            f"{'missing' if gone else 'damaged'} and could "
             f"not be loaded** — {dmg[1]}. What this window shows is NOT the "
             "published plan. To repair it, restore an earlier version from the "
             "version history, or take control and publish a corrected plan.")
@@ -701,6 +715,12 @@ def effective_seasonality(dem: pd.DataFrame, a: dict | None) -> pd.Series:
     assert len(man) == n
     return man.fillna(1.0)
 
+
+# Every NEW line staffs on Erlang C (user 2026-12-22: "All lines should be
+# Erlang by default"). ASSUMPTION_DEFAULTS below stays "workload" on purpose:
+# it is what a saved plan that never said which basis it used WAS computed
+# with, and a saved plan is never moved silently (`use_erlang` is the switch).
+NEW_LINE_BASIS = "erlang"
 
 ASSUMPTION_DEFAULTS = {
     SEAS_SOURCE_KEY: "manual",
@@ -1463,6 +1483,15 @@ def _autosave_draft(write: bool = True):
             _S()["_safe_payload"] = copy.deepcopy(payload)   # see _mark_safe
         if not write:
             return
+        if _S().get("_damaged_active") or _S().get("_unread_active"):
+            # A blank stand-in for a plan that could not be loaded is nobody's
+            # work: saving it would offer it back as "unsaved changes".
+            # Only until something IS saved: after that the file follows every
+            # edit, or an edit taken back would stay in it.
+            base = _S().get("_safe_payload")
+            if (_S().get("_draft_blob") is None and base is not None
+                    and not diff_payloads(base, payload)):
+                return
         blob = json.dumps(payload, sort_keys=True)
         _S()["_perf_draft_ser"] = time.perf_counter() - t0
         if _S().get("_draft_blob") == blob:
@@ -1690,7 +1719,7 @@ def make_lob(n_weeks: int, seed: int, members0: float, cpm: float,
         }
     )
     roster = pd.DataFrame(
-        {"Week": weeks, "LOA": [round(hc * 0.04, 1)] * n_weeks,
+        {"Week": weeks, "LOA": [0.0] * n_weeks,      # leave is in Shrinkage %
          "Mentors": [0.0] * n_weeks,
          "NH Lab HC": [0.0] * n_weeks,
          "Transfers +/-": [0.0] * n_weeks,
@@ -1727,7 +1756,7 @@ def make_lob(n_weeks: int, seed: int, members0: float, cpm: float,
         "lab_productivity_pct": 50.0,
         "workload_margin_pct": 5.0,
         SEAS_SOURCE_KEY: "manual",
-        "req_basis": "workload", "sl_target_pct": 80.0,
+        "req_basis": NEW_LINE_BASIS, "sl_target_pct": 80.0,
         "sl_threshold_sec": 40.0, "open_hrs_week": 60.0,
         "ramp_weeks": 0, "ramp_start_pct": 60.0,
         "transfer_ramp_weeks": 2, "transfer_ramp_start_pct": 75.0,
@@ -1778,7 +1807,7 @@ def make_blank_lob(n_weeks: int, aht: float = 400.0) -> dict:
         "pt_hours_per_week": 40.0, "lab_productivity_pct": 50.0,
         "workload_margin_pct": 5.0,
         SEAS_SOURCE_KEY: "manual",
-        "req_basis": "workload", "sl_target_pct": 80.0,
+        "req_basis": NEW_LINE_BASIS, "sl_target_pct": 80.0,
         "sl_threshold_sec": 40.0, "open_hrs_week": 60.0,
         "ramp_weeks": 0, "ramp_start_pct": 60.0,
         "transfer_ramp_weeks": 2, "transfer_ramp_start_pct": 75.0,
@@ -2445,7 +2474,8 @@ def derive_seasonality_from_history(bench: pd.DataFrame | None, lob: str,
     """Derive a weekly Seasonality index from ACD actual contacts.
 
     Each full history week's volume is bucketed by ISO week-of-year (averaging
-    across years when more than one is loaded) and divided by the overall mean,
+    across years when more than one is loaded; a holiday week goes to the plan
+    week with the same holiday instead) and divided by the overall mean,
     so 1.0 = an average week — the same convention as the hand-entered column.
     Plan weeks with no matching history stay 1.0 and the engine's normalization
     keeps the annual total fixed either way.
@@ -2476,17 +2506,110 @@ def derive_seasonality_from_history(bench: pd.DataFrame | None, lob: str,
                       f"**{lob}** (full = {full} operating day(s)/week for this "
                       f"queue) — need at least {min_weeks} to derive a curve "
                       "worth trusting. Export more history and reload.")
-    woy = vol.index.map(lambda w: date.fromisoformat(str(w)).isocalendar()[1])
-    rel = vol.groupby(woy).mean()
-    rel = rel / rel.mean()
-    out = np.array([float(rel.get(date.fromisoformat(w).isocalendar()[1], 1.0))
-                    for w in weeks]).round(3)
-    matched = sum(1 for w in weeks
-                  if date.fromisoformat(w).isocalendar()[1] in rel.index)
-    return out, (f"Derived from **{len(vol)}** full history week(s) "
-                 f"(full = {full} operating day(s)/week for this queue) — matched "
-                 f"**{matched}/{len(weeks)}** plan weeks by week-of-year "
-                 "(unmatched weeks stay 1.0).")
+    def iso(w) -> int:
+        return date.fromisoformat(str(w)).isocalendar()[1]
+
+    # HOLIDAYS MOVE (audit 2026-12-22). Matching by ISO week alone put 2026's
+    # Labor Day, Thanksgiving and Christmas dips into 2027 one week late. So a
+    # week holding a closure is taken OUT of the week-by-week curve and lined
+    # up with the plan week holding the same holiday: the closure date nearest
+    # to it a whole number of years away, within a week.
+    closures = _closure_context()[0]
+    plan_cl = _closure_days_by_week(weeks, closures)
+    hist_cl = _closure_days_by_week([str(w) for w in vol.index], closures)
+    level = vol.groupby(vol.index.map(iso)).mean().mean()
+    normal = vol[[str(w) not in hist_cl for w in vol.index]]
+    by_week = (normal.groupby(normal.index.map(iso)).mean() / level).to_dict()
+    seen = {iso(w) for w in vol.index}
+
+    def ordinary(w):
+        """The index of a week with no holiday in it; None = no history."""
+        i = iso(w)
+        if i in by_week:
+            return by_week[i]
+        if i not in seen:
+            return None
+        # All its history is holiday weeks: read across from its neighbours.
+        near = []
+        for step in (-1, 1):
+            for k in range(1, 5):
+                j = (i - 1 + step * k) % 52 + 1
+                if j in by_week:
+                    near.append(by_week[j])
+                    break
+        return float(np.mean(near)) if near else None
+
+    out, matched, lined, unmatched, used = [], 0, 0, [], set()
+    for w in weeks:
+        v = None
+        if w in plan_cl:
+            hits = set()
+            for day in plan_cl[w]:
+                for hw, days in hist_cl.items():
+                    if any(_same_holiday(day, h) for h in days):
+                        hits.add(hw)
+            if hits:
+                v = float(np.mean([vol[h] for h in vol.index if str(h) in hits]) / level)
+                used |= hits
+                lined += 1
+            else:
+                unmatched.append(plan_cl[w][0])
+        if v is None:
+            v = ordinary(w)
+        matched += v is not None
+        out.append(1.0 if v is None else v)
+    msg = (f"Derived from **{len(vol)}** full history week(s) "
+           f"(full = {full} operating day(s)/week for this queue) — matched "
+           f"**{matched}/{len(weeks)}** plan weeks by week-of-year "
+           "(unmatched weeks stay 1.0).")
+    words = lambda ds: (", ".join(week_words(x.isoformat()) for x in sorted(ds)[:4])
+                        + (f" and {len(ds) - 4} more" if len(ds) > 4 else ""))
+    if lined:
+        msg += (f" **{lined}** holiday week(s) were lined up by the holiday's date, "
+                "not its week number.")
+    left = [hist_cl[h][0] for h in hist_cl if h not in used]
+    if left and not plan_cl:
+        yr = week_owner_date(weeks[len(weeks) // 2]).year
+        msg += (f" ⚠️ **No closure dates are saved for {yr}**, so the holiday weeks in the "
+                f"history ({words(left)}) were left out of the curve. Add {yr}'s dates under "
+                f"the holiday closures on {_real_data()}, then derive again.")
+    elif left:
+        msg += (f" ⚠️ Holiday weeks in the history with no matching closure date in this "
+                f"plan were left out of the curve: {words(left)}.")
+    if unmatched:
+        msg += (f" ⚠️ No history for the holiday week(s) of {words(unmatched)} — they are "
+                "shaped as ordinary weeks. Set those by hand.")
+    return np.array(out, dtype=float).round(3), msg
+
+
+def _closure_days_by_week(weeks, closures: dict) -> dict[str, list[date]]:
+    """{week: [closure dates in it]} for the weeks given. Sundays are left
+    out — the center is never open, so nothing dips."""
+    want, out = {str(w) for w in weeks}, {}
+    for raw in closures or {}:
+        try:
+            d = date.fromisoformat(str(raw))
+        except ValueError:
+            continue
+        monday = (d - timedelta(days=d.weekday())).isoformat()
+        if d.weekday() < 6 and monday in want:
+            out.setdefault(monday, []).append(d)
+    return {w: sorted(ds) for w, ds in out.items()}
+
+
+def _same_holiday(a: date, b: date) -> bool:
+    """The same holiday in two years: close together once the whole years
+    between them are taken off. "Last Monday of May" moves by up to six days.
+    Around the year end only FIXED dates close a center, and those move by two
+    or three days at most (observed) — while Christmas and New Year's are six
+    or seven apart, so there the limit is three."""
+    near_year_end = any((d.month, d.day) >= (12, 20) or (d.month, d.day) <= (1, 5)
+                        for d in (a, b))
+    for y in (a.year - 1, a.year, a.year + 1):
+        shifted = b.replace(year=y, day=min(b.day, 28) if b.month == 2 else b.day)
+        if abs((a - shifted).days) <= (3 if near_year_end else 6):
+            return True
+    return False
 
 
 # Erlang C always leaves SOME chance of waiting past the threshold, so 100%
@@ -2530,6 +2653,37 @@ def erlang_c_agents(calls_per_hr: float, aht_sec: float, sl_target_pct: float,
             return s
         s += 1
         b = a * b / (s + a * b)                   # B(s) from B(s-1)
+
+
+@functools.lru_cache(maxsize=8192)
+def erlang_c_capacity(agents: int, aht_sec: float, sl_target_pct: float,
+                      threshold_sec: float, max_occ_pct: float | None = None) -> float:
+    """The most calls per hour `agents` can take and still meet the service
+    level and the occupancy cap — `erlang_c_agents` read the other way round,
+    so a forecast at or under this needs no more than `agents`."""
+    s = int(agents)
+    if s <= 0 or aht_sec <= 0:
+        return 0.0
+    target = min(float(sl_target_pct), SL_TARGET_MAX) / 100
+    lo, hi = 0.0, float(s)
+    if max_occ_pct is not None:
+        hi = min(hi, s * float(max_occ_pct) / 100)
+
+    def ok(a: float) -> bool:
+        if a >= s:
+            return False
+        b = 1.0
+        for k in range(1, s + 1):
+            b = a * b / (k + a * b)
+        pw = b / (1 - (a / s) * (1 - b))
+        return 1 - pw * np.exp(-(s - a) * threshold_sec / aht_sec) >= target
+
+    if ok(hi):
+        return hi * 3600.0 / aht_sec
+    for _ in range(34):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if ok(mid) else (lo, mid)
+    return lo * 3600.0 / aht_sec
 
 
 def _weekly_assumption(d: pd.DataFrame, col: str, scalar, n: int) -> np.ndarray:
@@ -2822,9 +2976,28 @@ def compute_plan(lob_data: dict, closures=None) -> pd.DataFrame:
     # leaves behind — so guard the division rather than emitting NaN and a
     # RuntimeWarning into the planner's console on every rerun.
     _aht_v = pd.to_numeric(d["AHT (sec)"], errors="coerce").to_numpy(dtype=float)
-    capacity_calls = np.where(
-        _aht_v > 0, staffed * prod_hrs_per_fte * 3600 / np.where(_aht_v > 0, _aht_v, 1.0),
-        np.nan)
+    # The forecast this staffing could carry — the same rules as Required FTE,
+    # read backwards, so capacity below the forecast and a negative Net FTE are
+    # the same statement (audit 2026-12-22: the margin was missing, and an
+    # Erlang line showed the workload figure, so a short week read as covered).
+    _margin = 1 + a["workload_margin_pct"] / 100
+    if a.get("req_basis", "workload") == "erlang":
+        capacity_calls = np.full(n, np.nan)
+        _st = np.asarray(staffed, dtype=float)
+        for i in range(n):
+            if not _aht_v[i] > 0 or not np.isfinite(_aht_v[i]) or not np.isfinite(_st[i]):
+                continue
+            if open_wk[i] <= 0 or seat_hrs_arr[i] <= 0:
+                capacity_calls[i] = 0.0
+                continue
+            seats = int(np.floor(max(_st[i], 0.0) * seat_hrs_arr[i] / open_wk[i] + 1e-6))
+            capacity_calls[i] = (erlang_c_capacity(seats, float(_aht_v[i]), sl_t, sl_sec,
+                                                   a["occupancy_pct"])
+                                 * open_wk[i] / _margin)
+    else:
+        capacity_calls = np.where(
+            _aht_v > 0, staffed * prod_hrs_per_fte * 3600
+            / np.where(_aht_v > 0, _aht_v, 1.0) / _margin, np.nan)
 
     # Support staff (the legacy plan rows): flat per-LOB counts the planner enters; the
     # RATIO rows are computed (walking agents ÷ count) so drift stays visible
@@ -4072,7 +4245,18 @@ def _row_matches(row, stored: dict) -> bool:
                if c not in stored)
 
 
-def roll_over_plan(cpm_seed: dict | None = None) -> None:
+def _start_from_walk(value: float, line: str, word: str, prior: int, notes: list) -> float:
+    """A new year's starting count from the prior year's last week. A walk
+    that ends BELOW ZERO (more recorded departures than people) starts at 0,
+    and says so: a negative start broke the browser page outright."""
+    if value >= 0:
+        return float(value)
+    notes.append(f"**{line}** ends {prior} at {value:.1f} {word} agents, so it starts at 0 — "
+                 f"check its departures and transfers in {prior}")
+    return 0.0
+
+
+def roll_over_plan(cpm_seed: dict | None = None) -> list[str]:
     """Seed next year's working plan from the current one. Carry rules:
     ending production HC → starting HC; year-end members → starting members
     (planner enters the new year-end target); last CPM/AHT carry everywhere
@@ -4083,7 +4267,9 @@ def roll_over_plan(cpm_seed: dict | None = None) -> None:
     week 1 with their remaining training/coaching weeks (stage attrition kept
     only for stages with weeks remaining — survivors of a finished stage
     aren't attrited twice). Touches only the working plan — published
-    snapshots are untouched until the new year is itself published."""
+    snapshots are untouched until the new year is itself published.
+    Returns what the planner must be told (a start that had to be floored)."""
+    notes: list[str] = []
     # A new year is always a FULL year — never a legacy short horizon carried
     # forward, which nothing could fix once the slider was retired (auditor
     # 2026-10-28).
@@ -4142,6 +4328,7 @@ def roll_over_plan(cpm_seed: dict | None = None) -> None:
             # that was just removed. Classes straddling Dec 31 do re-enter at
             # week 1 below, so their mentor weeks are re-entered with them.
             "Mentors": [0.0] * n,
+            "NH Lab HC": [0.0] * n,               # typed per week, like Mentors
             "Transfers +/-": [0.0] * n,
             "Attrition (actual)": [np.nan] * n,   # last year's departures are history
             "PT Hires +/-": [0.0] * n,            # bounded events reset with Transfers
@@ -4161,7 +4348,8 @@ def roll_over_plan(cpm_seed: dict | None = None) -> None:
         a["carried_classes"] = _stored_rows(nh_rows)
         # Ending FULL-TIME walk seeds the new year's FT count; the flat PT
         # count rides along unchanged in the assumptions copy.
-        a["starting_hc"] = float(plan["Prod HC — FT"].iloc[-1])
+        a["starting_hc"] = _start_from_walk(float(plan["Prod HC — FT"].iloc[-1]), name,
+                                            "full-time", yr, notes)
         # Remember WHERE the start came from, so the new year can say when the
         # old one has moved on (sync-start panel, 2026-09-15). The version the
         # session had loaded — None if this plan was never published, in which
@@ -4172,7 +4360,8 @@ def roll_over_plan(cpm_seed: dict | None = None) -> None:
                                    else None)
         # PT walks too (2026-09-04): its ending count seeds the new year, the
         # way the FT walk's does — identical to the old carry when inert.
-        a["starting_hc_pt"] = float(plan["Prod HC — PT"].iloc[-1])
+        a["starting_hc_pt"] = _start_from_walk(float(plan["Prod HC — PT"].iloc[-1]), name,
+                                               "part-time", yr, notes)
         if _lob_owns_members(a):
             # Same carry rule as the org-wide pair: year-end becomes the new
             # start, and the planner enters the new year-end target.
@@ -4195,6 +4384,7 @@ def roll_over_plan(cpm_seed: dict | None = None) -> None:
     _S().loaded_version = None   # unpublished until the team publishes it
     _S()["members_actual"] = None   # new year: no actuals yet
     _purge_assumption_widgets()
+    return notes
 
 
 # ----------------------------------------------------------------------
@@ -5968,7 +6158,7 @@ _PLAN_ROW_FORMULAS = {
                  "not in Production HC until their class graduates",
     "Lab FTE": "NH Lab HC × Coaching-lab productivity %",
     "LOA": "Roster entry: on leave — stays in Production HC, comes out of "
-           "Staffed FTE (full-time pull)",
+           "Staffed FTE (full-time pull). Leave blank when Shrinkage % already includes leave",
     "Mentors": "Roster entry: coaching a class — stays in Production HC, "
                "comes out of Staffed FTE (full-time pull)",
     "Staffed FTE": "(Prod HC — FT − LOA − Mentors) − PT Discount − "
@@ -5977,7 +6167,9 @@ _PLAN_ROW_FORMULAS = {
     EXPOSURE_SHORT_ROW: "Net FTE added over the lines that are SHORT that week",
     EXPOSURE_OVER_ROW: "Net FTE added over the lines that are OVER that week — it does not staff another line",
     EXPOSURE_COUNT_ROW: "How many lines are below their Required FTE that week",
-    "Volume Capacity": "Staffed FTE × Available Hrs/FTE × 3600 ÷ AHT",
+    "Volume Capacity": "The most contacts this staffing can carry. Workload: Staffed FTE "
+                       "× Available Hrs/FTE × 3600 ÷ AHT ÷ (1 + workload margin). Erlang: the "
+                       "volume at which Required FTE reaches Staffed FTE",
     "Actual Offered": "ACD actual contacts for the week",
     "Actual Variance": "Actual Offered − Forecast (final)",
     "CPM (actual)": "Actual Offered × 52 ÷ the membership the model used "
@@ -7899,6 +8091,9 @@ def _startup_draft_check():
     _S()["_draft_file"] = str(rp)   # discard must delete what we OFFER
 
 
+LIVE_FILE_MISSING = "its file is no longer in the plan folder"
+
+
 def _load_active_into_session():
     """Point the working plan at the current shared active version (if any).
 
@@ -7908,15 +8103,29 @@ def _load_active_into_session():
     publish now refuses to mint one, so the repair is re-roll + republish)."""
     _S()["_mislabeled_active"] = None
     _S()["_damaged_active"] = None
+    _S()["_unread_active"] = None
     act = collab.read_active(_scen(), _plan_year())
+    if not act:
+        # "Nothing published yet" and "could not be read" look the same here,
+        # and only one of them may show a blank plan without a word.
+        try:
+            state, act = collab.pointer_state(_scen(), _plan_year())
+        except OSError:
+            state = "unreadable"
+        if state == "unreadable":
+            _S()["_unread_active"] = ("?", "the year's published version could not be read")
     snap = _cached_snapshot(str(_scen()), act["file"]) if act else None
     if act and not snap:
         # Published, and not loadable. If that is settled (the content is
         # damaged, not a share fault) say so for as long as it stays live:
         # whatever the window shows instead is NOT the published plan.
         why = snapshot_damage(_scen(), str(act.get("file", "")))
+        if not why and collab.snapshot_state(_scen(), str(act.get("file", ""))) == "missing":
+            why = LIVE_FILE_MISSING
         if why:
             _S()["_damaged_active"] = (act.get("version"), why)
+        else:
+            _S()["_unread_active"] = (act.get("version"), "its file could not be read just now")
     if snap:
         _apply_payload(snap)
         _set_safe(snap)
@@ -8002,8 +8211,12 @@ def _prior_year_end_cached(scen_dir: str, fname: str, prior_year: int) -> dict:
         a = d.get("assumptions") or {}
         ros = d["roster"]
         loa_last = pd.to_numeric(ros["LOA"], errors="coerce").iloc[-1] if "LOA" in ros.columns else np.nan
-        out[name] = {"ft": float(plan["Prod HC — FT"].iloc[-1]),
-                     "pt": float(plan["Prod HC — PT"].iloc[-1]),
+        floored: list[str] = []
+        out[name] = {"ft": _start_from_walk(float(plan["Prod HC — FT"].iloc[-1]), name,
+                                            "full-time", int(prior_year), floored),
+                     "pt": _start_from_walk(float(plan["Prod HC — PT"].iloc[-1]), name,
+                                            "part-time", int(prior_year), floored),
+                     "notes": floored,
                      "own": _lob_owns_members(a),
                      "members_end_own": _year_end_of(a.get("members_start_own"),
                                                      a.get("members_end_own"),
@@ -8119,8 +8332,8 @@ def sync_start_from_prior_year() -> dict:
     year = plan_year()
     st_ = prior_year_end_state(year)
     if st_ is None:
-        return {"changed": [], "kept": []}
-    changed, kept = [], []
+        return {"changed": [], "kept": [], "notes": []}
+    changed, kept, notes = [], [], []
     for name, d in _S().lobs.items():
         src = st_["lobs"].get(name)
         if src is None:
@@ -8128,6 +8341,7 @@ def sync_start_from_prior_year() -> dict:
         a = d["assumptions"]
         a["starting_hc"] = src["ft"]
         a["starting_hc_pt"] = src["pt"]
+        notes += src.get("notes") or []
         if _lob_owns_members(a):
             a["members_start_own"] = src["members_end_own"]
         # LOA: replace the leading constant run only.
@@ -8169,7 +8383,7 @@ def sync_start_from_prior_year() -> dict:
         changed.append(name)
     _S().members_start = st_["members_start_next"]
     _purge_assumption_widgets()
-    return {"changed": changed, "kept": kept}
+    return {"changed": changed, "kept": kept, "notes": notes}
 
 
 # ----------------------------------------------------------------------
@@ -8328,11 +8542,15 @@ GUIDE_SECTIONS = [
 partial week (step 2) or an unmapped split — check the Real Data warnings.
 """),
     ("Someone goes on LOA", """
-1. **Capacity Plan** → pick the LOB → **roster grid** (below the demand grid).
-2. On the week the leave **starts**, set **LOA** to the number of people out.
-   It carries forward automatically — no retyping every week.
-3. On the **return week**, set it back down. Done.
-4. Check the plan tab: **Net FTE** shows what the absence costs. If it turns
+**Shrinkage % already includes leave**, so ordinary leave needs no entry and the
+**LOA** column stays blank. Filling it in as well takes the same people out twice;
+the roster shows a warning when it does.
+
+1. Leave running above what your shrinkage allows for? **Capacity Plan** → pick
+   the LOB → **demand grid** → raise **Shrinkage %** from the week it starts.
+   It carries forward automatically.
+2. On the **return week**, set it back down. Done.
+3. Check the plan tab: **Net FTE** shows what the absence costs. If it turns
    a small line red, cover it by hand on the **roster grid**: put `+n` in
    **Productive Transfers +/-** on the short line for the weeks it needs the help, and
    `−n` on the line the people come from. Productive Transfers do not carry forward, so
@@ -9710,6 +9928,83 @@ def add_line(name, lobs: dict | None = None) -> tuple[str | None, str]:
                "assumptions; it is in your working plan until you publish.")
 
 
+def basis_switch_view(lobs: dict | None = None, plans: dict | None = None) -> dict:
+    """What moving every workload line to Erlang C would change, before it is
+    done: {"lines", "frame", "formats", "text"}. Both figures are already in
+    each plan, so nothing is estimated. Weeks with no forecast, or a forecast
+    and no handle time, are left out of the averages."""
+    lobs = lobs if lobs is not None else _S().lobs
+    lines = [n for n, d in lobs.items()
+             if (d.get("assumptions") or {}).get("req_basis", "workload") != "erlang"]
+    rows = []
+    for n in lines:
+        p = (plans or {}).get(n)
+        p = compute_plan(lobs[n]) if p is None else p
+        aht = pd.to_numeric(lobs[n]["demand"]["AHT (sec)"], errors="coerce").to_numpy(dtype=float)
+        use = (p["Forecast (final)"].to_numpy(dtype=float) > 0) & (aht > 0)
+        now, new = (p[c].to_numpy(dtype=float)[use] for c in ("Required FTE", "Erlang Req FTE"))
+        st_ = p["Staffed FTE"].to_numpy(dtype=float)[use]
+        have = bool(use.any())
+        rows.append({"LOB": n, "Required now": float(now.mean()) if have else np.nan,
+                     "On Erlang": float(new.mean()) if have else np.nan,
+                     "Change": float((new - now).mean()) if have else np.nan,
+                     "Weeks short now": int((st_ < now - 0.05).sum()),
+                     "Weeks short on Erlang": int((st_ < new - 0.05).sum())})
+    f = pd.DataFrame(rows, columns=["LOB", "Required now", "On Erlang", "Change",
+                                    "Weeks short now", "Weeks short on Erlang"])
+    text = ("Every line staffs on Erlang C." if not lines else
+            f"**{len(lines)}** line(s) still staff on **Workload**. Erlang C adds the people a "
+            "queue needs to answer on time, so small lines go up most. Figures are the average "
+            "Required FTE a week. Check each line's service-level target and open hours after.")
+    return {"lines": lines, "frame": f, "text": text,
+            "formats": {"Required now": "{:,.1f}", "On Erlang": "{:,.1f}", "Change": "{:+,.1f}"}}
+
+
+def basis_switch_question(view: dict) -> str:
+    """The same preview as plain text, for a yes/no dialog."""
+    rows = []
+    for r in view["frame"].to_dict("records"):
+        rows.append(f"{r['LOB']}: no forecast yet" if pd.isna(r["Change"]) else
+                    f"{r['LOB']}: {r['Required now']:,.1f} → {r['On Erlang']:,.1f} FTE "
+                    f"({r['Change']:+,.1f}); weeks short {r['Weeks short now']} → "
+                    f"{r['Weeks short on Erlang']}")
+    return (view["text"].replace("**", "") + "\n\n" + "\n".join(rows)
+            + "\n\nSwitch these lines to Erlang C in your working plan?")
+
+
+def use_erlang(lines=None) -> str:
+    """Move lines (default: every workload line) to the Erlang basis in the
+    WORKING plan. Nothing is published."""
+    done = []
+    for n in basis_switch_view()["lines"] if lines is None else lines:
+        a = _S().lobs[n]["assumptions"]
+        if a.get("req_basis", "workload") != "erlang":
+            a["req_basis"] = "erlang"
+            done.append(n)
+    if not done:
+        return "Every line already staffs on Erlang C."
+    _purge_assumption_widgets()
+    return (f"**{', '.join(done)}** now staff(s) on Erlang C. It is in your working plan "
+            "until you publish.").replace("staff(s)", "staffs" if len(done) == 1 else "staff")
+
+
+def loa_note(lob: dict) -> str:
+    """"" unless this line has leave typed in the roster. The team's shrinkage
+    includes leave and the LOA column stays blank (user 2026-12-22), so a
+    filled column takes the same people out twice."""
+    ros = lob.get("roster")
+    if ros is None or "LOA" not in ros.columns:
+        return ""
+    v = pd.to_numeric(ros["LOA"], errors="coerce").fillna(0).to_numpy(dtype=float)
+    hit = np.flatnonzero(v > 0)
+    if not len(hit):
+        return ""
+    return (f"**LOA is filled in for {len(hit)} week(s)** (first: the week of "
+            f"{week_words(str(ros['Week'].iloc[hit[0]]))}). Shrinkage already includes leave, so "
+            f"these people come out twice and Staffed FTE reads up to {v.max():,.1f} too low. "
+            "Clear the LOA column, or take leave out of Shrinkage %.")
+
+
 def remove_line_summary(name, lobs: dict | None = None, plans: dict | None = None) -> str:
     """What goes when a line is removed, for the question both apps ask
     first. Plain text."""
@@ -10655,19 +10950,21 @@ def reject_step(prev: pd.DataFrame, edited: pd.DataFrame, kind: str) -> list:
     held, in place. Returns [(row, column, value, why)] for what was put
     back, in `apply_grid_edits`' shape, so `rejection_notice` words both.
 
-    A column config's `min_value` already stops most of this in the browser,
-    silently; this is the rule itself, and it is what a pasted block, a
-    dragged fill or an older stored widget state meets. A value that was
+    The grids set NO `min_value` (audit 2026-12-22): with one, the browser's
+    cell editor drops a typed minus sign, so -300 arrived as 300 and was kept.
+    This rule is therefore the only one, for typing and pasting alike. A value that was
     already out of range before this edit is left alone — existing plans are
     never rewritten here; `plan_input_problems` reports them."""
     out = []
-    if len(prev) != len(edited):
-        return out
+    if len(prev) > len(edited):
+        return out                 # rows were deleted: positions no longer line up
     for col, (lo, hi) in GRID_LIMITS.get(kind, {}).items():
         if col not in edited.columns or col not in prev.columns:
             continue
         new = pd.to_numeric(edited[col], errors="coerce").to_numpy(dtype=float).copy()
         old = pd.to_numeric(prev[col], errors="coerce").to_numpy(dtype=float)
+        if len(old) < len(new):    # rows typed at the bottom (new classes) held nothing
+            old = np.concatenate([old, np.full(len(new) - len(old), np.nan)])
         bad = np.zeros(len(new), dtype=bool)
         if lo is not None:
             bad |= new < lo
@@ -10682,6 +10979,27 @@ def reject_step(prev: pd.DataFrame, edited: pd.DataFrame, kind: str) -> list:
         new[bad] = old[bad]
         edited[col] = new
     return out
+
+
+def fill_summary(kind: str, prev: pd.DataFrame, edited: pd.DataFrame) -> str:
+    """How far this edit's carry-forward columns will run, for the browser
+    grids (call it BEFORE `forward_fill_step`). Streamlit does not report a
+    pasted cell that matches what was there, so a pasted 420, 400, 400 over
+    400s arrives as one edit and 420 runs to year-end. That cannot be told
+    apart from typing 420 — so how far it ran is always said."""
+    if len(prev) != len(edited):
+        return ""
+    touched = {}
+    for col in GRID_FILL_COLS.get(kind, ()):
+        if col in edited.columns and col in prev.columns:
+            o = pd.to_numeric(prev[col], errors="coerce").to_numpy(dtype=float)
+            v = pd.to_numeric(edited[col], errors="coerce").to_numpy(dtype=float)
+            rows = np.flatnonzero(~np.isclose(o, v, equal_nan=True))
+            if len(rows):
+                touched[col] = rows.tolist()
+    text = _edit_summary(kind, prev, edited, touched)
+    return (text + ". If you pasted a column, check the weeks after it: a pasted figure "
+            "equal to the old one is not seen as an edit.") if text else ""
 
 
 def rejection_notice(rejected: list, weeks=None, limit: int = 6) -> str:
@@ -10931,6 +11249,13 @@ def plan_input_problems(lobs_or_payload=None) -> list[str]:
         if isinstance(_nh, pd.DataFrame) and len(_nh):
             for line in class_record_problems(_nh):
                 out.append(f"{name}: new-hire {line.replace('**', '')}")
+        _a = (lob.get("assumptions") or {}) if isinstance(lob, dict) else {}
+        for key, hi in (("annual_attrition_pct", 100.0), ("annual_attrition_pct_pt", 100.0),
+                        ("starting_hc", None), ("starting_hc_pt", None)):
+            v = pd.to_numeric(_a.get(key), errors="coerce")
+            if pd.notna(v) and (v < 0 or (hi is not None and v > hi)):
+                out.append(f"{name}: {assumption_field(key)['label']} is {v:g} in its "
+                           f"Assumptions and {_limit_words(0.0, hi)}")
         for kind in ("demand", "roster"):
             f = lob.get(kind) if isinstance(lob, dict) else None
             if not isinstance(f, pd.DataFrame):
@@ -10966,6 +11291,8 @@ def input_problems_notice(lobs=None) -> str:
             + ". Correct them on Capacity Plan → Weekly Inputs"
             + (" (a class on its New-hire classes tab)"
                if any(": new-hire " in p for p in probs) else "")
+            + (" (a figure named as an assumption is in that line's Assumptions)"
+               if any(" in its Assumptions " in p for p in probs) else "")
             + ". The plan cannot be published until they are.")
 
 
@@ -11276,7 +11603,7 @@ def publication_refusal(payload: dict, doing: str, source: dict | None = None
                 f"{doing}. Nothing changed. Check the share is reachable and "
                 "try again.")
     _bs = build_status()
-    if _bs["warning"] and not _bs.get("damaged"):
+    if _bs["warning"] and not (_bs.get("damaged") or _bs.get("unread")):
         # An older build republishing a newer build's plan would save it back
         # without the inputs it does not know how to read.
         return ("Refusing to publish: the current version of this plan was "
@@ -11370,6 +11697,9 @@ def replace_plan(kind: str, **kw) -> str | None:
             msg = (f"The published plan (v{_S()['_damaged_active'][0]}) is damaged "
                    "and cannot be loaded, so nothing was reloaded. Restore an "
                    "earlier version, or take control and publish a corrected plan.")
+        elif _S().get("_unread_active"):
+            msg = ("The published plan could not be read just now, so nothing was "
+                   "reloaded. Check the share is reachable and try again.")
     elif kind == "exit_sandbox":
         _S().sandbox = False
         if not _load_active_into_session():
@@ -11410,6 +11740,7 @@ def replace_plan(kind: str, **kw) -> str | None:
         _apply_payload(meta)
         _set_safe(meta)
         _S().loaded_version = meta["version"]
+        _live_plan_repaired()
     elif kind == "resume":
         d = kw["draft"]
         _apply_payload(d["payload"])               # a draft is NOT safe
@@ -11513,6 +11844,13 @@ def release_control(year: int) -> None:
     _S()[f"was_editor_{year}"] = False
 
 
+def _live_plan_repaired() -> None:
+    """A version this session just made IS the live plan: whatever was wrong
+    with the one before it no longer applies."""
+    _S()["_damaged_active"] = None
+    _S()["_unread_active"] = None
+
+
 def publish_working_plan(name: str, note: str, release: bool = False
                          ) -> tuple[dict | None, str | None]:
     """Publish the working plan as the year's next version. Returns
@@ -11532,6 +11870,7 @@ def publish_working_plan(name: str, note: str, release: bool = False
         return None, _publish_failed(exc)
     _S().loaded_version = meta["version"]
     _set_safe(pl)                   # what was published, exactly
+    _live_plan_repaired()
     if release:
         release_control(year)
     return meta, None
@@ -11841,6 +12180,7 @@ def measured_attrition_readout(lob_data: dict, line: str = "ft") -> dict:
     pct, wks = meas
     enough = wks >= ATTR_MIN_WEEKS
     assumed = float(lob_data["assumptions"].get(key, 0.0) or 0.0)
+    over = attrition_rate_refusal(pct)
     if line == "ft":
         text = (f"Actual, annualized from **{wks}** week(s): "
                 f"**{pct:.1f}%** · {pct - assumed:+.1f} pts vs assumption"
@@ -11855,13 +12195,31 @@ def measured_attrition_readout(lob_data: dict, line: str = "ft") -> dict:
                 f"pts vs assumption"
                 + ("" if enough else
                    f" — ⚠️ too few weeks to trust (≥{ATTR_MIN_WEEKS})"))
+    if over:
+        text += " — ⚠️ " + over
     return {"text": text, "value": float(pct), "weeks": int(wks),
-            "can_adopt": bool(enough), "key": key}
+            "can_adopt": bool(enough and not over), "key": key}
 
 
-def adopt_measured_attrition(lob_data: dict, value: float, line: str = "ft") -> None:
+def attrition_rate_refusal(value) -> str:
+    """Why a measured rate cannot become the assumption; "" when it can."""
+    v = float(value)
+    if np.isfinite(v) and 0 <= round(v, 1) <= 100:
+        return ""
+    return ("this cannot be adopted: the attrition assumption runs from 0 to 100% a year. "
+            "Check the recorded departures and the starting headcount.")
+
+
+def adopt_measured_attrition(lob_data: dict, value: float, line: str = "ft") -> str:
+    """Set the assumption to the measured rate. "" when done, else why it was
+    refused — an out-of-range rate is never clamped into a figure nobody
+    measured, and never stored (it broke the browser page on the next run)."""
+    why = attrition_rate_refusal(value)
+    if why:
+        return why
     key = "annual_attrition_pct" if line == "ft" else "annual_attrition_pct_pt"
     lob_data["assumptions"][key] = round(float(value), 1)
+    return ""
 
 
 def attrition_trend_caption(df: pd.DataFrame) -> str:

@@ -206,6 +206,13 @@ def _switch_year(year: int) -> None:
     st.rerun()
 
 
+def _reach(lo: float, hi: float, value: float) -> tuple[float, float, float]:
+    """(min, max, value) for a number input. Streamlit stops the whole page on
+    a stored value outside the range, so the range stretches to hold it; the
+    value itself is named by `plan_input_problems` and blocks publishing."""
+    return min(lo, value), max(hi, value), value
+
+
 def stable_editor(state_df: pd.DataFrame, *, state_key: str, **editor_kwargs
                   ) -> pd.DataFrame:
     """st.data_editor wrapper that keeps the editor's INPUT frame stable across
@@ -937,6 +944,12 @@ def render_publish_panel(mode: str):
     """Sidebar: publish (editor), save personal (sandbox), version history."""
     st.divider()
     user = st.session_state.user
+    # Said on the run AFTER the publish: a message set just before a rerun is
+    # never seen, and "Publish & release" leaves this panel in viewer mode.
+    _said = st.session_state.pop("_published_said", None)
+    if _said:
+        st.success(_said)
+        st.session_state.pop("pub_note", None)   # that note belonged to that version
     if mode == "editor":
         st.subheader("Publish")
         default_name = (collab.read_active(SCENARIO_DIR, _plan_year())
@@ -967,7 +980,9 @@ def render_publish_panel(mode: str):
                 if _err:
                     st.error(_err)
                 else:
-                    st.success(f"Published v{meta['version']}.")
+                    st.session_state["_published_said"] = (
+                        f"Published v{meta['version']}."
+                        + (" Edit control released." if release else ""))
                     st.rerun()
     elif mode == "sandbox":
         st.subheader("Sandbox")
@@ -1288,18 +1303,24 @@ with st.sidebar:
 
     _yr = plan_year()
     st.caption(f"Plan year: **{_yr}** (weeks run Monday–Sunday; a week belongs to the year and month its Wednesday is in)")
+    # Above the expander: its label names the next year, so after a rollover it
+    # is a new, CLOSED expander, and a message inside it was never seen.
+    if st.session_state.get("_rolled_said"):
+        st.success(st.session_state.pop("_rolled_said"))
+    for _n in st.session_state.pop("_rolled_notes", None) or []:
+        st.warning(_n)
     with st.expander(f"Roll into {_yr + 1}"):
         st.caption(
             f"Seeds a fresh **{_yr + 1}** working plan from what's on screen: ending "
-            "production HC → starting HC, year-end members → starting members, last "
-            "**the demand drivers start clean** — CPM, AHT and Seasonality reset "
+            "production HC → starting HC, year-end members → starting members. "
+            "**The demand drivers start clean** — CPM, AHT and Seasonality reset "
             "so next year's assumptions are chosen, not inherited (press *Derive "
             "from ACD actuals* to rebuild the curve from history). Supply carries: "
             "anyone on LOA at year-end stays out, supervisors and leads carry, "
             "mentors reset, and new-hire classes still in the pipeline graduate "
             f"into the new year. Published {_yr} versions stay in the changelog and "
             "remain loadable — nothing is shared until you publish the new year.")
-        # CPM for the new year: flat carry, or seeded from the measured trend.
+        # CPM for the new year: cleared to 0, or seeded from the measured trend.
         _trends, _rows = {}, []
         for _l in st.session_state.lobs:
             _t = fit_cpm_trend(_l)
@@ -1322,23 +1343,23 @@ with st.sidebar:
                    if t["weeks"] >= CPM_TREND_MIN_WEEKS}
         _use_trend = False
         if _rows:
-            st.caption("**CPM for the new year** — measured trend vs the flat carry:")
+            st.caption("**CPM for the new year** — measured trend beside this year's last CPM:")
             st.dataframe(pd.DataFrame(_rows), hide_index=True, width="stretch")
             if _usable:
                 _use_trend = st.checkbox(
                     f"Seed CPM from the measured trend ({len(_usable)} LOB(s) with "
-                    f"≥{CPM_TREND_MIN_WEEKS} weeks) instead of carrying it flat",
+                    f"≥{CPM_TREND_MIN_WEEKS} weeks) instead of starting at 0",
                     key="roll_cpm_trend", disabled=RO,
                     help="Projects each LOB's deseasonalized CPM trend across the new "
                          "year, damped so a short-run slope can't run away. LOBs "
-                         "without enough history still carry flat. Every week stays "
+                         "without enough history start at 0. Every week stays "
                          "editable afterwards.")
             else:
                 st.caption(f"⚠️ No LOB has {CPM_TREND_MIN_WEEKS}+ weeks of measured CPM "
-                           "yet — CPM will carry flat. (Enter **Members (actual)** and "
+                           "yet — CPM will start at 0. (Enter **Members (actual)** and "
                            "load actual contacts to build the history.)")
         else:
-            st.caption("No measured CPM yet — CPM will carry flat. Enter **Members "
+            st.caption("No measured CPM yet — CPM will start at 0. Enter **Members "
                        "(actual)** on the demand grid and load the WFM feed to build "
                        "the history the trend needs.")
 
@@ -1376,12 +1397,13 @@ with st.sidebar:
         if st.button(f"Roll into {_yr + 1}", disabled=RO or not sure, key="roll_btn"):
             _seeds = ({l: project_cpm(t, st.session_state.n_weeks)
                        for l, t in _usable.items()} if _use_trend else None)
-            roll_over_plan(_seeds)
-            st.success(
+            _notes = roll_over_plan(_seeds)
+            st.session_state["_rolled_said"] = (
                 f"{_yr + 1} plan seeded"
                 + (f" — CPM projected from the measured trend for "
-                   f"{len(_seeds)} LOB(s)." if _seeds else " — CPM carried flat.")
+                   f"{len(_seeds)} LOB(s)." if _seeds else " — CPM and AHT start at 0.")
                 + " Set the new year-end member forecast, review, then publish.")
+            st.session_state["_rolled_notes"] = _notes
             # Untick: a confirm that stays ticked guards only the first use.
             st.session_state.pop("roll_confirm", None)
             st.rerun()
@@ -1424,7 +1446,8 @@ with st.sidebar:
                     f"v{_sd['current_version']}. Publish when you're happy with it."
                     + ((" Kept as you edited them: "
                         + ", ".join(f"{l} ({w})" for l, w in _res["kept"]) + ".")
-                       if _res["kept"] else ""))
+                       if _res["kept"] else "")
+                    + ((" ⚠️ " + "; ".join(_res["notes"]) + ".") if _res["notes"] else ""))
                 st.session_state.pop("sync_confirm", None)    # guard every use
                 st.rerun()
             if st.session_state.get("_sync_report"):
@@ -1455,15 +1478,15 @@ with st.sidebar:
                 format_func=dict(engine.CHANNELS).get, disabled=RO,
                 key=f"as_chan_{view}", help=engine.CHANNEL_HELP)
             a["starting_hc"] = st.number_input(
-                "Starting HC — full-time", 0.0, 2000.0,
-                float(a["starting_hc"] or 0.0), 1.0, disabled=RO,
+                "Starting HC — full-time",
+                *_reach(0.0, 2000.0, float(a["starting_hc"] or 0.0)), 1.0, disabled=RO,
                 key=f"as_hc_{view}",
                 help="Full-time production agents on the line at week 1, in "
                      "PEOPLE. Productive exits, transfers and graduating classes all "
                      "walk THIS number.")
             a["starting_hc_pt"] = st.number_input(
-                "Starting HC — part-time", 0.0, 2000.0,
-                float(a.get("starting_hc_pt", 0.0) or 0.0), 1.0, disabled=RO,
+                "Starting HC — part-time",
+                *_reach(0.0, 2000.0, float(a.get("starting_hc_pt", 0.0) or 0.0)), 1.0, disabled=RO,
                 key=f"as_hcpt_{view}",
                 help="Part-time production agents at week 1, in PEOPLE — a "
                      "typed count, not a percentage. Walks on its own line: the "
@@ -1476,7 +1499,8 @@ with st.sidebar:
                 st.caption(f"Total starting HC: "
                            f"{float(a['starting_hc'] or 0) + float(a['starting_hc_pt'] or 0):,.0f} people")
             a["annual_attrition_pct"] = st.number_input(
-                "Annual attrition %", 0.0, 100.0, float(a["annual_attrition_pct"]), 0.5,
+                "Annual attrition %",
+                *_reach(0.0, 100.0, float(a["annual_attrition_pct"] or 0.0)), 0.5,
                 disabled=RO, key=f"as_attr_{view}",
                 help="Planned tenured-agent attrition, applied as a smooth weekly drip "
                      "(rate ÷ 52 of current headcount). Weeks with a filled "
@@ -1500,8 +1524,8 @@ with st.sidebar:
             # starting assumption without hard-wiring it; recorded PT
             # departures go in the roster's PT Attrition (actual) column.
             a["annual_attrition_pct_pt"] = st.number_input(
-                "Annual attrition % — part-time", 0.0, 100.0,
-                float(a.get("annual_attrition_pct_pt", 0.0) or 0.0), 0.5,
+                "Annual attrition % — part-time",
+                *_reach(0.0, 100.0, float(a.get("annual_attrition_pct_pt", 0.0) or 0.0)), 0.5,
                 disabled=RO, key=f"as_attrpt_{view}",
                 help="Applied to the part-time count only (rate ÷ 52 per week). "
                      "0 = the part-time line only moves when you record a "
@@ -1723,6 +1747,20 @@ with st.sidebar:
                          "need spills to the next calendar slot or is reported for "
                          "OT/interims.")
 
+        # Below the assumptions, so it reads the basis picked in THIS run.
+        _said = st.session_state.pop("_basis_said", None)
+        if _said:
+            st.success(_said)
+        _bv = engine.basis_switch_view()
+        if _bv["lines"]:
+            with st.expander("Staff every line on Erlang"):
+                st.caption(_bv["text"])
+                st.dataframe(_bv["frame"].style.format(_bv["formats"], na_rep="—"),
+                             hide_index=True, width="stretch")
+                if st.button("Switch to Erlang", disabled=RO, key="basis_all"):
+                    st.session_state["_basis_said"] = engine.use_erlang()
+                    st.rerun()
+
     render_publish_panel(mode)
 
 
@@ -1875,7 +1913,7 @@ def render_membership_tab() -> None:
             base, state_key="membership", width="stretch", num_rows="fixed",
             hide_index=True, disabled=True if RO else ["Month"],
             column_config={name: st.column_config.NumberColumn(
-                name, format="localized", min_value=0.0, max_value=engine.MEMBERS_MAX)
+                name, format="localized", max_value=engine.MEMBERS_MAX)
                 for name, _b, _k in mv["columns"]})
         for n in mv["notes"]:
             st.caption(n)
@@ -2462,10 +2500,13 @@ def render_headcount_budget(yr: int):
             height=35 * 13 + 3,
             hide_index=True, disabled=True if not can else ["Month"],
             column_config={n: st.column_config.NumberColumn(
-                min_value=HC_BUDGET_LIMITS[0], max_value=HC_BUDGET_LIMITS[1],
+                max_value=HC_BUDGET_LIMITS[1],
                 format="%.1f") for n in names})
         cur = edited.set_index("Month").astype(float)
         st.session_state[fkey] = cur
+        if (cur < HC_BUDGET_LIMITS[0]).any().any():
+            st.warning("A budget figure is below 0. Correct it — the budget cannot be "
+                       "saved until it is.")
         leads = st.multiselect(
             "Lines whose budget includes leads", names, key=lkey, disabled=not can,
             help="For these lines the plan side adds the Leads/Project count "
@@ -3156,6 +3197,11 @@ elif view == CONSOLIDATED:
 else:
     lob = st.session_state.lobs[view]
     page_help("Capacity Plan")
+    # ONE fixed slot for everything said above the tabs. A message drawn
+    # straight on the page moved the tabs down one place, and the browser then
+    # opened the first tab: a planner typing in Weekly Inputs was thrown back
+    # to Plan (seen live 2026-12-22; AppTest cannot see it).
+    _above_tabs = st.container()
     if RO:
         # The grids below are LOCKED while read-only. They used to accept typing
         # that Take control then destroyed: acquiring the lock reloads the
@@ -3164,13 +3210,13 @@ else:
         # symptom read as "rollover ate my new hires", but no rollover was
         # needed). The sidebar has gated every input on `RO` since day one; the
         # three grids were the hole in that rule.
-        st.info("**Read-only** — take control (sidebar) to edit this plan, or "
+        _above_tabs.info("**Read-only** — take control (sidebar) to edit this plan, or "
                 "open a Sandbox to try changes privately. The grids below are "
                 "locked so nothing you type can be lost.")
     # A refused cell is said on the NEXT run (the grid has to redraw first),
     # above the tabs so it is seen whichever one is open.
     if st.session_state.get(f"_grid_said_{view}"):
-        st.warning(st.session_state.pop(f"_grid_said_{view}"))
+        _above_tabs.warning(st.session_state.pop(f"_grid_said_{view}"))
     tab_plan, tab_inputs, tab_nh, tab_mem = st.tabs(
         ["Plan", "Weekly Inputs", "New-Hire Classes", "Membership"])
 
@@ -3189,12 +3235,15 @@ else:
                 "**Fcst Override** replaces the model forecast when filled; blank = model."
             )
             prev_demand = lob["demand"]
+            # No `min_value` on any column here or in the two grids below: with
+            # one, the browser's editor drops a typed minus sign and -300 is
+            # kept as 300. `reject_step` refuses the negative and names it.
             edited_demand = stable_editor(
                 prev_demand, state_key=f"demand_{view}", width="stretch", num_rows="fixed",
                 disabled=True if RO else ["Week", "Members", SEAS_GEN_COL], hide_index=True,
                 column_config={
                     "Seasonality": st.column_config.NumberColumn(
-                        format="%.2f", min_value=0.0,
+                        format="%.2f",
                         help="1.0 = average week. Reshapes the year; annual total is "
                              "preserved. This is the column you TYPE; the seasonality "
                              "profile below says whether the plan uses it or the "
@@ -3210,19 +3259,19 @@ else:
                              "sidebar start → year-end line when no month is typed). "
                              "Read-only here."),
                     "Members (actual)": st.column_config.NumberColumn(
-                        format="localized", min_value=0.0,
+                        format="localized",
                         help="Measured membership that week. A month-end actual on the "
                              "Membership tab fills its month's weeks and wins over a "
                              "figure typed here. Blank = use the forecast. "
                              "Org-wide: enter it once and every LOB sees it. Filled "
                              "weeks drive the model AND the measured-CPM readout."),
-                    "CPM": st.column_config.NumberColumn(min_value=0.0),
+                    "CPM": st.column_config.NumberColumn(),
                     "Fcst Override": st.column_config.NumberColumn(
-                        format="localized", min_value=0.0),
+                        format="localized"),
                     "AHT (sec)": st.column_config.NumberColumn(
-                        format="localized", min_value=0.0),
+                        format="localized"),
                     "Shrinkage %": st.column_config.NumberColumn(
-                        min_value=0.0, max_value=99.0, format="%.2f",
+                        max_value=99.0, format="%.2f",
                         help="Paid time that is not seat time, for THIS week. "
                              "Enter it on the week it changes — it carries "
                              "forward until you change it again, so a mid-year "
@@ -3243,6 +3292,7 @@ else:
             if _bad:
                 st.session_state[f"_grid_said_{view}"] = rejection_notice(
                     _bad, edited_demand["Week"])
+            _fill_said = engine.fill_summary("demand", prev_demand, edited_demand)
             cpm_filled = any([forward_fill_step(prev_demand, edited_demand, c)
                               for c in DEMAND_FILL_COLS])
             # An own-base LOB's actual-membership entries are ITS OWN history
@@ -3251,8 +3301,13 @@ else:
             members_changed = (False if _lob_owns_members(lob.get("assumptions"))
                                else capture_members_actual(edited_demand))
             lob["demand"] = edited_demand
+            if _fill_said:
+                st.session_state[f"_fill_demand_{view}"] = _fill_said
             if cpm_filled or members_changed or _bad:
                 st.rerun()  # redraw: carried-forward CPM, and actuals mirrored org-wide
+            # UNDER the grid: above it, every edit would push the grid down.
+            if st.session_state.get(f"_fill_demand_{view}"):
+                st.caption(st.session_state.pop(f"_fill_demand_{view}"))
 
             # Measured CPM — the entered CPM checked against reality.
             _ro_cpm = measured_cpm_readout(view)      # engine: one wording, both apps
@@ -3323,7 +3378,8 @@ else:
 
         with brand.section("roster", "Roster — LOA, mentors, transfers, attrition, support"):
             st.caption(
-                "Roster adjustments (weekly): LOA headcount, **Mentors** — agents "
+                "Roster adjustments (weekly): LOA headcount (leave it blank — Shrinkage % "
+                "already includes leave), **Mentors** — agents "
                 "Learning & Development is taking off the phones to coach new-hire "
                 "classes (enter the number they tell you; they stay in Production HC "
                 "but deliver no capacity, the same way LOA does) — **Productive Transfers +/-** "
@@ -3346,12 +3402,8 @@ else:
                 prev_roster, state_key=f"roster_{view}", width="stretch", num_rows="fixed",
                 disabled=True if RO else ["Week"], hide_index=True,
                 # Display names only: the frame keeps its stored column names.
-                # One config per column: its display name (when it has one) AND
-                # its floor (when it has one) — never one at the cost of the other.
                 column_config={
-                    k: st.column_config.NumberColumn(
-                        DISPLAY_LABELS.get(k),
-                        min_value=GRID_LIMITS["roster"].get(k, (None, None))[0])
+                    k: st.column_config.NumberColumn(DISPLAY_LABELS.get(k))
                     for k in prev_roster.columns
                     if k in DISPLAY_LABELS or k in GRID_LIMITS["roster"]})
             _bad_r = reject_step(prev_roster, edited_roster, "roster")
@@ -3364,6 +3416,9 @@ else:
             # class is a bounded window, so filling means every entry runs to
             # December until someone remembers to stop it, and a forgotten zero
             # understates the line all year. Closer to Transfers than to LOA.
+            _fill_said = engine.fill_summary("roster", prev_roster, edited_roster)
+            if _fill_said:
+                st.session_state[f"_fill_roster_{view}"] = _fill_said
             filled = [forward_fill_step(prev_roster, edited_roster, c)
                       for c in ROSTER_FILL_COLS]
             # Recorded departures are a count: -2 typed is stored as 2.
@@ -3372,6 +3427,11 @@ else:
             lob["roster"] = edited_roster
             if any(filled):
                 st.rerun()  # redraw so the carried-forward cells show
+            if st.session_state.get(f"_fill_roster_{view}"):
+                st.caption(st.session_state.pop(f"_fill_roster_{view}"))
+            _loa = engine.loa_note(lob)
+            if _loa:
+                st.warning(_loa)
 
     with tab_nh:
         with brand.section("nh", "New-hire classes"):
@@ -3400,24 +3460,24 @@ else:
                     "Class Start Week": st.column_config.SelectboxColumn(
                         options=lob["demand"]["Week"].tolist()),
                     "Class Size": st.column_config.NumberColumn(
-                        min_value=0.0, format="plain",   # a carried class can be 13.5
+                        format="plain",   # a carried class can be 13.5
                         help="How many people start the class. A row with no size is "
                              "ignored until you fill it in."),
                     engine.CLASS_REVISED_COL: st.column_config.NumberColumn(
-                        min_value=0.0, format="%.0f",
+                        format="%.0f",
                         help="Fill this when the class size changes. It replaces Class "
                              "Size in every figure; blank = use Class Size. 0 = the "
                              "class is cancelled."),
                     "Training Wks": st.column_config.NumberColumn(
-                        min_value=0.0, format="%.0f", help="Weeks in training."),
+                        format="%.0f", help="Weeks in training."),
                     "Coaching Wks": st.column_config.NumberColumn(
-                        display_label("Coaching Wks"), min_value=0.0, format="%.0f",
+                        display_label("Coaching Wks"), format="%.0f",
                         help="Weeks in nesting."),
                     "Training Attr %": st.column_config.NumberColumn(
-                        min_value=0.0, max_value=100.0, format="%.1f",
+                        max_value=100.0, format="%.1f",
                         help="Share of the class lost during training."),
                     "Coaching Attr %": st.column_config.NumberColumn(
-                        display_label("Coaching Attr %"), min_value=0.0, max_value=100.0,
+                        display_label("Coaching Attr %"), max_value=100.0,
                         format="%.1f", help="Share of the survivors lost during nesting."),
                     engine.CLASS_END_COL: st.column_config.TextColumn(
                         max_chars=10,
@@ -3425,7 +3485,7 @@ else:
                              "3/27/2026. Its graduates reach production the week after. "
                              "Blank = start week + training + nesting weeks."),
                     "Actual Grads": st.column_config.NumberColumn(
-                        min_value=0.0, format="%.1f",
+                        format="%.1f",
                         help="People who actually reached production from this class. "
                              "Blank = use the Training/Nesting attrition %."),
                 })

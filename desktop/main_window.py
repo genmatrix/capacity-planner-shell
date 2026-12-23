@@ -192,6 +192,7 @@ class MainWindow(QMainWindow):
         _lm = QMenu(self.lines_btn)
         _lm.addAction("Add a line of business…", self.add_line)
         self.remove_line_act = _lm.addAction("Remove the selected line…", self.remove_line)
+        self.basis_act = _lm.addAction("Staff every line on Erlang…", self.staff_on_erlang)
         self.lines_btn.setMenu(_lm)
         top.addWidget(self.lines_btn)
         # Which lines "all LOBs" adds up — only when the plan has both phone
@@ -321,6 +322,11 @@ class MainWindow(QMainWindow):
             lay.setContentsMargins(0, 4, 0, 0)
             lay.addWidget(QLabel(title, objectName="section"))
             lay.addWidget(self.views[kind])
+            if kind == "roster":
+                self.loa_note = QLabel("", objectName="caption")
+                self.loa_note.setWordWrap(True)
+                self.loa_note.setVisible(False)
+                lay.addWidget(self.loa_note)
             if kind == "demand":
                 # Measured CPM — the entered CPM checked against reality.
                 crow = QHBoxLayout()
@@ -967,6 +973,23 @@ class MainWindow(QMainWindow):
             self.refresh_all()
         self.say(msg.replace("**", ""))
 
+    def staff_on_erlang(self) -> None:
+        """Every line still on Workload moves to Erlang C, after its effect on
+        Required FTE has been shown."""
+        view = self.session.basis_switch_view()
+        if not view["lines"]:
+            self.say(view["text"].replace("**", ""))
+            return
+        if not self.session.editable():
+            self.say("Take edit control or use a Sandbox to change the plan.")
+            return
+        if not self.ask(engine.basis_switch_question(view)):
+            return
+        msg = self.session.use_erlang()
+        self.after_edit()
+        self.refresh_all()
+        self.say(msg.replace("**", ""))
+
     def ask(self, text: str) -> bool:
         """A yes/no question. A hook: checks replace it to answer without a dialog."""
         return QMessageBox.question(self, "Please confirm", text,
@@ -1162,6 +1185,8 @@ class MainWindow(QMainWindow):
                 "published.")
         self.nh_warn.setText("\n".join(s.class_warnings(lob)) if lob else "")
         self.nh_warn.setVisible(bool(self.nh_warn.text()))
+        self.loa_note.setText(rich(engine.loa_note(s.state.lobs[lob])) if lob else "")
+        self.loa_note.setVisible(bool(self.loa_note.text()))
         if lob is None and not self.note.text():      # never over a message just shown
             cn = self.session.consolidated_notes()
             self.note.setText(" ".join(t for t in (self.session.scope_label() + ".",
@@ -1679,6 +1704,16 @@ class MainWindow(QMainWindow):
                 "Close anyway and lose them? Choose No to keep the window open "
                 "and try again."):
             self.say(f"Not closed: the draft could not be saved ({err}).")
+            event.ignore()
+            return
+        # The typed headcount budget is its own team file with its own Save
+        # button; it is in no draft, so closing would drop it without a word.
+        years = self.budget_page.hc.unsaved_years()
+        if years and not self.ask(
+                f"The headcount budget for {', '.join(map(str, years))} has figures you "
+                "have not saved.\n\nClose anyway and lose them? Choose No to go back "
+                "and press Save budget."):
+            self.say("Not closed: the headcount budget has unsaved figures.")
             event.ignore()
             return
         event.accept()

@@ -408,7 +408,8 @@ class Session:
         if not (self.editable() and r["can_adopt"]):
             return False
         before = self._snapshot(lob)
-        engine.adopt_measured_attrition(self.state.lobs[lob], r["value"], line)
+        if engine.adopt_measured_attrition(self.state.lobs[lob], r["value"], line):
+            return False                    # refused: nothing changed, no undo step
         self._did(before, "adopt measured attrition")
         return True
 
@@ -785,6 +786,20 @@ class Session:
                 None if ma is None else [None if pd.isna(v) else float(v) for v in ma],
                 json.dumps(snap.get("members_monthly"), sort_keys=True, default=str)
                 ) == self._members_now()
+
+    def basis_switch_view(self) -> dict:
+        return engine.basis_switch_view(plans=self.plans)
+
+    def use_erlang(self) -> str:
+        """Every workload line onto the Erlang basis. One undo step."""
+        if not self.editable():
+            return "Take edit control or use a Sandbox to change the plan."
+        lines = self.basis_switch_view()["lines"]
+        before = self._snapshot(None, whole=lines)
+        msg = engine.use_erlang(lines)
+        if lines:
+            self._did(before, "switch to Erlang")
+        return msg
 
     def remove_line_summary(self, name: str) -> str:
         return engine.remove_line_summary(name, plans=self.plans)

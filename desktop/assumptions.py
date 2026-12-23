@@ -115,5 +115,9 @@ class AssumptionsPanel(QScrollArea):
             elif field["kind"] == "choice":
                 w.setCurrentIndex(max(0, w.findData(value)))
             else:
+                # A stored value outside the range is shown as it is (and named
+                # by the warning strip), never quietly drawn as the limit.
+                w.setRange(min(field["min"], type(field["min"])(value)),
+                           max(field["max"], type(field["max"])(value)))
                 w.setValue(int(value) if field["kind"] == "int" else float(value))
             w.blockSignals(False)
