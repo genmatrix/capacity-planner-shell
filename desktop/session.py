@@ -417,12 +417,7 @@ class Session:
         p = (engine.consolidated_plan(*self._all())
              if lob is None or lob == CONSOLIDATED
              else engine.plan_known(self.plans[lob], self.state.lobs[lob]))
-        net = p["Net FTE"]
-        return {"avg_required": float(p["Required FTE"].mean()),
-                "avg_staffed": float(p["Staffed FTE"].mean()),
-                "worst_net": float(net.min()),       # NaN when no week is known
-                "weeks_short": int((net < 0).sum()),
-                "unknown_weeks": int(net.isna().sum())}
+        return engine.headline_figures(p)            # worst_net is NaN when no week is known
 
     def build_status(self) -> dict:
         return engine.build_status()
@@ -925,12 +920,9 @@ class Session:
         grid, in the Streamlit page's own words."""
         d = self.state.lobs[lob]
         out = []
-        dbl = engine._lab_overlap_weeks(d["roster"], d["nh"], d["demand"]["Week"].tolist())
+        dbl = engine.lab_overlap_note(d)
         if dbl:
-            out.append("NH Lab HC is still filled after a class graduated — "
-                       + ", ".join(dbl[:4]) + ("; …" if len(dbl) > 4 else "")
-                       + ". Those people are already in Production HC from the "
-                         "graduation week; clear the lab column from then on.")
+            out.append(dbl)
         ig = engine._incomplete_classes(d["nh"])
         if ig:
             out.append(f"{len(ig)} class row(s) are not in the plan yet — "

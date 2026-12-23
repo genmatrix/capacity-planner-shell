@@ -1821,32 +1821,197 @@ def make_blank_lob(n_weeks: int, aht: float = 400.0) -> dict:
 # ----------------------------------------------------------------------
 # The calculation engine
 # ----------------------------------------------------------------------
+def _nesting_by_week(nh: pd.DataFrame, weeks: list[str]) -> tuple[np.ndarray, np.ndarray]:
+    """(people in nesting, the most that may be TYPED for them) per week. The
+    second rounds each class up: 20.7 modelled people are typed as 21."""
+    heads, typed = np.zeros(len(weeks)), np.zeros(len(weeks))
+    idx = {w: i for i, w in enumerate(weeks)}
+    if nh is None or nh.empty or "Class Start Week" not in nh.columns:
+        return heads, typed
+    for _, r in nh.iterrows():
+        stg = class_stage_weeks(r, weeks, idx)
+        size = class_nesting_size(r)
+        if stg is None or size <= 0:
+            continue
+        heads[stg[1]:max(stg[1], stg[2])] += size
+        typed[stg[1]:max(stg[1], stg[2])] += np.ceil(size - 1e-9)
+    return heads, typed
+
+
+def _lab_hc(roster: pd.DataFrame, n: int) -> np.ndarray:
+    """The NH Lab HC column as numbers, one per week (0 where blank or absent)."""
+    out = np.zeros(n)
+    if roster is not None and "NH Lab HC" in roster.columns:
+        v = pd.to_numeric(roster["NH Lab HC"], errors="coerce").fillna(0).to_numpy(dtype=float)[:n]
+        out[:len(v)] = v
+    return out
+
+
 def _lab_overlap_weeks(roster: pd.DataFrame, nh: pd.DataFrame,
                        weeks: list[str]) -> list[str]:
-    """Weeks where NH Lab HC is filled on or after a class's graduation week.
+    """Weeks where NH Lab HC holds more people than are in nesting, once a
+    class has reached production.
 
     The lab column is a SEPARATE headcount that adds to Staffed FTE; the class
     adds the same people to Production HC when it graduates. Overlap is the one
-    way to count a cohort twice, so it is named rather than left to be noticed."""
-    if roster is None or nh is None or roster.empty or nh.empty:
+    way to count a cohort twice, so it is named rather than left to be noticed.
+    Judged against the classes nesting THAT week (audit 2026-12-22, F34): it
+    used to name every filled week after the first graduation, so a second
+    class's correct entries read as double counting and clearing them, as the
+    warning said, took about 9 FTE of real capacity out of each week."""
+    lab = _lab_hc(roster, len(weeks))
+    if nh is None or nh.empty or not (lab > 0).any():
         return []
-    if "NH Lab HC" not in roster.columns:
-        return []
-    idx = {w: i for i, w in enumerate(weeks)}
-    grads = []
-    for _, r in nh.dropna(subset=["Class Start Week"]).iterrows():
-        stg = class_stage_weeks(r, weeks, idx)
-        if stg is None:
-            continue                       # incomplete row — flagged elsewhere
-        g = stg[2]
-        if 0 <= g < len(weeks):
-            grads.append(g)
-    if not grads:
-        return []
-    first_grad = min(grads)
-    lab = pd.to_numeric(roster["NH Lab HC"], errors="coerce").fillna(0).to_numpy()
-    return [weeks[i] for i in range(first_grad, min(len(weeks), len(lab)))
-            if lab[i] > 0]
+    landed = np.cumsum(nh_production_adds(weeks, nh)) > 0
+    _heads, typed = _nesting_by_week(nh, weeks)
+    return [w for w, over in zip(weeks, landed & (lab > typed + 1e-9)) if over]
+
+
+def lab_overlap_note(lob: dict) -> str:
+    """The warning for `_lab_overlap_weeks`, for both apps ("" = nothing to say).
+    Worded softly: a cohort from last year has no row in this grid, so its lab
+    weeks can be right."""
+    weeks = lob["demand"]["Week"].astype(str).tolist()
+    over = _lab_overlap_weeks(lob.get("roster"), lob.get("nh"), weeks)
+    if not over:
+        return ""
+    lab = _lab_hc(lob["roster"], len(weeks))
+    heads, _t = _nesting_by_week(lob["nh"], weeks)
+
+    def named(which: list[str]) -> str:
+        return (", ".join(f"week of {week_words(w)} ({lab[weeks.index(w)]:g} typed, "
+                          f"{heads[weeks.index(w)]:g} in nesting)" for w in which[:4])
+                + (f"; and {len(which) - 4} more" if len(which) > 4 else ""))
+    # Nobody in nesting: the figure was left in. Somebody is: it is only too
+    # high, and "clear" would take real people out of the plan.
+    left_in = [w for w in over if heads[weeks.index(w)] <= 0]
+    too_high = [w for w in over if heads[weeks.index(w)] > 0]
+    said = []
+    if left_in:
+        said.append("**NH Lab HC is still filled after a class graduated** — " + named(left_in)
+                    + ". A class is in Production HC from the week it graduates, so leaving it in "
+                      "the lab column counts it twice. Clear those weeks, unless these people "
+                      "belong to a class that is not in this grid.")
+    if too_high:
+        said.append("**NH Lab HC is higher than the people in nesting** — " + named(too_high)
+                    + ". Anyone who has graduated is already in Production HC. Lower it to the "
+                      "people in nesting, unless the rest belong to a class that is not in this "
+                      "grid.")
+    return " ".join(said)
+
+
+def lab_missing_note(lob: dict) -> str:
+    """A neutral note when a class is in nesting and NH Lab HC is empty: those
+    people take calls, and the plan does not know it. Never filled in — how many
+    are in the lab is typed. Weeks already past are left out."""
+    pct = float((lob.get("assumptions") or {}).get("lab_productivity_pct", 50.0) or 0.0)
+    weeks = lob["demand"]["Week"].astype(str).tolist()
+    heads, _t = _nesting_by_week(lob.get("nh"), weeks)
+    hit = np.flatnonzero((heads > 0) & (_lab_hc(lob.get("roster"), len(weeks)) <= 0)
+                         & ~_weeks_passed(weeks))
+    if pct <= 0 or not len(hit):
+        return ""
+    return (f"**{len(hit)} week(s) have a class in nesting and no NH Lab HC** (first: the week of "
+            f"{week_words(weeks[hit[0]])}). If those new hires take calls, type them on the roster "
+            f"grid: at {pct:g}% productivity that is up to {heads[hit].max() * pct / 100:.1f} FTE a "
+            "week not counted in Staffed FTE.")
+
+
+# ---- light notes: an input left at a value that quietly flatters the plan ----
+# Audit 2026-12-22 (F31, F35, F36). Notes only: nothing is changed, nothing is
+# held, and the user settled that a flat curve with closures is never an alarm.
+def _flat_curve_closures(lob: dict) -> str:
+    """Closure weeks still ahead whose forecast is a full week's. Volume and CPM
+    normally carry last year's holidays (user 2026-12-22); a flat season curve
+    with no dip typed for that week carries none."""
+    d, a = lob["demand"], lob.get("assumptions") or {}
+    seas = effective_seasonality(d, a).to_numpy(dtype=float)
+    if not len(seas) or float(np.ptp(seas)) > 1e-6:
+        return ""
+    weeks = d["Week"].astype(str).tolist()
+    lost = closure_hours_lost(weeks, float(a.get("open_hrs_week", 60.0) or 0.0), *_closure_context())
+    if not (lost > 0).any():
+        return ""
+
+    def col(c):
+        return (pd.to_numeric(d[c], errors="coerce").to_numpy(dtype=float) if c in d.columns
+                else np.full(len(d), np.nan))
+    cpm, members, typed = col("CPM"), col("Members"), col("Fcst Override")
+    open_wk = np.flatnonzero(lost <= 0)
+    hit = []
+    for i in np.flatnonzero((lost > 0) & ~_weeks_passed(weeks)):
+        if not (cpm[i] > 0 and members[i] > 0) or np.isfinite(typed[i]):
+            continue                       # no forecast, or one typed for this very week
+        beside = [cpm[j] for j in (*open_wk[open_wk < i][-1:], *open_wk[open_wk > i][:1])]
+        if beside and cpm[i] < np.nanmin(beside) * 0.995:
+            continue                       # the dip is in CPM
+        hit.append(int(i))
+    if not hit:
+        return ""
+    return (f"**{len(hit)} closure week(s) carry a full week's calls** (first: the week of "
+            f"{week_words(weeks[hit[0]])}): this line's season curve is flat, so Required FTE does "
+            "not dip while Staffed FTE loses the closed hours. If calls drop in those weeks, type "
+            "or derive a season curve.")
+
+
+def _classes_without_ramp(lob: dict) -> str:
+    a, nh = lob.get("assumptions") or {}, lob.get("nh")
+    if int(a.get("ramp_weeks", 0) or 0) > 0 or nh is None or nh.empty:
+        return ""
+    weeks = lob["demand"]["Week"].astype(str).tolist()
+    adds = np.where(_weeks_passed(weeks), 0.0, nh_production_adds(weeks, nh))
+    hit = np.flatnonzero(adds > 0)
+    if not len(hit):
+        return ""
+    return (f"**New hires reach production with no ramp**: {adds.sum():.1f} people from the week of "
+            f"{week_words(weeks[hit[0]])} count as a full FTE each from their first week. If they "
+            "take time to get up to speed, set NH ramp in the assumptions.")
+
+
+def _part_time_as_full(lob: dict) -> str:
+    a, ros = lob.get("assumptions") or {}, lob.get("roster")
+    paid = float(a.get("paid_hours_per_week", 40.0) or 0.0)
+    if paid <= 0 or pt_fte_ratio(a) < 1.0:
+        return ""
+    # The most there will be in a week still ahead: hires in, cuts and recorded
+    # exits out. The modelled exits are left out, hence "up to".
+    walk = np.full(len(lob["demand"]), float(a.get("starting_hc_pt", 0.0) or 0.0))
+    if ros is not None and len(ros) == len(walk):
+        def col(c):
+            return (pd.to_numeric(ros[c], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+                    if c in ros.columns else np.zeros(len(walk)))
+        walk = walk + np.cumsum(col("PT Hires +/-") - np.abs(col("PT Attrition (actual)")))
+    left = walk[~_weeks_passed(lob["demand"]["Week"].astype(str).tolist())]
+    heads = float(left.max()) if len(left) else 0.0
+    if heads <= 0:
+        return ""
+    return (f"**Up to {heads:g} part-time agent(s) count as a full FTE each**: Part-time hours/week is "
+            f"{float(a.get('pt_hours_per_week', paid) or 0.0):g} and Paid hours/week is {paid:g}. "
+            "Set their real hours in the assumptions.")
+
+
+# (what finds it, how it reads beside Publish)
+LINE_NOTES = ((_classes_without_ramp, "new hires reach production with no ramp"),
+              (_part_time_as_full, "part-time agents count as a full FTE each"),
+              (_flat_curve_closures, "closure weeks carry a full week's calls"))
+
+
+def line_notes(lob: dict) -> list[str]:
+    """What one line's Capacity Plan mentions under its tiles, for both apps."""
+    return [t for t in (find(lob) for find, _short in LINE_NOTES) if t]
+
+
+def publish_notes(lobs: dict | None = None) -> str:
+    """The same points for the whole plan, one line of text beside Publish: each
+    point once, with the lines it applies to. "" when there is nothing. It holds
+    nothing back — `plan_input_problems` is what does."""
+    lobs = _S().lobs if lobs is None else lobs
+    bits = []
+    for find, short in LINE_NOTES:
+        names = [n for n, d in lobs.items() if find(d)]
+        if names:
+            bits.append(f"{short} ({', '.join(names)})")
+    return ("**Worth a look before you publish** — " + "; ".join(bits) + "." if bits else "")
 
 
 CLASS_STATUSES = ("Incomplete", "Cancelled", "Planned", "Training", "Nesting",
@@ -3200,17 +3365,36 @@ def channel_pick(scope: str | None, lobs: dict, plans: dict | None = None) -> tu
             None if plans is None else {n: plans[n] for n in names if n in plans})
 
 
-def consolidated_headline(plan: pd.DataFrame) -> dict:
-    """The four all-lines tiles as text. Weeks whose requirement is unknown
-    are left out, and a year with none known reads "—", never 0."""
+def headline_figures(plan: pd.DataFrame) -> dict:
+    """The four Capacity Plan tiles as numbers (NaN = unknown), for one line's
+    shown plan or the all-lines grid. The averages are the year's; the worst
+    week and the weeks short are judged from this week on (`outlook_mask`), and
+    `note` says so and counts the short weeks already past. Weeks whose
+    requirement is unknown are left out."""
     req = pd.to_numeric(plan["Required FTE"], errors="coerce")
-    net = pd.to_numeric(plan["Net FTE"], errors="coerce")
+    net = pd.to_numeric(plan["Net FTE"], errors="coerce").to_numpy(dtype=float)
     stf = pd.to_numeric(plan["Staffed FTE"], errors="coerce")
-    known = bool(net.notna().any())
-    return {"avg_required": f"{req.mean():.1f}" if known else "—",
-            "avg_staffed": f"{stf.mean():.1f}",
-            "worst_net": f"{net.min():+.1f}" if known else "—",
-            "weeks_short": str(int((net < 0).sum())) if known else "—"}
+    ahead = outlook_mask(plan["Week"].astype(str).tolist())
+    known = np.isfinite(net) & ahead
+    past = int((net[~ahead] < 0).sum())
+    note = ""
+    if not ahead.all():
+        note = ("Worst week and weeks understaffed count **" + OUTLOOK_WORDS + "**"
+                + (f"; {past_short_words(past)}." if past else ".") + " Averages are the whole year's.")
+    return {"avg_required": float(req.mean()), "avg_staffed": float(stf.mean()),
+            "worst_net": float(net[known].min()) if known.any() else float("nan"),
+            "weeks_short": int((net[known] < 0).sum()), "past_short": past,
+            "unknown_weeks": int(np.isnan(net).sum()), "note": note}
+
+
+def consolidated_headline(plan: pd.DataFrame) -> dict:
+    """`headline_figures` as text: a figure with no known week reads "—", never 0."""
+    h = headline_figures(plan)
+    known = h["worst_net"] == h["worst_net"]
+    return {"avg_required": f"{h['avg_required']:.1f}" if h["avg_required"] == h["avg_required"] else "—",
+            "avg_staffed": f"{h['avg_staffed']:.1f}",
+            "worst_net": f"{h['worst_net']:+.1f}" if known else "—",
+            "weeks_short": str(h["weeks_short"]) if known else "—", "note": h["note"]}
 
 
 def plan_known(plan: pd.DataFrame, lob: dict) -> pd.DataFrame:
@@ -3258,13 +3442,15 @@ def consolidated_breakdown(lobs: dict, plans: dict | None = None, week: str | No
     """What is behind one week of the all-lines grid: each line's forecast,
     required, staffed and net, and a word for its position. A line that
     forecasts contacts with no usable AHT is Unknown and blank, and the total
-    is blank with it. `week` defaults to the worst week that is known."""
+    is blank with it. `week` defaults to the worst known week from this week on."""
     plans = plans or {n: compute_plan(d) for n, d in lobs.items()}
     cons = consolidated_plan(lobs, plans)
     weeks = cons["Week"].astype(str).tolist()
-    net_all = pd.to_numeric(cons["Net FTE"], errors="coerce")
     if week not in weeks:
-        week = weeks[int(net_all.idxmin())] if net_all.notna().any() else weeks[0]
+        net_all = pd.to_numeric(cons["Net FTE"], errors="coerce").to_numpy(dtype=float)
+        ahead = np.where(outlook_mask(weeks), net_all, np.nan)
+        pick = ahead if np.isfinite(ahead).any() else net_all
+        week = weeks[_argmin_finite(pick)]
     i = weeks.index(week)
     gaps = consolidated_gaps(lobs, plans)
     rows = []
@@ -3360,7 +3546,10 @@ def consolidated_notes(lobs: dict, plans: dict | None = None) -> dict:
     exposure = ""
     cons = consolidated_plan(lobs, plans) if plans else None
     if cons is not None and EXPOSURE_SHORT_ROW in cons.columns:
-        sh = pd.to_numeric(cons[EXPOSURE_SHORT_ROW], errors="coerce")
+        sh_all = pd.to_numeric(cons[EXPOSURE_SHORT_ROW], errors="coerce")
+        ahead = outlook_mask(weeks)
+        sh = sh_all.where(ahead)             # a week already past is not where to look
+        past = past_short_words(int((sh_all[~ahead] < 0).sum()))
         if sh.notna().any() and float(sh.min()) < 0:
             i = int(sh.idxmin())
             k = int(cons[EXPOSURE_COUNT_ROW].iloc[i])
@@ -3368,9 +3557,11 @@ def consolidated_notes(lobs: dict, plans: dict | None = None) -> dict:
                         f"{k} line(s) short by **{abs(float(sh.iloc[i])):,.1f} FTE** in total, "
                         f"the others over by {float(cons[EXPOSURE_OVER_ROW].iloc[i]):,.1f}; "
                         f"net {float(cons['Net FTE'].iloc[i]):+,.1f}. A surplus on one line "
-                        "does not staff another.")
+                        "does not staff another." + (f" Plus {past}." if past else ""))
         elif sh.notna().any():
-            exposure = "No line is short in any week whose requirement is known."
+            exposure = ("No line is short in any week whose requirement is known"
+                        + ("." if ahead.all() else f" {OUTLOOK_WORDS}")
+                        + ("" if ahead.all() else f" ({past})." if past else "."))
     return {"warning": warning, "exposure": exposure}
 
 
@@ -4121,6 +4312,26 @@ def _weeks_passed(weeks: list[str], today: date | None = None) -> np.ndarray:
     today = today or _today()
     return np.array([date.fromisoformat(w) + timedelta(days=7) <= today
                      for w in weeks], dtype=bool)
+
+
+def outlook_mask(weeks: list[str], today: date | None = None) -> np.ndarray:
+    """The weeks a STAFFING POSITION is judged on: this week through year-end
+    (audit 2026-12-22, F38: on 1 September the Executive View led with a
+    shortage in February). A shortage already past cannot be acted on; it is
+    counted apart (`past_short_words`). A plan year that is over has nothing
+    ahead, so all of it is judged — it is a record then. The ONE window for the
+    verdict, the tiles, the cards, the weekly review and the published-version
+    baseline they are compared with. Charts and tables keep the whole year."""
+    ahead = ~_weeks_passed(list(weeks), today)
+    return ahead if ahead.any() else np.ones(len(ahead), dtype=bool)
+
+
+OUTLOOK_WORDS = "from this week on"
+
+
+def past_short_words(n: int) -> str:
+    """"" or "4 short week(s) already past"."""
+    return f"{int(n)} short week(s) already past" if n else ""
 
 
 def _first_future(weeks: list[str], today: date | None = None) -> int:
@@ -6775,8 +6986,19 @@ def period_key(iso_week: str, grain: str) -> str:
     return f"{d.year}-{d.month:02d} {d.strftime('%b')}"
 
 
-def budget_table(grain: str, lobs: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """(long table, period order) — the budget artifact.
+def budget_table(grain: str, lobs: dict | None = None) -> tuple[pd.DataFrame, list]:
+    """(long table, period order) — the budget artifact. See `_budget_tables`."""
+    return _budget_tables(grain, lobs)[:2]
+
+
+def _budget_tables(grain: str, lobs: dict | None = None) -> tuple[pd.DataFrame, list, pd.Series]:
+    """(long table, period order, the all-lines peak per period).
+
+    The peak for every line TOGETHER is the period's busiest single week: the
+    lines are added up week by week first, then the highest week is taken. It
+    is not the sum of the lines' own peaks, which fall in different weeks — no
+    week needs that many people (audit 2026-12-22, F24: 141.2 shown against a
+    true 121.1).
 
     Per LOB per period: contacts are SUMMED (a volume budget), FTE figures are
     AVERAGED across the period's weeks (headcount is a level, not a flow), and
@@ -6784,9 +7006,12 @@ def budget_table(grain: str, lobs: dict | None = None) -> tuple[pd.DataFrame, pd
     `lobs` defaults to the working plan; scenario compare passes parsed
     snapshot payloads instead."""
     rows, order = [], []
+    together: dict = {}                    # week -> Required FTE of every line
     for lob, d in (_S().lobs if lobs is None else lobs).items():
         plan = compute_plan(d)
         weeks = plan["Week"].tolist()
+        for w, r in zip(weeks, pd.to_numeric(plan["Required FTE"], errors="coerce").fillna(0.0)):
+            together[w] = together.get(w, 0.0) + float(r)
         keys = [period_key(w, grain) for w in weeks]
         for k in keys:
             if k not in order:
@@ -6804,7 +7029,11 @@ def budget_table(grain: str, lobs: dict | None = None) -> tuple[pd.DataFrame, pd
                 if "Overall HC" in sub.columns else np.nan,
             })
     long = pd.DataFrame(rows)
-    return long, order
+    peak: dict = {}
+    for w, r in together.items():
+        k = period_key(w, grain)
+        peak[k] = max(peak.get(k, r), r)
+    return long, order, pd.Series(peak, dtype=float).reindex(order)
 
 
 # ---- headcount budget: typed monthly figures vs. the plan's monthly average --
@@ -7523,10 +7752,10 @@ def _scenario_frames(payload) -> tuple[dict, dict]:
                   "members_end": _year_end_of(ms, me, payload.get(MEMBERS_MONTHLY_KEY))}
 
 
-def _budget_headline(long: pd.DataFrame, order: list) -> dict:
+def _budget_headline(long: pd.DataFrame, order: list, peak: pd.Series) -> dict:
     """One scenario's headline figures, aggregated exactly like the page's
-    stat row (mean/max of per-period sums; worst Net = worst LOB-period)."""
-    peak = long.groupby("Period", sort=False)["Peak Required FTE"].sum().reindex(order)
+    stat row (mean of per-period sums; `peak` = the all-lines peak per period
+    from `_budget_tables`; worst Net = worst LOB-period)."""
     avg = long.groupby("Period", sort=False)["Avg Required FTE"].sum().reindex(order)
     return {"Contacts": float(long["Contacts"].sum()),
             "Avg Required FTE": float(avg.mean()),
@@ -7542,6 +7771,10 @@ BUDGET_METRICS = ["Contacts", "Avg Required FTE", "Peak Required FTE",
                   "Avg Staffed FTE", "Worst Net FTE", "Avg Overall HC"]
 BUDGET_COUNT_METRICS = ("Contacts", "Avg Overall HC")
 BUDGET_TOTAL_ROW = "— TOTAL —"
+BUDGET_PEAK_NOTE = ("The TOTAL is the busiest single week for every line together. It can be lower "
+                    "than the rows added up, because the lines do not all peak in the same week.")
+BUDGET_CHANNEL_NOTE = (" This page adds up every line, **phones and chat together** — the "
+                       "phones / chat choice on the other pages does not apply here.")
 BUDGET_PAGE_CAPTION = (
     "The plan as leadership consumes it: **how many contacts** we expect in "
     "{yr} and **how many people** it takes to serve them, by month or quarter. "
@@ -7557,7 +7790,7 @@ def _metric_format(metric: str) -> str:
 def budget_rollup(grain: str, metric: str) -> dict | None:
     """The volume-and-FTE rollup of the WORKING plan. None = no lines yet."""
     yr = plan_year()
-    long, order = budget_table(grain)
+    long, order, peak = _budget_tables(grain)
     if long.empty:
         return None
     S = _S()
@@ -7578,7 +7811,7 @@ def budget_rollup(grain: str, metric: str) -> dict | None:
 
     per = long.groupby("Period", sort=False)
     tot_contacts = float(long["Contacts"].sum())
-    peak = per["Peak Required FTE"].sum().reindex(order)
+    many = long["LOB"].nunique() > 1
     avg_req = per["Avg Required FTE"].sum().reindex(order)
     worst_p = peak.idxmax() if len(peak) else "—"
     tiles = [
@@ -7587,14 +7820,19 @@ def budget_rollup(grain: str, metric: str) -> dict | None:
         {"label": "Avg required FTE", "value": f"{avg_req.mean():.1f}",
          "spark": avg_req.tolist(), "spark_role": "demand"},
         {"label": "Peak required FTE", "value": f"{peak.max():.1f}",
+         "sub": "busiest week, every line together" if many else "",
          "spark": peak.tolist(), "spark_role": "tight"},
         {"label": "Peak period", "value": str(worst_p).split(" ")[-1]},
     ]
     piv = long.pivot_table(index="LOB", columns="Period", values=metric,
                            aggfunc="sum").reindex(columns=order)
     total = piv.sum(axis=0).to_frame().T
+    if metric == "Peak Required FTE":
+        total = peak.to_frame().T
+        total.columns.name = piv.columns.name
     total.index = [BUDGET_TOTAL_ROW]
-    chart = (per[metric].sum().reindex(order).rename_axis("Period").reset_index())
+    chart = ((peak.rename(metric) if metric == "Peak Required FTE"
+              else per[metric].sum().reindex(order)).rename_axis("Period").reset_index())
     return {
         "year": yr, "grain": grain, "metric": metric,
         "no_demand": (None if tot_contacts > 0 else
@@ -7605,13 +7843,15 @@ def budget_rollup(grain: str, metric: str) -> dict | None:
         "grid": pd.concat([piv, total]), "format": _metric_format(metric),
         "note": ("⚠️ The TOTAL row sums each LOB's worst week — a consolidated "
                  "figure hides which line is short. Read the per-LOB rows."
-                 if metric == "Worst Net FTE" else ""),
+                 if metric == "Worst Net FTE" else
+                 BUDGET_PEAK_NOTE if metric == "Peak Required FTE" and many else ""),
         "chart": chart, "chart_role": "supply" if metric == "Contacts" else "demand",
         "export": (f"budget_{yr}_{grain.lower()}.csv",
                    long.assign(**{"Plan year": yr, "Grain": grain})),
         "export_label": f"Download the {yr} budget ({grain.lower()}, all metrics) as CSV",
         "caption": ("Every figure is derived from the published plan's drivers — nothing "
-                    "here is entered separately, so the budget cannot drift from the plan."),
+                    "here is entered separately, so the budget cannot drift from the plan."
+                    + (BUDGET_CHANNEL_NOTE if channel_scopes(S.lobs) else "")),
     }
 
 
@@ -7731,8 +7971,9 @@ def budget_drift_view(grain: str, by_lob: bool = False) -> dict | None:
     if by_lob:
         grid = frame[["Period", "LOB"] + dcols]
     else:
-        grid = (frame.groupby("Period", sort=False).agg({c: "sum" for c in dcols})
-                .reindex(meta["order"]).reset_index())
+        grid = frame.groupby("Period", sort=False).agg({c: "sum" for c in dcols}).reindex(meta["order"])
+        grid["Peak Required FTE Δ"] = meta["peak"]
+        grid = grid.reset_index()
     return {
         "title": f"Plan vs budget — {yr} drift",
         "note": ("Δ = working plan − budget. Positive Required FTE means "
@@ -7744,7 +7985,9 @@ def budget_drift_view(grain: str, by_lob: bool = False) -> dict | None:
         "export_label": f"Download the {yr} budget drift ({grain.lower()}) as CSV",
         "caption": (f"Budget = v{meta['ptr'].get('version')}, recomputed through the same "
                     "engine as the working plan — so a difference here is a real change "
-                    "in drivers or supply, never two systems disagreeing about arithmetic."),
+                    "in drivers or supply, never two systems disagreeing about arithmetic."
+                    + ("" if by_lob else " Peak Required FTE is the busiest single week for "
+                       "every line together, so it is not the by-line figures added up.")),
     }
 
 
@@ -7858,8 +8101,8 @@ def scenario_compare(picks, base: str, grain: str, metric: str) -> dict:
                                                     base_meta["n_weeks"]):
             skipped.append(f"{lbl} ({meta['plan_year']}, {meta['n_weeks']} wks)")
             continue
-        long, order = budget_table(grain, lobs=lobs)
-        results[lbl] = (long, order, meta)
+        long, order, peak = _budget_tables(grain, lobs=lobs)
+        results[lbl] = (long, order, peak, meta)
     if skipped:
         out["skipped"] = ("Skipped — different plan year or horizon than the base, so "
                           "periods wouldn't align: " + "; ".join(skipped))
@@ -7869,11 +8112,11 @@ def scenario_compare(picks, base: str, grain: str, metric: str) -> dict:
                           + "; ".join(damaged))
     if len(results) < 2:
         return out
-    base_long, base_order, _ = results[base]
-    bh = _budget_headline(base_long, base_order)
+    base_long, base_order, base_peak, _ = results[base]
+    bh = _budget_headline(base_long, base_order, base_peak)
     rows = []
-    for lbl, (long, order, meta) in results.items():
-        h = _budget_headline(long, order)
+    for lbl, (long, order, peak, meta) in results.items():
+        h = _budget_headline(long, order, peak)
         growth = ((meta["members_end"] / meta["members_start"] - 1) * 100
                   if meta["members_start"] > 0 else np.nan)
         rows.append({
@@ -7889,9 +8132,10 @@ def scenario_compare(picks, base: str, grain: str, metric: str) -> dict:
             "Δ Peak FTE": h["Peak Required FTE"] - bh["Peak Required FTE"],
             "Worst Net FTE": h["Worst Net FTE"],
         })
-    per = pd.DataFrame({lbl: long.groupby("Period", sort=False)[metric].sum()
-                        .reindex(base_order)
-                        for lbl, (long, order, meta) in results.items()})
+    per = pd.DataFrame({lbl: (peak if metric == "Peak Required FTE" else
+                              long.groupby("Period", sort=False)[metric].sum())
+                        .reindex(base_order).rename_axis("Period")
+                        for lbl, (long, order, peak, meta) in results.items()})
     yr = plan_year()
     out.update({
         "ok": True, "labels": list(results),
@@ -7900,12 +8144,15 @@ def scenario_compare(picks, base: str, grain: str, metric: str) -> dict:
         "per": per, "format": _metric_format(metric), "metric": metric,
         "note": ("⚠️ Summed across LOBs — a consolidated figure hides which line "
                  "is short. Use the per-LOB table above for that."
-                 if metric == "Worst Net FTE" else ""),
+                 if metric == "Worst Net FTE" else
+                 "Each period shows the busiest single week for every line together, "
+                 "not each line's own peak added up — they do not all peak in the same week."
+                 if metric == "Peak Required FTE" else ""),
         "chart": (per.rename_axis("Period").reset_index()
                   .melt("Period", var_name="Scenario", value_name=metric)),
         "export": (f"budget_scenarios_{yr}_{grain.lower()}.csv",
                    pd.concat([long.assign(Scenario=lbl)
-                              for lbl, (long, order, meta) in results.items()])),
+                              for lbl, (long, order, peak, meta) in results.items()])),
         "export_label": (f"Download the scenario compare ({grain.lower()}, "
                          "all metrics) as CSV"),
     })
@@ -8654,8 +8901,10 @@ the number moved from 6 to 33.
   *new* version, so history stays complete.
 """),
     ("Reading the Executive View", """
-- **The verdict** (big box) is the worst week's Net FTE — checked per LOB,
-  because a surplus in one line can't cover a shortage in another.
+- **The verdict** (big box) is the worst week's Net FTE from this week on —
+  checked per LOB, because a surplus in one line can't cover a shortage in
+  another. Short weeks already behind you are counted apart ("plus 4 short
+  week(s) already past"); once the plan year is over, the whole year counts.
 - **Stat tiles**: the little curve is the year's shape; the **Δ chip** is the
   change vs the last published version — "what did our edits do."
 - **Heatmap**: who is short, and when. Red = short, green = covered.
@@ -8847,8 +9096,19 @@ def weekly_checklist_items(plans: dict | None = None, hidden=()) -> list[tuple[s
     # (perf 2026-10-28: the Executive View computed each plan three times).
     if plans is None or set(plans) != set(_S().lobs):
         plans = {l: compute_plan(d) for l, d in _S().lobs.items()}
-    short = [l for l, p in plans.items()
-             if float(p["Required FTE"].mean()) > 0 and float(p["Net FTE"].min()) < 0]
+    # From this week on: a shortage already past is not something to fix
+    # (`outlook_mask`); it is mentioned so nobody wonders where it went.
+    short, was_short = [], []
+    for l, p in plans.items():
+        if not float(p["Required FTE"].mean()) > 0:
+            continue
+        _net = pd.to_numeric(p["Net FTE"], errors="coerce").to_numpy(dtype=float)
+        _ahead = outlook_mask(p["Week"].astype(str).tolist())
+        if (_net[_ahead] < 0).any():
+            short.append(l)
+        if (_net[~_ahead] < 0).any():
+            was_short.append(f"{l} ({int((_net[~_ahead] < 0).sum())})")
+    _was = (" · short week(s) already past: " + ", ".join(was_short)) if was_short else ""
     if not any(float(p["Required FTE"].mean()) > 0 for p in plans.values()):
         items.append(("⬜", "**No demand entered yet** — set Members (sidebar) and "
                             "CPM per LOB on Capacity Plan"))
@@ -8859,9 +9119,10 @@ def weekly_checklist_items(plans: dict | None = None, hidden=()) -> list[tuple[s
                if "Hiring Advisor" not in hidden
                else "— add hiring classes or transfers on Capacity Plan")
         items.append(("⚠️", f"**{len(short)} LOB(s) run short**: {', '.join(short)} "
-                            f"{fix}"))
+                            f"{fix}{_was}"))
     else:
-        items.append(("✅", "Every LOB covered across the horizon"))
+        items.append(("✅", "Every LOB covered "
+                      + (f"{OUTLOOK_WORDS}{_was}" if _was else "across the horizon")))
 
     # 2b — past weeks hindcast on facts: blank attrition in an elapsed week is
     # "nobody left" (0). A recording lapse must be VISIBLE, never a silent
@@ -9955,7 +10216,8 @@ def basis_switch_view(lobs: dict | None = None, plans: dict | None = None) -> di
     text = ("Every line staffs on Erlang C." if not lines else
             f"**{len(lines)}** line(s) still staff on **Workload**. Erlang C adds the people a "
             "queue needs to answer on time, so small lines go up most. Figures are the average "
-            "Required FTE a week. Check each line's service-level target and open hours after.")
+            "Required FTE a week; both it and the weeks short cover the whole plan year. Check each "
+            "line's service-level target and open hours after.")
     return {"lines": lines, "frame": f, "text": text,
             "formats": {"Required now": "{:,.1f}", "On Erlang": "{:,.1f}", "Change": "{:+,.1f}"}}
 
@@ -10242,8 +10504,11 @@ def _reference_metrics(scope: str | None = None, only: tuple | None = None) -> d
         return None
     cache = _S().get("_ref_metrics")
     # `only`: the lines an all-lines view adds up (a channel). Part of the key
-    # for the same reason the scope is.
-    if cache and cache.get("file") == act.get("file") \
+    # for the same reason the scope is — and so is the day: coverage and weeks
+    # short are judged from this week on, so a window left open over a weekend
+    # must not compare this week's window with last week's.
+    day = _today().isoformat()
+    if cache and cache.get("file") == act.get("file") and cache.get("day") == day \
             and cache.get("scope") == scope and cache.get("only") == only:
         return cache
     snap = _cached_snapshot(str(_scen()), act["file"])
@@ -10269,11 +10534,12 @@ def _reference_metrics(scope: str | None = None, only: tuple | None = None) -> d
         # a change.
         fcst = sum(pl["Forecast (final)"].to_numpy() for pl in plans)
         hc = sum(pl["Production HC"].to_numpy() for pl in plans)
+        ahead = outlook_mask(plans[0]["Week"].astype(str).tolist())
         cache = {"file": act["file"], "version": act["version"], "scope": scope,
-                 "only": only,
+                 "only": only, "day": day,
                  "avg_req": float(req.mean()), "avg_stf": float(stf.mean()),
-                 "coverage": float((net >= 0).mean() * 100),
-                 "weeks_short": int((net < 0).sum()),
+                 "coverage": float((net[ahead] >= 0).mean() * 100),
+                 "weeks_short": int((net[ahead] < 0).sum()),
                  "fcst_total": float(fcst.sum()), "hc": [float(x) for x in hc]}
     except Exception:   # a malformed old snapshot must never break the page
         cache = None
@@ -10312,8 +10578,8 @@ def budget_drift(grain: str, lobs: dict | None = None
             or b_meta["n_weeks"] != w_meta["n_weeks"]):
         return None, {"misaligned": True, "ptr": ptr,
                       "budget": b_meta, "working": w_meta}
-    b_long, b_order = budget_table(grain, lobs=b_lobs)
-    w_long, _ = budget_table(grain, lobs=w_lobs)
+    b_long, b_order, b_peak = _budget_tables(grain, lobs=b_lobs)
+    w_long, _, w_peak = _budget_tables(grain, lobs=w_lobs)
     if b_long.empty or w_long.empty:
         return None
     keys = ["LOB", "Period"]
@@ -10321,6 +10587,8 @@ def budget_drift(grain: str, lobs: dict | None = None
     for c in BUDGET_DRIFT_COLS:
         m[f"{c} Δ"] = m[f"{c} (plan)"] - m[f"{c} (budget)"]
     return m, {"misaligned": False, "ptr": ptr, "order": b_order,
+               # the all-lines peak does not add up from the lines' own peaks
+               "peak": w_peak.reindex(b_order) - b_peak,
                "budget": b_meta, "working": w_meta}
 
 
@@ -10515,7 +10783,8 @@ IMPACT_FORMATS = {"Worst Net FTE — was": "{:+.1f}", "Worst Net FTE — now": "
                   "Weeks short — was": "{:.0f}", "Weeks short — now": "{:.0f}"}
 IMPACT_NONE = "none"              # no short week in the year
 IMPACT_CAPTION = ("For each line whose Net FTE moved: the first week it runs short, its worst "
-                  "week and how many weeks are short — before and after. Both sides are "
+                  "week and how many weeks are short — before and after, counted over the "
+                  "whole plan year (the Executive View counts from this week on). Both sides are "
                   "recomputed by the same engine with today's closures and calendar.")
 
 
@@ -12388,11 +12657,13 @@ def _ev_health(scope: str | None) -> list[str]:
     return bits
 
 
-def _argmin_finite(a) -> int:
+def _argmin_finite(a, within=None) -> int:
     """Index of the lowest FINITE value (0 when there is none). A week with no
     requirement at all (blank AHT on the workload basis) is NaN, and a plain
-    argmin lands on it."""
+    argmin lands on it. `within` (a mask) keeps the search to those weeks."""
     a = np.asarray(a, dtype=float)
+    if within is not None:
+        a = np.where(within, a, np.nan)
     return int(np.argmin(np.where(np.isfinite(a), a, np.inf))) if len(a) else 0
 
 
@@ -12430,9 +12701,16 @@ def executive_view(scope: str | None = None, plans: dict | None = None,
     cons_req = sum(p["Required FTE"].to_numpy() for p in plans.values())
     cons_stf = sum(p["Staffed FTE"].to_numpy() for p in plans.values())
     cons_net = cons_stf - cons_req
-    worst_i = _argmin_finite(cons_net)
-    worst_net = float(cons_net[worst_i])
-    weeks_under = int((cons_net < 0).sum())
+    # The position is judged from this week on; weeks already past are counted
+    # apart (`outlook_mask`). The chart, the heat table and the averages are
+    # the whole year's.
+    ahead = outlook_mask(weeks)
+    n_ahead = int(ahead.sum())
+    window = "" if ahead.all() else OUTLOOK_WORDS
+    worst_i = _argmin_finite(cons_net, ahead)
+    worst_net = float(cons_net[worst_i]) if ahead[worst_i] else float("nan")
+    weeks_under = int((cons_net[ahead] < 0).sum())
+    past_under = int((cons_net[~ahead] < 0).sum())
     # Weeks with forecast contacts and no AHT compute as needing nobody. That
     # is a missing input, not a staffing position: such a week is never
     # counted or drawn as covered (independent verification 2026-12-11).
@@ -12449,10 +12727,16 @@ def executive_view(scope: str | None = None, plans: dict | None = None,
             gaps[_l] = _m
     gap_any = (np.any(list(gaps.values()), axis=0) if gaps
                else np.zeros(len(weeks), dtype=bool))
-    coverage = float(((cons_net >= 0) & ~gap_any).mean() * 100)
-    gap_words = "; ".join(
-        f"{_l} ({int(_m.sum())} wk, from the week of "
-        f"{week_words(weeks[int(np.flatnonzero(_m)[0])])})" for _l, _m in gaps.items())
+    coverage = float(((cons_net >= 0) & ~gap_any)[ahead].mean() * 100)
+
+    def _gap_words(masks: dict) -> str:
+        return "; ".join(
+            f"{_l} ({int(_m.sum())} wk, from the week of "
+            f"{week_words(weeks[int(np.flatnonzero(_m)[0])])})" for _l, _m in masks.items())
+    # The verdict is about the weeks ahead. A line whose AHT is missing only in
+    # weeks already past is said beside it, in words that say so.
+    gaps_ahead = {_l: _m & ahead for _l, _m in gaps.items() if (_m & ahead).any()}
+    gaps_past = {_l: _m for _l, _m in gaps.items() if _l not in gaps_ahead}
 
     act = collab.read_active(_scen(), _plan_year())
     lock = collab.read_lock(_scen(), _plan_year())
@@ -12460,7 +12744,8 @@ def executive_view(scope: str | None = None, plans: dict | None = None,
 
     # ---- verdict pills ---------------------------------------------------
     caption = ((f"{lobs[0]} only" if scope else f"{len(lobs)} {words}")
-               + f" · {n_weeks}-week horizon")
+               + f" · {n_weeks}-week horizon"
+               + (f" · position judged {window} ({n_ahead} week(s) left)" if window else ""))
     _live = bool(lock) and not collab.lock_is_stale(lock)
     pills = [(f"Plan v{act['version']} · {act['name']}" if act
               else "Unpublished working plan", "blue"),
@@ -12468,9 +12753,16 @@ def executive_view(scope: str | None = None, plans: dict | None = None,
               "amber" if _live else "green")]
     # A consolidated surplus can hide an LOB shortfall — FTE is not fungible
     # across skills, so the verdict checks every LOB, not just the sum.
-    per_lob = {l: (float(p["Net FTE"].min()), _argmin_finite(p["Net FTE"]))
-               for l, p in plans.items() if float(p["Required FTE"].mean()) > 0}
+    nets = {l: pd.to_numeric(p["Net FTE"], errors="coerce").to_numpy(dtype=float)
+            for l, p in plans.items() if float(p["Required FTE"].mean()) > 0}
+    per_lob = {}
+    for l, _net in nets.items():
+        _i = _argmin_finite(_net, ahead)
+        per_lob[l] = (float(_net[_i]) if ahead[_i] else float("nan"), _i)
     short_lobs = [l for l, (m, _) in per_lob.items() if m < 0]
+    # weeks behind us in which any of these lines was short on its own
+    past_short = past_short_words(
+        int(np.any([_net[~ahead] < 0 for _net in nets.values()], axis=0).sum()) if nets else 0)
     if short_lobs:
         worst_lob = min(short_lobs, key=lambda l: per_lob[l][0])
         wl_net, wl_i = per_lob[worst_lob]
@@ -12487,16 +12779,24 @@ def executive_view(scope: str | None = None, plans: dict | None = None,
         if scope is None and len(lobs) > 1:
             verdict += (f" · all {words} combined: short in {weeks_under} week(s)"
                         if weeks_under else f" · all {words} combined still cover")
+        if past_short:
+            verdict += f" · plus {past_short}"
     else:
         box = (("Worst-Week Net", f"{worst_net:+.1f}", f"FTE · wk of {wk_lbl[worst_i]}")
                if np.isfinite(worst_net) else
                ("Worst-Week Net", "—", "no week has a requirement to compare"))
-        verdict = ("Coverage holds across the horizon" if weeks_under == 0
+        verdict = (("Coverage holds " + (window if past_short or gaps_past else "across the horizon"))
+                   if weeks_under == 0
                    else f"Coverage breaks in {weeks_under} week(s) — deepest "
                         f"{worst_net:+.1f} FTE (week of {wk_lbl[worst_i]})")
+        if past_short:
+            verdict += f" · {past_short}"
     _vtone = "pink" if (short_lobs or weeks_under) else "green"
-    if gaps:
-        _gv = (f"Coverage cannot be read for {gap_words}: no AHT in weeks that "
+    if gaps_past:
+        pills.append((f"No AHT in weeks already past that have forecast contacts: "
+                      f"{_gap_words(gaps_past)}", "amber"))
+    if gaps_ahead:
+        _gv = (f"Coverage cannot be read for {_gap_words(gaps_ahead)}: no AHT in weeks that "
                "have forecast contacts")
         if _vtone == "green":
             verdict, _vtone = _gv, "amber"      # never "Coverage holds" over a gap
@@ -12614,10 +12914,14 @@ def executive_view(scope: str | None = None, plans: dict | None = None,
     _comb = f" · all {words} combined" if _combined else ""
     _comb_sub = (f"{len(short_lobs)} line(s) short on their own"
                  if _combined and short_lobs else "")
-    if gaps:
+    _gap_ahead = int(gap_any[ahead].sum())
+    if _gap_ahead:
         _comb_sub = ((_comb_sub + " · ") if _comb_sub else "") + (
-            f"{int(gap_any.sum())} week(s) have contacts but no AHT — "
+            f"{_gap_ahead} week(s) have contacts but no AHT — "
             "not counted as covered")
+
+    def _sub(*bits):
+        return " · ".join(b for b in bits if b)
     tiles_plan = [
         {"label": "Avg Required", "value": _sv_req,
          "sub": _sub_req, "sub_warn": _w_req,
@@ -12628,16 +12932,18 @@ def executive_view(scope: str | None = None, plans: dict | None = None,
          "delta": d2[0], "delta_tone": d2[1],
          "spark": list(cons_stf), "spark_role": "supply"},
         {"label": "Coverage" + _comb, "value": f"{coverage:.0f}%",
-         "sub": _comb_sub, "sub_warn": bool(_comb_sub),
+         "sub": _sub(window, _comb_sub), "sub_warn": bool(_comb_sub),
          "delta": d3[0], "delta_tone": d3[1],
          "spark": list(cons_net), "spark_role": "covered"},
         {"label": "Weeks Short" + _comb, "value": f"{weeks_under}",
-         "sub": _comb_sub, "sub_warn": bool(_comb_sub),
+         "sub": _sub(window + (f", {past_under} already past" if past_under else ""), _comb_sub),
+         "sub_warn": bool(_comb_sub),
          "delta": d4[0], "delta_tone": d4[1],
          "spark": list(-cons_net), "spark_role": "short"},
     ]
     ref_caption = (f"Δ chips compare the working plan to published "
                    f"**v{ref['version']}**. Sparklines show the {len(weeks)}-week shape."
+                   + (f" On both sides, Coverage and Weeks Short count {window}." if window else "")
                    if ref else None)
 
     # ---- heat: who is short, and when -------------------------------------
@@ -12659,29 +12965,33 @@ def executive_view(scope: str | None = None, plans: dict | None = None,
     # ---- per-LOB health cards ------------------------------------------------
     cards = []
     for l, p in plans.items():
-        req, net = p["Required FTE"], p["Net FTE"]
+        req = p["Required FTE"]
+        net = pd.to_numeric(p["Net FTE"], errors="coerce").to_numpy(dtype=float)
         avg_req = float(req.mean())
-        min_net = float(net.min())
-        wi = _argmin_finite(net)
-        cov = float((net >= 0).mean() * 100)
+        wi = _argmin_finite(net, ahead)
+        min_net = float(net[wi]) if ahead[wi] else float("nan")
+        cov = float((net[ahead] >= 0).mean() * 100)
+        behind = past_short_words(int((net[~ahead] < 0).sum())) if avg_req > 0 else ""
         c_attr = float(p["Attrition"].sum()) + float(p["Attrition — PT"].sum())
         grads = float(p["NH Grads"].sum())
         if avg_req <= 0:
             pill, tone = "No demand entered", ""
         elif min_net < 0:
-            pill, tone = f"Short — {int((net < 0).sum())} wk(s)", "pink"
+            pill, tone = f"Short — {int((net[ahead] < 0).sum())} wk(s)", "pink"
         elif min_net < 0.05 * avg_req:
             pill, tone = "Tight — thin buffer", "amber"
         else:
             pill, tone = "Covered", "green"
-        if l in gaps and tone in ("green", ""):
-            pill, tone = f"Check AHT — {int(gaps[l].sum())} wk(s)", "amber"
+        if l in gaps_ahead and tone in ("green", ""):
+            pill, tone = f"Check AHT — {int(gaps_ahead[l].sum())} wk(s)", "amber"
         cards.append({
-            "lob": l, "subtitle": f"{n_weeks}-week outlook",
+            "lob": l, "subtitle": (f"{n_ahead} of {n_weeks} weeks left" if window
+                                   else f"{n_weeks}-week outlook"),
             "pill": pill, "tone": tone,
             "lines": [
-                f"Worst week **{min_net:+.1f}** FTE (wk {wk_lbl[wi]}) · "
-                f"coverage **{cov:.0f}%**",
+                (f"Worst week **{min_net:+.1f}** FTE (wk {wk_lbl[wi]}) · "
+                 if np.isfinite(min_net) else "No week has a requirement to compare · ") +
+                f"coverage **{cov:.0f}%**" + (f" · plus {behind}" if behind else ""),
                 f"Avg required **{avg_req:.1f}** vs staffed "
                 f"**{float(p['Staffed FTE'].mean()):.1f}**",
                 f"{display_label('Attrition')} **−{c_attr:.1f}** vs NH grads **+{grads:.1f}** "

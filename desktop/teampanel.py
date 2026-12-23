@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidg
                                QWidget)
 
 import collab
+import engine
 
 
 def _when(stamp: str) -> str:
@@ -62,6 +63,10 @@ class TeamPanel(QScrollArea):
         self.pub_note = QLineEdit()
         self.pub_note.setPlaceholderText("One line on WHY — it is the Change log's reason")
         pl.addWidget(self.pub_note)
+        self.pub_notes = QLabel("", objectName="caption")   # light notes; they hold nothing
+        self.pub_notes.setWordWrap(True)
+        self.pub_notes.setVisible(False)
+        pl.addWidget(self.pub_notes)
         prow = QHBoxLayout()
         self.pub_btn = QPushButton("Publish")
         self.pub_rel_btn = QPushButton("Publish && release")
@@ -177,6 +182,9 @@ class TeamPanel(QScrollArea):
             self._form_year = year
             self.pub_name.clear()
             self.pub_note.clear()
+        said = engine.publish_notes(s.state.lobs) if self._mode == "editor" else ""
+        self.pub_notes.setText(said.replace("**", ""))
+        self.pub_notes.setVisible(bool(said))
         if self._mode == "editor" and not self.pub_name.text():
             self.pub_name.setText((act or {}).get("name", "Current Outlook"))
 

@@ -973,6 +973,9 @@ def render_publish_panel(mode: str):
                  "after the August reconciliation'. The Change log page lists "
                  "every field that moved, so this only has to carry the reason.")
         parent = st.session_state.get("loaded_version")
+        _notes = engine.publish_notes()      # light notes; nothing is held for them
+        if _notes:
+            st.caption(_notes)
         c1, c2 = st.columns(2)
         for label, col, release in [("Publish", c1, False), ("Publish & release", c2, True)]:
             if col.button(label, width="stretch", key=f"pub_{label}"):
@@ -3155,6 +3158,8 @@ elif view == CONSOLIDATED:
     c2.metric("Avg Staffed FTE", _ch["avg_staffed"])
     c3.metric("Worst-Week Net FTE", _ch["worst_net"])
     c4.metric("Weeks Understaffed", _ch["weeks_short"])
+    if _ch["note"]:
+        st.caption(_ch["note"])
     if _cn["exposure"]:
         st.markdown(_cn["exposure"])
     plan_chart_with_benchmarks(plan, None, list(_clobs))
@@ -3275,8 +3280,11 @@ else:
                         help="Paid time that is not seat time, for THIS week. "
                              "Enter it on the week it changes — it carries "
                              "forward until you change it again, so a mid-year "
-                             "revision is one edit. The sidebar value seeds a "
-                             "new plan; this column is what the engine uses."),
+                             "revision is one edit. Leave belongs in it. Paid "
+                             "holidays do not: closure dates (Real Data) already "
+                             "take those hours out of Staffed FTE. The sidebar "
+                             "value seeds a new plan; this column is what the "
+                             "engine uses."),
                 })
             # AHT fills like CPM (user 2026-08-03). Both are planning
             # ASSUMPTIONS held until revised — you decide handle time is 420s
@@ -3509,16 +3517,12 @@ else:
             # a row with no size or no pipeline length is not yet a class — but
             # they were SILENT, and a silently ignored class reads exactly like
             # a class that is being counted (audit 2026-08-12).
-            _dbl = _lab_overlap_weeks(lob["roster"], lob["nh"],
-                                      lob["demand"]["Week"].tolist())
+            _dbl = engine.lab_overlap_note(lob)
             if _dbl:
-                st.warning(
-                    f"**NH Lab HC is still filled after a class graduated** — "
-                    + ", ".join(_dbl[:4]) + ("; …" if len(_dbl) > 4 else "")
-                    + ". Those people are already in Production HC from the "
-                      "graduation week, so counting them in the lab as well "
-                      "doubles them. Clear the lab column from the week the "
-                      "class graduates.")
+                st.warning(_dbl)
+            _lab = engine.lab_missing_note(lob)
+            if _lab:
+                st.caption(_lab)
             _dp = engine.class_date_problems(lob["nh"], lob["demand"]["Week"].tolist())
             if _dp:
                 st.warning(engine.class_date_notice(_dp))
@@ -3586,6 +3590,10 @@ else:
         c2.metric("Avg Staffed FTE", _lh["avg_staffed"])
         c3.metric("Worst-Week Net FTE", _lh["worst_net"])
         c4.metric("Weeks Understaffed", _lh["weeks_short"])
+        # which weeks the tiles count, and light notes on this line's inputs
+        for _t in [_lh["note"], *engine.line_notes(lob)]:
+            if _t:
+                st.caption(_t)
         plan_chart_with_benchmarks(plan, view)
         with brand.section("plan", "Plan — weeks across, metrics down"):
             render_plan_grid(

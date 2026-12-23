@@ -415,6 +415,12 @@ class MainWindow(QMainWindow):
         chart_box = QWidget()
         cl = QVBoxLayout(chart_box)
         cl.setContentsMargins(0, 4, 0, 0)
+        # Which weeks the tiles count, and the line's light notes (the engine's).
+        self.plan_notes = QLabel("", objectName="caption")
+        self.plan_notes.setWordWrap(True)
+        self.plan_notes.setTextFormat(Qt.RichText)
+        self.plan_notes.setVisible(False)
+        cl.addWidget(self.plan_notes)
         cl.addWidget(self.chart, 1)
         cl.addWidget(self.chart_note)
         self.export_plan_btn = QPushButton("Export CSV…")
@@ -630,6 +636,11 @@ class MainWindow(QMainWindow):
         self.cb_note = QLabel("", objectName="caption")
         self.cb_note.setWordWrap(True)
         nl.addWidget(self.cb_note)
+        self.lab_note = QLabel("", objectName="caption")   # a note, below the strip so it never pushes it down
+        self.lab_note.setWordWrap(True)
+        self.lab_note.setTextFormat(Qt.RichText)
+        self.lab_note.setVisible(False)
+        nl.addWidget(self.lab_note)
         nl.addStretch(1)                  # spare height goes BELOW the budget strip
 
         self.tabs = QTabWidget()
@@ -1185,6 +1196,8 @@ class MainWindow(QMainWindow):
                 "published.")
         self.nh_warn.setText("\n".join(s.class_warnings(lob)) if lob else "")
         self.nh_warn.setVisible(bool(self.nh_warn.text()))
+        self.lab_note.setText(rich(engine.lab_missing_note(s.state.lobs[lob])) if lob else "")
+        self.lab_note.setVisible(bool(self.lab_note.text()))
         self.loa_note.setText(rich(engine.loa_note(s.state.lobs[lob])) if lob else "")
         self.loa_note.setVisible(bool(self.loa_note.text()))
         if lob is None and not self.note.text():      # never over a message just shown
@@ -1433,13 +1446,18 @@ class MainWindow(QMainWindow):
         self.membership_tab.refresh()
         h = self.session.headline(lob)
         known = h["worst_net"] == h["worst_net"]        # NaN: no week's requirement is known
-        self.tiles["avg_required"].setText(f"{h['avg_required']:.1f}" if known else "—")
+        req_known = h["avg_required"] == h["avg_required"]
+        self.tiles["avg_required"].setText(f"{h['avg_required']:.1f}" if req_known else "—")
         self.tiles["avg_staffed"].setText(f"{h['avg_staffed']:.1f}")
         self.tiles["worst_net"].setText(f"{h['worst_net']:+.1f}" if known else "—")
         self.tiles["worst_net"].setStyleSheet(
             "" if not known else
             f"color: {palette.SHORT if h['worst_net'] < 0 else palette.COVERED};")
-        self.tiles["weeks_short"].setText(str(h["weeks_short"]))
+        self.tiles["weeks_short"].setText(str(h["weeks_short"]) if known else "—")
+        said = [h["note"]] + (engine.line_notes(self.session.state.lobs[lob])
+                              if lob in self.session.state.lobs else [])
+        self.plan_notes.setText("<br>".join(rich(t) for t in said if t))
+        self.plan_notes.setVisible(bool(self.plan_notes.text()))
         self.meta.setText(f"Plan year {self.session.year} · {engine._today():%b %d, %Y}")
         self._exec_stale = True
         self.refresh_exec()
