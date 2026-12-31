@@ -231,8 +231,7 @@ def _stored_rows(scen_dir: str, fname: str, day: str, closures: str):
     snap = engine._cached_snapshot(scen_dir, fname)
     if snap is None:
         raise engine._SnapshotUnreadable(fname)       # not remembered: it may only be the share
-    day = day or str(snap.get("published_at") or "")[:10]
-    return _plan_rows(engine._payload_lobs(snap), _d(day) if day else None)
+    return _plan_rows(engine._payload_lobs(snap), _d(day) if day else engine.published_day(snap))
 
 
 def _file_rows(fname: str | None, approved: bool = False) -> dict | None:

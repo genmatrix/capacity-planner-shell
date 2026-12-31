@@ -6999,7 +6999,20 @@ def budget_table(grain: str, lobs: dict | None = None) -> tuple[pd.DataFrame, li
     return _budget_tables(grain, lobs)[:2]
 
 
-def _budget_tables(grain: str, lobs: dict | None = None) -> tuple[pd.DataFrame, list, pd.Series]:
+def published_day(snap: dict) -> date | None:
+    """The day a stored version was published; None when it carries no date. An
+    approved budget is worked out as of this day (`compute_plan(today=)`): with
+    today's clock every passed week with no recorded attrition loses the
+    leavers the budget expected, and its staffing reads too high. Never later
+    than today: a PC with a wrong clock can stamp a day that has not come."""
+    try:
+        return min(date.fromisoformat(str(snap.get("published_at") or "")[:10]), _today())
+    except ValueError:
+        return None
+
+
+def _budget_tables(grain: str, lobs: dict | None = None, today: date | None = None
+                   ) -> tuple[pd.DataFrame, list, pd.Series]:
     """(long table, period order, the all-lines peak per period).
 
     The peak for every line TOGETHER is the period's busiest single week: the
@@ -7012,11 +7025,11 @@ def _budget_tables(grain: str, lobs: dict | None = None) -> tuple[pd.DataFrame, 
     AVERAGED across the period's weeks (headcount is a level, not a flow), and
     peak required FTE is the MAX (the week the period has to survive).
     `lobs` defaults to the working plan; scenario compare passes parsed
-    snapshot payloads instead."""
+    snapshot payloads instead. `today` is for a budget: see `published_day`."""
     rows, order = [], []
     together: dict = {}                    # week -> Required FTE of every line
     for lob, d in (_S().lobs if lobs is None else lobs).items():
-        plan = compute_plan(d)
+        plan = compute_plan(d, today=today)
         weeks = plan["Week"].tolist()
         for w, r in zip(weeks, pd.to_numeric(plan["Required FTE"], errors="coerce").fillna(0.0)):
             together[w] = together.get(w, 0.0) + float(r)
@@ -7994,6 +8007,11 @@ def budget_drift_view(grain: str, by_lob: bool = False) -> dict | None:
         "caption": (f"Budget = v{meta['ptr'].get('version')}, recomputed through the same "
                     "engine as the working plan — so a difference here is a real change "
                     "in drivers or supply, never two systems disagreeing about arithmetic."
+                    + ("" if not meta["as_of"] else
+                       " The budget is read as it stood when it was published on "
+                       f"{meta['as_of']:%b} {meta['as_of'].day}, {meta['as_of'].year}, with the "
+                       "leavers it expected. In the working plan a past week with no recorded "
+                       "leavers counts as nobody leaving.")
                     + ("" if by_lob else " Peak Required FTE is the busiest single week for "
                        "every line together, so it is not the by-line figures added up.")),
     }
@@ -10583,6 +10601,11 @@ def budget_drift(grain: str, lobs: dict | None = None
     (different plan year or horizon) — a misaligned comparison is refused, not
     approximated, the same rule scenario compare already follows.
 
+    The budget side is read as it stood when it was published (`as_of`), the
+    working side as of today (2026-12-30: 100 people at 1% a week, approved in
+    December, read 100 for every past week by August, so a plan running exactly
+    to budget looked short of it).
+
     `lobs` defaults to the working plan, mirroring `budget_table`; passing it
     explicitly is how read-only consumers (and headless checks, which run
     OUTSIDE a script run where `st.session_state` is not the app's) compare
@@ -10604,7 +10627,8 @@ def budget_drift(grain: str, lobs: dict | None = None
             or b_meta["n_weeks"] != w_meta["n_weeks"]):
         return None, {"misaligned": True, "ptr": ptr,
                       "budget": b_meta, "working": w_meta}
-    b_long, b_order, b_peak = _budget_tables(grain, lobs=b_lobs)
+    as_of = published_day(snap)
+    b_long, b_order, b_peak = _budget_tables(grain, lobs=b_lobs, today=as_of)
     w_long, _, w_peak = _budget_tables(grain, lobs=w_lobs)
     if b_long.empty or w_long.empty:
         return None
@@ -10612,7 +10636,7 @@ def budget_drift(grain: str, lobs: dict | None = None
     m = w_long.merge(b_long, on=keys, how="outer", suffixes=(" (plan)", " (budget)"))
     for c in BUDGET_DRIFT_COLS:
         m[f"{c} Δ"] = m[f"{c} (plan)"] - m[f"{c} (budget)"]
-    return m, {"misaligned": False, "ptr": ptr, "order": b_order,
+    return m, {"misaligned": False, "ptr": ptr, "order": b_order, "as_of": as_of,
                # the all-lines peak does not add up from the lines' own peaks
                "peak": w_peak.reindex(b_order) - b_peak,
                "budget": b_meta, "working": w_meta}
