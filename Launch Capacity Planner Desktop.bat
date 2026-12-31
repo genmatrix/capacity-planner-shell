@@ -56,7 +56,7 @@ set "LOCALAPP=%VENVROOT%\desktop-app"
 rem (No goto/labels below on purpose: this file has Unix line endings, and
 rem cmd can fail to find a label in such a file.)
 set COPYOK=1
-robocopy "%CD%\." "%LOCALAPP%" engine.py collab.py sources.py palette.py /NJH /NJS /NFL /NDL /NP >nul
+robocopy "%CD%\." "%LOCALAPP%" engine.py collab.py sources.py palette.py leadership.py /NJH /NJS /NFL /NDL /NP >nul
 if errorlevel 8 set COPYOK=
 if defined COPYOK robocopy "%CD%\desktop" "%LOCALAPP%\desktop" *.py /MIR /XD __pycache__ /NJH /NJS /NFL /NDL /NP >nul
 if defined COPYOK if errorlevel 8 set COPYOK=

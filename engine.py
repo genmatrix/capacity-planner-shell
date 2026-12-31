@@ -2863,9 +2863,12 @@ def _weekly_assumption(d: pd.DataFrame, col: str, scalar, n: int) -> np.ndarray:
     return np.where(np.isnan(v), float(scalar), v)
 
 
-def compute_plan(lob_data: dict, closures=None) -> pd.DataFrame:
+def compute_plan(lob_data: dict, closures=None, today: date | None = None) -> pd.DataFrame:
     """`closures` = (closure dict, hours pattern) — see `closure_hours_lost`.
-    None → the session's configured closures (none in bare mode)."""
+    None → the session's configured closures (none in bare mode).
+    `today` = work the plan out as it read on that day (None → the app's clock):
+    an approved budget has no departures recorded, so every week that passes
+    would otherwise count as nobody leaving and its staffing would creep up."""
     d = lob_data["demand"].copy()
     roster, nh, a = lob_data["roster"], lob_data["nh"], lob_data["assumptions"]
     weeks = d["Week"].tolist()
@@ -2981,7 +2984,7 @@ def compute_plan(lob_data: dict, closures=None) -> pd.DataFrame:
                    if "Attrition (actual)" in roster.columns
                    else np.full(n, np.nan))
     attr_actual = np.abs(attr_actual)      # a count of leavers, never negative
-    attr_actual = np.where(_weeks_passed(weeks) & np.isnan(attr_actual),
+    attr_actual = np.where(_weeks_passed(weeks, today) & np.isnan(attr_actual),
                            0.0, attr_actual)
     # Roster columns are planner-typed: a cell left blank is "none", not
     # "unknown". Transfers has always been coerced this way; LOA and the walk's
@@ -3036,7 +3039,7 @@ def compute_plan(lob_data: dict, closures=None) -> pd.DataFrame:
                  .to_numpy(dtype=float)
                  if "PT Attrition (actual)" in roster.columns else np.full(n, np.nan))
     pt_actual = np.abs(pt_actual)
-    pt_actual = np.where(_weeks_passed(weeks) & np.isnan(pt_actual), 0.0, pt_actual)
+    pt_actual = np.where(_weeks_passed(weeks, today) & np.isnan(pt_actual), 0.0, pt_actual)
     pt_hires = (pd.to_numeric(roster["PT Hires +/-"], errors="coerce").fillna(0)
                 .to_numpy(dtype=float)
                 if "PT Hires +/-" in roster.columns else np.zeros(n))
@@ -8895,6 +8898,23 @@ published version stores the whole plan, so the app works out what moved.
 the August reconciliation" beats "updated attrition" — the diff already shows
 the number moved from 6 to 33.
 """),
+    ("Sending leadership a report", """
+1. Press **Leadership report** on the Executive View, or beside the plan grid
+   on Capacity Plan. It starts on the line on screen and the current month.
+2. Tick the **lines** and pick the **dates**: a month, a quarter, a run of
+   weeks, the next 13 weeks, the rest of the year or the whole year. Only those
+   lines and weeks go into the file.
+3. Pick the **plan to report** (published, your draft, a Sandbox or a saved
+   what-if) and what to **compare it with**: the weeks before, the approved
+   budget or another plan. Anything not published says so at the top.
+4. Read the headline it shows you, add a note if you want one, and **export**.
+   You get one HTML file to email; it opens in any browser.
+
+*Good to know:* weeks already finished are left out of the figures while weeks
+are still ahead. In January the weeks before come from last year's published
+plan. A Sandbox is also saved to your what-ifs, so you can open exactly what
+leadership saw.
+"""),
     ("Trying a what-if safely", """
 - **Sandbox** (sidebar) is your private copy. Change anything — nothing the
   team sees is touched until *you* publish. Save it as a personal what-if to
@@ -9046,6 +9066,7 @@ RECIPE_PAGE = {
     "Planning hiring classes": "Hiring Advisor",
     "Trying a hiring scenario": "Hiring Scenarios",
     "Reading the Executive View": "Executive View",
+    "Sending leadership a report": "Executive View",
     "Data health warnings": "Real Data",
     "Pasting from Excel": "Capacity Plan",
 }

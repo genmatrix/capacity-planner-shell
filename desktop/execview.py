@@ -18,10 +18,11 @@ from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import (QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
-                               QLayout, QScrollArea, QSizePolicy, QTableView, QToolTip,
+                               QLayout, QPushButton, QScrollArea, QSizePolicy, QTableView, QToolTip,
                                QVBoxLayout, QWidget)
 
 import engine
+import leadership
 import palette as P
 
 from .charts import DemandSupplyChart, WeekAxis, _Legend, _brush, _pen, basis_note
@@ -484,6 +485,7 @@ class ExecView(QScrollArea):
     dict; `ev=None` means the picked line is not in the plan."""
 
     openWeek = Signal(str, str)          # a heat cell was clicked: (line, week)
+    openReport = Signal()                # "Leadership report…" was clicked
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -505,7 +507,14 @@ class ExecView(QScrollArea):
         lay.setSpacing(8)
 
         self.caption = QLabel("", objectName="caption")
-        lay.addWidget(self.caption)
+        self.caption.setWordWrap(True)
+        self.report_btn = QPushButton(leadership.TITLE + "…")
+        self.report_btn.setToolTip(leadership.INTRO)
+        self.report_btn.clicked.connect(lambda: self.openReport.emit())
+        top = QHBoxLayout()
+        top.addWidget(self.caption, 1)
+        top.addWidget(self.report_btn)
+        lay.addLayout(top)
         self.pill_box = QWidget()
         self.pills = FlowLayout(self.pill_box)
         lay.addWidget(self.pill_box)

@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
                                QTableView, QTabWidget, QVBoxLayout, QWidget)
 
 import engine
+import leadership
 import palette
 from . import startup, theme, wheelguard
 from .assumptions import AssumptionsPanel
@@ -39,6 +40,7 @@ from .membership import MembershipTab
 from .shrinkagepage import ShrinkagePage
 from .charts import AttritionTrendChart, DemandSupplyChart, MonthBarsChart, basis_note
 from .execview import ExecView
+from .reportdialog import ReportDialog
 from .frames import FrameModel
 from .grids import GridModel, GridView
 from .planview import PlanTableModel
@@ -442,7 +444,11 @@ class MainWindow(QMainWindow):
         self.notes_label.setTextFormat(Qt.RichText)
         trow = QHBoxLayout()
         trow.addStretch(1)
+        self.report_btn = QPushButton(leadership.TITLE + "…")
+        self.report_btn.setToolTip(leadership.INTRO)
+        self.report_btn.clicked.connect(lambda: self.open_leadership_report())
         trow.addWidget(self.notes_btn)
+        trow.addWidget(self.report_btn)
         trow.addWidget(self.export_plan_btn)
         tl.addLayout(trow)
         self.table.setMinimumHeight(190)     # the page scrolls before the grid is squeezed
@@ -667,6 +673,7 @@ class MainWindow(QMainWindow):
         cpl.addWidget(self.tabs, 1)
         self.exec_view = ExecView()
         self.exec_view.openWeek.connect(self.open_week)
+        self.exec_view.openReport.connect(lambda: self.open_leadership_report())
         self._exec_stale = True
         self.pages = QTabWidget()
         self.pages.addTab(self.exec_view, "Executive View")
@@ -1302,6 +1309,17 @@ class MainWindow(QMainWindow):
         self._export_dir = os.path.dirname(path)
         self.say(f"Exported {len(frame)} weeks to {path}")
         return path
+
+    def leadership_dialog(self) -> ReportDialog:
+        """The export window, starting on the line (or lines) on screen."""
+        return ReportDialog(self.edit_lob(), self.session.channel_scope,
+                            getattr(self, "_export_dir", None) or "", self)
+
+    def open_leadership_report(self) -> None:
+        dlg = self.leadership_dialog()
+        dlg.exec()
+        self._export_dir = dlg.start_dir or getattr(self, "_export_dir", None)
+        self.team.reload()                    # a Sandbox it saved is in My what-ifs now
 
     def week_notes_dialog(self) -> "WeekNotesDialog | None":
         lob = self.edit_lob()

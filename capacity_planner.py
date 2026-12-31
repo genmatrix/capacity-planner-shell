@@ -17,6 +17,7 @@ import sources as sx
 import collab
 import brand
 import engine
+import leadership
 from engine import (  # noqa: F401 — the planning engine, shared with the desktop app
     _switch_year_plan, init_state,
 )
@@ -1850,6 +1851,116 @@ def render_pipeline(lobs: dict):
     st.caption(pv["help"])
 
 
+def _leadership_open(line: str | None, scope: str | None) -> None:
+    """Seed the export window each time it opens: on what is on screen."""
+    S = st.session_state
+    for k in [k for k in S if str(k).startswith("ldr_")]:
+        del S[k]
+    for name, _label, on in leadership.line_choices(line, scope):
+        S[f"ldr_line_{name}"] = on
+    start = leadership.range_choices()["default"]
+    for k in ("kind", "month", "quarter", "from", "to"):
+        S[f"ldr_{k}"] = start[k]
+    S["ldr_own"] = leadership.own_data()      # looks at the team folder: once per opening
+
+
+@st.dialog(leadership.TITLE, width="medium")
+def leadership_dialog() -> None:
+    """The export window. What it offers, every figure and every sentence are
+    `leadership`'s: the desktop window asks the same questions and writes the
+    same file. It runs as a fragment, so nothing behind it is redrawn."""
+    S = st.session_state
+
+    def pick(label, options, key, default, **kw):
+        ids = [i for i, _l in options]
+        if S.get(key) not in ids:
+            S[key] = default
+        return st.selectbox(label, ids, key=key, format_func=dict(options).get, **kw)
+    st.caption(leadership.INTRO)
+    st.markdown("**Lines of business**")
+    cols, lines = st.columns(2), []
+    for i, (name, label, _on) in enumerate(leadership.line_choices()):
+        if cols[i % 2].checkbox(label, key=f"ldr_line_{name}"):
+            lines.append(name)
+    rc = leadership.range_choices()
+    start = rc["default"]
+    left, right = st.columns(2)
+    with left:
+        dates = {"kind": pick("Dates", rc["kinds"], "ldr_kind", start["kind"])}
+    with right:
+        if dates["kind"] == "month":
+            dates["month"] = pick("Month", rc["months"], "ldr_month", start["month"])
+        elif dates["kind"] == "quarter":
+            dates["quarter"] = pick("Quarter", rc["quarters"], "ldr_quarter", start["quarter"])
+        elif dates["kind"] == "weeks":
+            a, b = st.columns(2)
+            with a:
+                dates["from"] = pick("First week", rc["weeks"], "ldr_from", start["from"])
+            with b:
+                dates["to"] = pick("Last week", rc["weeks"], "ldr_to", start["to"])
+    go = bool(S.get("ldr_go"))                # this run is the Export click
+    ch = leadership.plan_choices(S.get("ldr_own"), fresh=go)
+    if ch["notice"]:
+        st.warning(ch["notice"])
+    if not ch["plans"]:
+        return
+    first = ch["plans"][0]["id"]
+    left, right = st.columns(2)
+    with left:
+        plan = pick(leadership.PLAN_LABEL, [(p["id"], p["label"]) for p in ch["plans"]], "ldr_plan",
+                    first, help=leadership.PLAN_HELP)
+    if S.get("ldr_for") != plan:          # another plan: does the comparison still fit?
+        S["ldr_cmp"] = leadership.next_comparison(ch, plan, S.get("ldr_cmp"))
+        S["ldr_for"] = plan
+    with right:
+        cmp_ = pick(leadership.CMP_LABEL, leadership.comparisons(ch, plan), "ldr_cmp",
+                    leadership.default_comparison(ch, plan), help=leadership.CMP_HELP)
+    name = ""
+    if leadership.has_sandbox(ch, plan, cmp_):
+        name = st.text_input(leadership.NAME_LABEL, key="ldr_name", max_chars=leadership.NAME_MAX,
+                             help=leadership.NAME_HELP)
+    note = st.text_area(leadership.NOTE_LABEL, key="ldr_note", max_chars=leadership.NOTE_MAX,
+                        height=90)
+    rep = leadership.build(lines, dates, plan, cmp_, name, note, ch)
+    if rep["problem"]:
+        st.warning(rep["problem"])
+    else:
+        st.markdown(f"**{_md_plain(rep['headline'])}**")
+        st.caption(_md_plain(" ".join([rep["summary"], *rep["remarks"]])))
+    # An ordinary button, then the download: st.download_button hands over the
+    # file of the PREVIOUS run, so a note typed just before the click would be
+    # missing from it.
+    moved = leadership.changed(S.get("ldr_shown"), ch, plan, cmp_) if go else ""
+    S["ldr_shown"] = ch
+    if moved:                                 # never a version the planner has not looked at
+        st.warning(moved)
+    if st.button(leadership.EXPORT_LABEL, key="ldr_go", type="primary",
+                 disabled=bool(rep["problem"])) and not rep["problem"] and not moved:
+        said = leadership.keep_sandbox(name) if rep["sandbox"] else ""
+        n = S["ldr_n"] = S.get("ldr_n", 0) + 1
+        st.success(_md_plain(f"“{rep['file']}” is in your browser's downloads."
+                             + (f" {said}" if said else "")))
+        st.download_button("Did not download? Save it here", leadership.file_bytes(rep),
+                           file_name=rep["file"], mime="text/html", key=f"ldr_file_{n}",
+                           on_click="ignore")
+        # its own scope: page-wide names would stop the second export's script
+        st.html("<script>(()=>{let k=0;const t=setInterval(()=>{const b=document.querySelector("
+                f"'.st-key-ldr_file_{n} button');"
+                "if(b||++k>60)clearInterval(t);if(b)b.click()},50)})()</script>",
+                unsafe_allow_javascript=True)
+
+
+def _md_plain(text: str) -> str:
+    """Names typed by planners, shown as typed: no Markdown, no maths."""
+    return re.sub(r"([\\`*_{}\[\]<>#$~|:])", r"\\\1", text)
+
+
+def leadership_button(where: str, line: str | None, scope: str | None = None) -> None:
+    if st.button(leadership.TITLE, key=f"btn_leadership_{where}", on_click=_leadership_open,
+                 args=(line, scope), help=leadership.INTRO):
+        leadership_dialog()
+
+
 def render_plan_grid(plan: pd.DataFrame, note: str, lob: str | None = None):
     grid = plan.set_index("Week").T
     # Week notes: a dot on the week's column head, the text on hover, and the
@@ -1878,6 +1989,7 @@ def render_plan_grid(plan: pd.DataFrame, note: str, lob: str | None = None):
                 f"background-color:{brand.COVERED_BG};color:{brand.COVERED};font-weight:600"
                 for v in row]
 
+    leadership_button("plan", lob, st.session_state.get("channel_scope"))
     # The compact table above is the reading surface; this is the same frame as
     # a real grid, for sorting, resizing and copying out to Excel. Kept rather
     # than replaced — losing copy-to-clipboard would be a downgrade dressed as
@@ -2076,12 +2188,15 @@ def render_executive_view():
     # two writers are why it needs the `_year_seen` dance instead.
     if st.session_state.get("ev_scope") not in _opts:
         st.session_state.pop("ev_scope", None)
-    _pick = st.selectbox(
+    _left, _right = st.columns([3, 1], vertical_alignment="bottom")
+    _pick = _left.selectbox(
         "Show", _opts, key="ev_scope",
         help="Narrow the whole page to one line of business — every number, "
              "chart and card below follows, including the change vs the last "
              "published version.")
     scope = None if _pick == _ALL else _pick
+    with _right:
+        leadership_button("exec", scope, st.session_state.get("channel_scope"))
     _chan = channel_scope_picker() if scope is None else None
 
     ev = executive_view(scope, channel=_chan)
@@ -2248,9 +2363,11 @@ GUIDE_SECTIONS = engine.GUIDE_SECTIONS      # the text is the engine's: both app
 # Which Guide recipes belong on which page. The recipes themselves live ONCE
 # in GUIDE_SECTIONS — page help surfaces them in place, it never copies them.
 PAGE_HELP = {
-    "Executive View": ["Reading the Executive View", "Five things worth knowing"],
+    "Executive View": ["Reading the Executive View", "Sending leadership a report",
+                       "Five things worth knowing"],
     "Capacity Plan": ["Every week — the plan review", "Someone goes on LOA",
                          "Mentors pulled for a new-hire class",
+                         "Sending leadership a report",
                          "Trying a what-if safely", "Pasting from Excel"],
     "Hiring Advisor": ["Covering a specialty shortfall with an interim",
                           "Planning hiring classes"],
